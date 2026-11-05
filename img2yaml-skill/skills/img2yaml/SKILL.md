@@ -37,6 +37,54 @@ python3 <scripts>/ocr_text.py <图片> --fallback-todo
 
 **如果图片无法直接查看**（Read 返回 Unsupported Image 等）：不要试图用点阵重建图片。改为程序化分析——用 PIL 做色板聚类与行列扫描定位模块边界，用 OCR 脚本拿文字与坐标，据此完成①-③。颜色采样的精度不受影响，布局精度会下降，在 .visual.md 中如实标注置信度即可。
 
+**B端表单字段对识别（必须执行）**：
+
+当 OCR 返回的两个文本节点满足以下全部条件时，**必须**合并为一个 `field-pair`（role: field-pair），禁止拆成两个独立 module：
+
+1. **同行判定**：y 坐标差 ≤ 8px（以 label.y 为基准，value.y 在 [label.y−8, label.y+8] 范围内）
+2. **相邻判定**：前节点的右边界与后节点的左边界之间**没有其他 OCR 文本节点**（避免跨 grid cell 误合并）
+3. **长度判定**：前者明显短于后者，且不含数字/货币符号/日期格式等 value 特征；字符数 ≤ 12（中文 B 端标签常见上限，如"是否购买过安工一切险"=9字）
+4. **空间邻近判定**：两节点的横向距离（后节点.x − 前节点.x − 前节点.w）≤ 48px，且纵向重叠率 ≥ 50%（以较小高度为基准）。此规则仅依赖 OCR 坐标，不要求预知 grid 结构
+
+**决策树**（当四个条件未全部满足时）：
+
+```
+IF 条件 1+2+3+4 全部通过 → 合并为 field-pair
+ELSE IF 条件 1+2+3 通过但 4 未通过 → 检查两者是否在同一 card 容器内（以 bounds 推断）；若是则仍合并（bounds 可能不精确）；若否则作为独立 module
+ELSE → 作为独立 module 处理
+```
+
+**不完整字段对处理**：若某 label 在合理横向范围内（≤ 200px）找不到符合条件的 value 节点，则该 label 单独作为 `role: text` 模块，不强制合并。同理，孤立的 value 节点保持原 role（input/text），不虚构 label。
+
+**多行值处理**：若 value 节点下方存在另一个文本节点，其 x 坐标与 value 对齐（差值 ≤ 8px）且 y 坐标紧邻（差值 ≤ value.h + 4px），则将这些节点视为同一 value 的多行内容，合并为一个 module，text 字段用换行符 `\n` 连接。该多行 value 仍与其左侧 label 组成 field-pair。
+
+合并后的 `field-pair` 结构模板：
+
+```yaml
+- id: <label-text-kebab>-field
+  role: field-pair
+  bounds: {x: <label.x>, y: <min(label.y, value.y)>, w: <union width>, h: <union height>}
+  layout:
+    type: flex
+    direction: row
+    align: baseline
+    gap: 12
+  children:
+    - id: <label-text-kebab>-label
+      role: text
+      text: "<label text>"
+      style:
+        min-width: <该列所有 label bounds.width 最大值，向上取整到8的倍数>
+        text-align: right   # 若原图 label 左对齐则改为 left
+    - id: <label-text-kebab>-value
+      role: input           # 或 text/span，依原图形态而定
+      text: "<value text>"
+      style:
+        flex: 1
+```
+
+此规则优先于"每个OCR节点对应一个module"的默认做法。违反此规则会导致 HTML 还原时 label 与 value 上下堆叠而非水平排列。
+
 ## 阶段② 精确校准
 
 用脚本采样替换估算值，颜色永远以采样结果为准：

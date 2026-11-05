@@ -71,6 +71,92 @@ modules:
         color: surface
 ```
 
+## B端表单模式（推荐结构）
+
+企业级管理系统详情页的典型结构：**卡片容器 → 多列 grid → 每格为 field-pair（label+value 水平排列）**。
+
+```yaml
+modules:
+  - id: basic-info-card
+    role: card
+    bounds: {x: 16, y: 372, w: 2833, h: 380}
+    layout:
+      type: flex
+      direction: column
+      gap: 16
+    children:
+      - id: section-title
+        role: heading
+        level: 2
+        text: "基础信息"
+      - id: fields-grid
+        role: container
+        layout:
+          type: grid
+          columns: 3
+          column-gap: 48
+          row-gap: 16
+        children:
+          - id: project-name-field
+            role: field-pair
+            bounds: {x: 146, y: 448, w: 380, h: 40}
+            layout:
+              type: flex
+              direction: row
+              align: baseline
+              gap: 12
+            children:
+              - id: project-name-label
+                role: text
+                text: "项目名称"
+                typography: label
+                color: text-secondary
+                style:
+                  min-width: 90
+                  text-align: right
+              - id: project-name-value
+                role: input
+                text: "阳春市120MW风电项目"
+                typography: value
+                color: text-primary
+                style:
+                  background: input-bg
+                  padding: "8 12"
+                  radius: 4
+                  flex: 1
+```
+
+**阶段①识别规则（必须执行）**：
+
+当 OCR 返回的两个文本节点满足以下**全部**条件时，**必须**合并为一个 `field-pair`，禁止拆成两个独立 module：
+
+1. **同行判定**：y 坐标差 ≤ 8px（以 label.y 为基准，value.y 在 [label.y−8, label.y+8] 范围内）
+2. **相邻判定**：前节点的右边界与后节点的左边界之间**没有其他 OCR 文本节点**（避免跨 cell 误合并）
+3. **长度判定**：前者明显短于后者，且不含数字/货币符号/日期格式等 value 特征；字符数 ≤ 12（中文 B 端标签常见上限）
+4. **空间邻近判定**：两节点的横向距离（后节点.x − 前节点.x − 前节点.w）≤ 48px，且纵向重叠率 ≥ 50%（以较小高度为基准）。此规则仅依赖 OCR 坐标，不要求预知 grid 结构
+
+**决策树**（当四个条件未全部满足时）：
+
+```
+IF 条件 1+2+3+4 全部通过 → 合并为 field-pair
+ELSE IF 条件 1+2+3 通过但 4 未通过 → 检查两者是否在同一 card 容器内（以 bounds 推断）；若是则仍合并（bounds 可能不精确）；若否则作为独立 module
+ELSE → 作为独立 module 处理
+```
+
+**不完整字段对处理**：若某 label 在合理横向范围内（≤ 200px）找不到符合条件的 value 节点，则该 label 单独作为 `role: text` 模块，不强制合并。孤立的 value 节点保持原 role，不虚构 label。
+
+**多行值处理**：若 value 节点下方存在另一个文本节点，其 x 坐标与 value 对齐（差值 ≤ 8px）且 y 坐标紧邻（差值 ≤ value.h + 4px），则将这些节点视为同一 value 的多行内容，合并为一个 module，text 字段用 `\n` 连接。该多行 value 仍与其左侧 label 组成 field-pair。
+
+**对齐约定**：
+
+- `field-pair` 默认 `align: baseline`，确保 label 与 value 文字基线对齐
+- label 默认 `text-align: right` + `min-width` 固定值（从原图测量，常见 80–120px）；若原图 bounds 显示 label 左对齐（label.x ≈ 容器.x + padding），则改为 `text-align: left`
+- value/input 默认 `flex: 1` 撑满剩余空间
+
+**列内 label 宽度统一（建议）**：
+
+同一 grid 列中的所有 field-pair，其 label 子节点的 `min-width` 建议取该列所有 label bounds.width 的最大值（向上取整到 8 的倍数），以保证该列所有 value/input 的左边缘对齐。但若原图显示不等宽，则以 bounds 为准不强制统一。
+
 ## 字段说明
 
 ### meta
@@ -133,6 +219,7 @@ modules:
 | avatar | img | 头像（圆形裁切） |
 | checkbox | input[type=checkbox] | 复选框 |
 | link | a | 链接文本 |
+| field-pair | div (flex row) | label+input/value 的水平组合单元；children[0] 为 label(text)，children[1] 为 value(input/text/span)；默认 layout: {type:flex, direction:row, align:baseline, gap:12} |
 
 扩展原则：遇到表中没有的语义时选最接近的 role，并在模块上补 `role_note` 说明实际语义。
 
