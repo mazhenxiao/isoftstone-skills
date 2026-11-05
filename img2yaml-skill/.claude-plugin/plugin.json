@@ -1,0 +1,7 @@
+{
+  "name": "img2yaml",
+  "description": "将 UI 图片转成语义化 YAML 的 AI 前置视觉中枢。凡用户提供 UI 设计稿、网页截图、Figma/Axure 导出图，要求转 yaml、还原设计、还原样式、图片转 HTML/前端代码，或生成前端代码前需要精确视觉上下文时，必须先使用本 skill 将图片语义化为 YAML 再进行后续工作。用「语义化 YAML + 脚本精确校准 + 量化验证闭环」解决 AI 看图写代码的颜色估算、细节丢失问题。",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

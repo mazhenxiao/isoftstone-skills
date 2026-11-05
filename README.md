@@ -11,6 +11,7 @@ iSoftStone 共享 Skills 合集，跨 AI CLI 平台使用。
 # 2. 安装插件
 /plugin install share-task@isoftstone-skills
 /plugin install isoftstone@isoftstone-skills
+/plugin install img2yaml@isoftstone-skills
 ```
 
 也可 clone 本仓库后直接使用：`bash share-task-skill/install.sh install`。
@@ -63,6 +64,23 @@ Bug 修复编排工作流。以 `debugging-and-error-recovery` 做根因分析�
 
 完整说明：见 [isoftstone-skill/README.md](isoftstone-skill/README.md)。
 
+### img2yaml
+
+将 UI 图片转成语义化 YAML 的 AI 前置视觉中枢。凡用户提供 UI 设计稿、网页截图、Figma/Axure 导出图，要求转 yaml、还原设计、还原样式、图片转 HTML/前端代码，或生成前端代码前需要精确视觉上下文时，先用本 skill 把图片语义化为 YAML。
+
+用「语义化 YAML + 脚本精确校准 + 量化验证闭环」解决 AI 看图写代码的三个问题：颜色只能估算、反复看图消耗上下文、间距对齐细节丢失。颜色以像素采样为准，还原质量以 diff 分数为准。
+
+| 用法 | 说明 |
+|---|---|
+| `/img2yaml:img2yaml <图片路径>` | 手动调用 |
+| "转 yaml / 还原设计 / 图片转 HTML / 生成前端代码…" | 自然语言自动触发 |
+
+六阶段流程产出四件套：`.yaml`（持久样式事实来源）、`.html`（还原验证产物）、`-diff.png`（还原度证据）、`.visual.md`（视觉规范文档）。
+
+完整说明：见 [img2yaml-skill/README.md](img2yaml-skill/README.md)。
+
 ## 依赖
 
-bash + node（JSON 操作，不依赖 jq）。无其他第三方依赖，仅需文件读写权限。
+- share-task：bash + node（JSON 操作，不依赖 jq）
+- img2yaml：Python 3 + Pillow（颜色采样与像素 diff），macOS Vision（文字 OCR，脚本自动编译）
+- 无其他第三方依赖，仅需文件读写权限

@@ -27,6 +27,16 @@
       },
       "description": "Bug 修复编排工作流：根因分析→用户确认→修复→code review；自动区分前端/后端/双端，双端派发前后端 subagent 串行执行（TaskList+文件黑板交接）",
       "version": "1.0.0"
+    },
+    {
+      "name": "img2yaml",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "img2yaml-skill"
+      },
+      "description": "将 UI 图片转成语义化 YAML 的 AI 前置视觉中枢：视觉拆解→像素采样校准→三层 YAML→HTML 还原→量化验证闭环，产出可度量的样式事实来源",
+      "version": "1.0.0"
     }
   ]
 }

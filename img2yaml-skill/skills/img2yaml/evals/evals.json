@@ -1,0 +1,37 @@
+{
+  "skill_name": "img2yaml",
+  "evals": [
+    {
+      "id": 0,
+      "name": "light-login-yaml-conversion",
+      "prompt": "这是我们的登录页设计稿 /tmp/img2yaml-eval/light-login.png，帮我把它的视觉样式信息结构化转成 yaml 文件，我要存档并在后续开发中引用这些设计规范",
+      "expected_output": "产出符合 schema 的 .yaml（tokens/layout/modules 三层、颜色为采样精确值）、还原 .html、diff 可视化、.visual.md 四件套，相似度 ≥0.90",
+      "files": ["/tmp/img2yaml-eval/light-login.png"],
+      "assertions": [
+        {"text": "outputs 目录存在 .yaml 产出文件"},
+        {"text": "yaml 含 meta/tokens/layout/modules 四个顶层键（三层结构完整）"},
+        {"text": "yaml 中颜色为精确值：#F3F4F6（页面背景）、#FFFFFF（卡片）、#2563EB（主色/按钮）至少三个命中"},
+        {"text": "文字内容完整入 yaml：登录账号/邮箱地址/密码/登 录 等关键文案无臆造"},
+        {"text": "存在还原 .html 文件"},
+        {"text": "还原保真度：用无头浏览器对 html 截图后与原图 pixel_diff，similarity ≥ 0.90"},
+        {"text": "存在 .visual.md 视觉规范文档"}
+      ]
+    },
+    {
+      "id": 1,
+      "name": "dark-dashboard-design-restore",
+      "prompt": "还原这个深色 dashboard 界面的设计 /tmp/img2yaml-eval/dark-dashboard.png，我要基于它生成 Vue 前端代码，先把视觉信息语义化整理出来，确保颜色和布局都准确",
+      "expected_output": "同上；深色主题颜色采样准确（#0F172A/#1E293B/#38BDF8 系），grid 布局、表格、badge 状态语义完整入 YAML",
+      "files": ["/tmp/img2yaml-eval/dark-dashboard.png"],
+      "assertions": [
+        {"text": "outputs 目录存在 .yaml 产出文件"},
+        {"text": "yaml 含 meta/tokens/layout/modules 四个顶层键（三层结构完整）"},
+        {"text": "yaml 中深色主题颜色为精确值：#0F172A（页面背景）、#1E293B（面板）、#38BDF8（强调色）至少三个命中"},
+        {"text": "dashboard 语义完整：yaml 中含 role 为 table 的表格模块和 badge 状态标签"},
+        {"text": "存在还原 .html 文件"},
+        {"text": "还原保真度：用无头浏览器对 html 截图后与原图 pixel_diff，similarity ≥ 0.90"},
+        {"text": "存在 .visual.md 视觉规范文档"}
+      ]
+    }
+  ]
+}
