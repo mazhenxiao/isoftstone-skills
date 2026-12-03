@@ -37,11 +37,20 @@
 
 | 平台 | 后台任务退出即通知会话 | 降级方案 |
 |---|---|---|
-| QoderCLI | 已确认支持 | — |
+| QoderCLI | **已实测确认**（见下） | — |
 | Claude Code | 待验证 | 指令模板改为 `waiter.sh --timeout 120` **阻塞等待**，语义一致但占住会话 |
 | OpenCode | 待验证 | 同上 |
 
 降级方案是完整的：阻塞式 waiter 每 120s 返回一次，AI 拿到结果继续判断，接力语义不变，代价是会话不能 concurrently 干别的。**功能不因平台能力缺失而残缺，只在意自动程度上分档。**
+
+### 实测记录（2026-12-03，QoderCLI）
+
+探针：`run_in_background` 启动 `sleep 6 && echo "WAKEUP-PROBE-9521"`。约 6 秒后会话收到一条 `<task-notification>`，携带 `status: completed`、`summary: Background command "..." completed (exit code 0)`、以及输出文件绝对路径；通知被显式标注为"自动后台事件，不是用户输入"。因此 §二 的唤醒前提在本平台成立，且**退出码原样出现在摘要里**——§八 的 1/3/4/5/6 契约在宿主侧是可判别的，不需要 AI 猜。
+
+两条实测出来的限制，直接改写 §八 的 waiter 契约：
+
+1. **通知摘要不含 stdout**，只给退出码和一个文件路径，而宿主明确劝阻去读那个文件。所以"waiter 可以完全静默"是不成立的：唤醒后 AI 只知道"某个后台任务以码 N 退出了"，看不出是哪个 token、哪个平台、该走哪个分支。→ waiter 退出前必须往 stdout 打一行决策摘要（见 §八），让"读一次输出文件"就能定位现场。
+2. **后台命令超过 10 分钟会被宿主强停**。原定默认 `--timeout 600` 正好压在这条线上，等于把接力链的存续交给宿主的计时器。→ 默认值下修为 **540s**（见 §八），让 waiter **自己先于宿主超时退出**（返回码 4），并且 SKILL.md 要把"重挂 waiter"写成显式动作，否则链条会静默断在这里——这比任何一道闸都更像真实的死循环反面（活循环的对偶：无人继续的死链）。
 
 ## 三、方案取舍
 
@@ -247,9 +256,10 @@ relay.sh  <blackboard> <token> <platform> <subcommand> [args]
                       | ack | phase | status | log | rebuild | wipe
           输出单行机器可读结果（KEY=VALUE），AI 据此决定下一步
 
-waiter.sh <blackboard> <token> <platform> [--interval 5] [--timeout 600]
-          # 带退出条件的后台轮询器；只读黑板，不写任何文件（零依赖）
+waiter.sh <blackboard> <token> <platform> [--interval 5] [--timeout 540]
+          # 带退出条件的后台轮询器；除自己的单实例 pid 文件外不写黑板、不改投影
           # --parent-pid N：N 不存在即自杀退出，防宿主 CLI 退出后留孤儿
+          # 退出前必须往 stdout 打一行（见下"退出摘要"）
 ```
 
 ### waiter 退出码契约（★ 整个 SKILL.md 指令模板的骨架）
@@ -267,13 +277,23 @@ waiter.sh <blackboard> <token> <platform> [--interval 5] [--timeout 600]
 
 码 3 / 码 5 下"谁标 `phase=exited`"：**码 3 由 AI 显式 `--phase exited` 标**（owner 靠它判断全员退出）；**码 5 无人标**——条目已经没了，无处可写，这也是它作为终局的证据。
 
+### 退出摘要（由 §二 的实测结论倒推出来的硬要求）
+
+```
+RELAY_EXIT=<码> TOKEN=<token> PLATFORM=<p> REASON=<check 的 REASON> ROUND=<n>/<max>
+```
+
+通知摘要只带退出码，不带 stdout，也看不出是哪个 token。缺这一行时，唤醒后的 AI 必须再跑一次 `check` 才能定位现场——多一次进程、多一个可能读到不同状态的窗口。有了这一行，读一次输出文件即可决策，且 `REASON` 直接对上 §八 表格的动作列，SKILL.md 的模板就是"按码分支、按 REASON 取细节"。`--confirm-exited` 模式下同样打这一行（`REASON` 取 `all_exited` / `waiting_peers`）。
+
+waiter 原本的默认 `--timeout 600` 与宿主对后台命令的 10 分钟强停线**重合**，等于把"谁结束这一轮"交给宿主：宿主强停不产生摘要行，AI 拿到的通知与真实超时无法区分。所以默认值下修为 **540s**，让 waiter 自己先到点返回码 4；SKILL.md 必须把"重挂 waiter"写成显式动作，否则链条会静默断在这里——这比任何一道闸都更像真实的死循环反面（活循环的对偶：无人继续的死链）。
+
 `waiter.sh` 每轮检查顺序（顺序即优先级）：**条目是否存在 → status 是否终态 → 是否有我该看的流痕**。条目不存在排第一，是为了让"擦黑板"成为最强急停信号。
 
 ## 九、防死循环六道闸
 
 ```
                     waiter.sh 后台运行
-             （5s 采样 · 硬超时 600s · mkdir 锁单实例）
+             （5s 采样 · 硬超时 540s · mkdir 锁单实例）
                               │
         ┌─────────┬───────────┼────────────┬──────────┐
       码1       码3         码4          码5        (无)
@@ -305,7 +325,7 @@ waiter.sh <blackboard> <token> <platform> [--interval 5] [--timeout 600]
 | 5 | **终态不可回退** | `approved`/`blocked` 后拒绝一切写入 | 擦完被复活 |
 | 6 | **单实例锁 + 父进程探活** | `relay/{token}/.waiter-{platform}.pid` 起前探活；`--parent-pid` 宿主已退出即自杀 | 同平台多会话重复接力；宿主 CLI 退出后的孤儿 waiter |
 
-孤儿窗口上限 = `--timeout`（默认 600s）：即便 CLI 退出时后台子进程未被回收，waiter 最迟 10 分钟自行消失，且期间没有 AI 会话消费它的通知 → 不会推进任何状态。满足约束 2（无残留 job）。
+孤儿窗口上限 = `--timeout`（默认 540s）：即便 CLI 退出时后台子进程未被回收，waiter 最迟 9 分钟自行消失（刻意留在宿主 10 分钟强停线之前，见 §二 实测记录），且期间没有 AI 会话消费它的通知 → 不会推进任何状态。满足约束 2（无残留 job）。
 
 锁用 `mkdir`（POSIX 原子，含 macOS），**不用 `flock`——macOS 没有 flock**。
 
@@ -402,7 +422,7 @@ tombstone 只含元信息、不含留言正文，不算污染黑板。
 
 - **终验方与 owner**：发起方默认兼任两者，`--verifier {platform}` 可拆开
 - **`--post` 缺省收件人**：两方时自动给对方；≥3 方必须显式 `--to`
-- **默认阈值**：`maxRounds: 12`、waiter `--interval 5`、`--timeout 600`、连续 3 次 timeout 转 blocked、锁死亡判定 10s、confirm 窗口 120s
+- **默认阈值**：`maxRounds: 12`、waiter `--interval 5`、`--timeout 540`（刻意低于宿主 10 分钟强停线）、连续 3 次 timeout 转 blocked、锁死亡判定 10s、confirm 窗口 120s
 - **多方语义**：见 §十一
 - **`--unattended`（无头 CLI 代跑）**：只在文档里记为将来开关，v1 **不实现**——撞反目标 ❌
 - **tombstone 保留上限**：最多 20 条，超出滚动删除最旧（防 relay.json 无界增长）

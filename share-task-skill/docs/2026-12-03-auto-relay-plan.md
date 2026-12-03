@@ -239,7 +239,7 @@ assert_contains "同向重复被拦" "$(relay claude post "同一句话")" "ERR=
 
 **Interfaces:**
 - Consumes: Task 3 的 `relay.sh ... check`（判据复用，不重写）
-- Produces: `waiter.sh <blackboard> <token> <platform> [--interval 5] [--timeout 600] [--parent-pid <pid>] [--confirm-exited]`。退出码严格等于 §八表：`1` 有该我看的流痕 / `3` 终态到达 / `4` 超时 / `5` 条目或日志区消失 / `2` 参数错误；**外加 `6` 同平台已有 waiter 在跑**（Pre-flight 裁定：不复用 5，5 的语义必须保持"条目消失=全局急停"的纯粹，否则排查时分不清"被擦黑板"还是"自己起重了"；6 与 3/5 同样禁止重启）。`--confirm-exited` 供 owner 收尾用：全员 `phase=exited` → 码 3，超时未齐 → 码 4。无 stdout 契约（可静默），判定只靠退出码。单实例锁 `relay/{token}/.waiter-<platform>.pid`。
+- Produces: `waiter.sh <blackboard> <token> <platform> [--interval 5] [--timeout 540] [--parent-pid <pid>] [--confirm-exited]`。退出码严格等于 §八表：`1` 有该我看的流痕 / `3` 终态到达 / `4` 超时 / `5` 条目或日志区消失 / `2` 参数错误；**外加 `6` 同平台已有 waiter 在跑**（Pre-flight 裁定：不复用 5，5 的语义必须保持"条目消失=全局急停"的纯粹，否则排查时分不清"被擦黑板"还是"自己起重了"；6 与 3/5 同样禁止重启）。`--confirm-exited` 供 owner 收尾用：全员 `phase=exited` → 码 3，超时未齐 → 码 4。**退出摘要有 stdout 契约**（§二 实测结论，宿主通知只带退出码、不带 stdout，也分辨不出是哪个 token）：退出前必须打一行 `RELAY_EXIT=<码> TOKEN=<t> PLATFORM=<p> REASON=<check 的 REASON> ROUND=<n>/<max>`，`--confirm-exited` 模式下 `REASON` 取 `all_exited`/`waiting_peers`。判定仍只靠退出码，stdout 是给人的定位线索。默认 `--timeout` 由 600 改为 **540**：宿主对后台命令有 10 分钟强停线，waiter 必须自己先到点返回码 4，否则"这一轮是谁结束的"无法区分、链条静默断裂。单实例锁 `relay/{token}/.waiter-<platform>.pid`。
 
 - [ ] **Step 1: 写失败测试** `test/waiter.test.sh`
 
@@ -335,7 +335,7 @@ assert_contains "重放复原投影" "$(relay claude rebuild)" "PARTICIPANTS=1"
 - Consumes: `relay.sh` 全部子命令、`waiter.sh` 退出码
 - Produces: 面向 AI 的执行模板（后续 Task 10 的 oc/qodercli 模板从这里派生）。frontmatter `name: auto` + `description` 含触发词"自动任务、接力、auto、自动接力"，风格对齐 `skills/consume/SKILL.md`。
 
-- [ ] **Step 1: 实测平台唤醒能力并回填规格** —— 在 Claude Code 会话里用 `run_in_background` 起一个 `sleep 5; echo hi`，确认它退出时是否会话收到通知（§二矩阵标"待验证"，本步把它变成事实）。结论写回 `docs/2026-12-03-auto-relay-design.md` §二 表格，并按结果决定 SKILL.md 用哪一档模板。**这一步不做，后面写出来的模板可能是错的**。
+- [ ] **Step 1: 采用 §二 的实测记录，不要重复实验、也不得替未测平台背书** —— QoderCLI 一档已在 2026-12-03 实测确认（`run_in_background` 起 `sleep 6` → 约 6s 后收到 `<task-notification>`，摘要含 `exit code`、不含 stdout；后台命令超 10 分钟被宿主强停），本步只需把 §二 表格里那句实测结论引用进 SKILL.md 的模板选择依据。**Claude Code / OpenCode 仍是"待验证"**：本环境无法在它们的会话里做实验，模板里必须显式写成"未验证平台默认走阻塞档（`--timeout 120`）",禁止把 QoderCLI 的结论外推成"所有平台都支持"。
 - [ ] **Step 2: 写参数解析节** —— 点号地址规则 + "免参严格只读、绝不隐式 join"（§七）。**并写 ERR 码表**：写侧 `ERR=no_entry|terminal|not_your_turn|self_delivery|to_required|no_such_participant:<p>|max_rounds|ping_pong|confirm_required|resurrect_denied|not_verifier|not_verifying|no_peer|solo_relay`（**语义按实现**：`no_peer` = 一个同伴都没有即 `participants == 1`；`to_required` = 有 ≥2 个同伴但没显式给 `--to`；`solo_relay` = 单人条目上 `--submit` 的专属出口，检查点必须在 `self_delivery` **之前**，否则永远不可达）与读侧 `REASON=new_msg|not_my_turn|no_new|terminal|missing` 是**两个命名空间**（同一"条目不存在"条件在写侧是 `ERR=no_entry`、在读侧是 `REASON=missing`），表里要并排列出并给出每个码的 AI 处置动作；`no_such_participant` 的动作是"叫 verifier 先 join，别改发别人"，`self_delivery` 的动作是"终验方持柄时应 `--approve`/`--reject`"。**单人接力是 v1 非目标**：`participants == 1` 时 `--submit` 必然命中 `self_delivery`（设计 §十五 让发起方默认兼任 verifier），此时没有出口可收尾——裁定为规格外，SKILL.md 要写明"接力至少 2 个参与方，只 join 了自己就 `--stop` 或 `--wipe --force` 收尾"，并在 `participants == 1` 的 submit 分支回 `ERR=solo_relay`（与"≥2 同伴但没指定 `--to`"的 `ERR=no_peer`/`to_required` 区分开），免得把"没同伴"和"交给自己"混成一件事。
 - [ ] **Step 3: 写决策循环节** —— 把 §八退出码表**逐行**翻译成 AI 动作，含"码 3/5/2 禁止重启 waiter"的强约束句式；每次 `--post` 之后才允许起下一个 waiter；码 4 连续 3 次 → `auto --stop`（§十三第 5 项靠这句落地）。
 - [ ] **Step 4: 写发起/加入节** —— `--verifier`/`--max-rounds` 缺省值与"发起方默认兼任 owner+verifier"。
