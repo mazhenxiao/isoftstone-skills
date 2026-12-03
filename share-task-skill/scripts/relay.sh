@@ -122,7 +122,7 @@ acquire_lock() {
 }
 
 # 崩溃/被杀时不留孤儿锁（约束 2）。
-# 注意：bash 执行完 INT/TERM handler 会**返回脚本继续跑**，不会终止进程。若只写
+# 注意：bash 执行完 INT/TERM handler 会「返回脚本继续跑」，不会终止进程。若只写
 # trap 'release_lock' INT TERM，被杀方会在放锁之后继续写投影 = 双写（投影是读-改-写，
 # O_EXCL 救不了），且调用方对一次被杀的操作看到 rc=0。信号路径必须自己 exit（130/143）。
 # 已知残余：信号若落在 node 前台执行期间，bash 会等该子进程跑完才执行 handler（POSIX 语义），
