@@ -7,9 +7,14 @@ assert_file "投影已建" "$BB/relay.json"
 assert_file "日志区已建" "$BB/relay/report/log/000000001.json"
 out="$(relay oc join)"
 assert_contains "双方参与" "$out" "PARTICIPANTS=2"
+assert_contains "后来者不夺柄" "$out" "TURN=claude"
+out="$(relay oc join)"
+assert_contains "重复 join 幂等（不再写流痕）" "$out" "SEQ=2"
+assert_contains "重复 join 不夺柄" "$out" "TURN=claude"
 assert_no_file "不碰 index.json" "$BB/index.json"
 assert_no_file "不碰 topics 队列" "$BB/topics"
 setup_bb; relay claude join >/dev/null 2>&1 & relay oc join >/dev/null 2>&1 & wait
 assert_eq "并发 join 不丢流痕" "$(ls "$BB/relay/report/log" | wc -l | tr -d ' ')" "2"
-assert_eq "seq 无重复" "$(ls "$BB/relay/report/log" | sort -u | wc -l | tr -d ' ')" "2"
+# ls 出来的文件名天然唯一，旧断言的 sort -u 永不可能失败：改成读记录里的 seq 字段判重
+assert_eq "seq 无重复" "$(node -e 'const fs=require("fs"),d=process.argv[1];const s=fs.readdirSync(d).map(f=>JSON.parse(fs.readFileSync(d+"/"+f,"utf8")).seq);console.log(new Set(s).size)' "$BB/relay/report/log")" "2"
 done_testing
