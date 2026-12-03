@@ -340,7 +340,8 @@ tombstone 只含元信息、不含留言正文，不算污染黑板。
 | 文件 | 动作 | 说明 |
 |---|---|---|
 | `skills/auto/SKILL.md` | 新增 | 唯一命令入口 |
-| `scripts/relay.sh` | 新增 | 状态机原语，relay.json 唯一写者 |
+| `scripts/relay.sh` | 新增 | CLI 外壳：参数解析、`mkdir` 锁、信号与退出码 |
+| `scripts/relay-core.cjs` | 新增 | 状态机原语，relay.json 唯一写者（从 relay.sh 的 `node -e` 抽出以便 `node --check` 与 diff 可读；必须 `.cjs`，因为 `package.json` 是 `"type": "module"`） |
 | `scripts/waiter.sh` | 新增 | 带退出条件的后台轮询器 |
 | `references/relay-protocol.md` | 新增 | 协议规范 + oc/qodercli 接入模板 |
 | `README.md` | 小改 | 加一节 + 命令速查一行 + 目录树 |

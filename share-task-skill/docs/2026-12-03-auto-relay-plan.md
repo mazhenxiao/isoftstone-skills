@@ -13,7 +13,8 @@
 ## Global Constraints
 
 - **bash 3.2 兼容**（macOS 自带 `/bin/bash`）：禁用 `declare -A` 关联数组、`mapfile`/`readarray`、`${v,,}` 大小写转换、`&>>`、`**` glob。需要 map 时用 `node -e` 或换行分隔的 `key=value` 串。
-- 零第三方依赖：JSON 一律 `node -e`，**不用 jq**；不新增 npm 依赖。
+- 零第三方依赖：JSON 一律 `node`，**不用 jq**；不新增 npm 依赖。
+- **JS 主体的家**：Task 2 之后状态机 JS 落在 `scripts/relay-core.cjs`（`relay.sh` 只留参数解析、`mkdir` 锁、信号 trap、退出码与调用）。各 task 的 `Modify: scripts/relay.sh` 一律读作"`relay.sh` 与其调用的 `relay-core.cjs`，改动落在哪个文件为准"。`node --check scripts/relay-core.cjs` 是每次提交前的语法关卡（`bash -n` 查不了 JS）。
 - 每个脚本首行 `#!/usr/bin/env bash`，紧跟 `set -euo pipefail`。
 - 锁用 `mkdir`（POSIX 原子），**不用 `flock`——macOS 没有 flock**（§九）。
 - 路径必须正确引号包裹：黑板路径可能含中文/空格（README Q7 既有约定）。
@@ -27,7 +28,8 @@
 ```
 share-task-skill/
 ├── scripts/
-│   ├── relay.sh                    新增：状态机原语，投影与日志的唯一写者
+│   ├── relay.sh                    新增：CLI 外壳——参数解析、mkdir 锁、信号与退出码
+│   ├── relay-core.cjs              新增：状态机原语，投影与日志的唯一写者（从 relay.sh 的 `node -e` 抽出；**必须 .cjs**，因为 package.json 有 `"type": "module"`，`.js` 会被当 ESM 而 `require` 失效）
 │   └── waiter.sh                   新增：带退出条件的只读轮询器
 ├── skills/auto/
 │   └── SKILL.md                    新增：唯一命令入口 + AI 决策循环模板
@@ -143,6 +145,10 @@ assert_contains "submit 交柄给 verifier" "$out" "TURN=claude"
 - Consumes: Task 1、2
 - Produces: `relay.sh ... check` → `PENDING=1|0 REASON=<new_msg|not_my_turn|no_new|terminal|missing> MAX_SEQ=<n> MY_SEQ=<n> TURN=<p> STATUS=<s> TAIL_KIND=<k> TAIL_TO=<p>`（只读，不加锁、不写文件）。`relay.sh ... ack` → `ACKED=<seq>`（把 `participants.<platform>.lastSeenSeq` 推到 `maxSeq`）。判据是 `check` 的**唯一实现处**，Task 5 的 waiter 复用它，不得在 waiter 里重写。
 
+- [ ] **Step 0: 先落地 Task 2 复审遗留的 3 条硬化项**（本 task 是下一个改 `relay.sh` 的人，单独一个 commit）
+  1. `acquire_lock()` 的重试循环里补 `mkdir -p "$BLACKBOARD/relay/$TOKEN"`：Task 2 新增了"拒绝后清空目录"的 bash 侧 `rmdir`，而正在自旋等锁的竞争者此刻还没有 `.lock`、目录是空的，父目录只在进入前建一次 → 它会永久 `ENOENT`，表现为一次虚假的 `ERROR: 获取 relay 锁超时`（实测 rc=1、耗时 25s）。
+  2. 关掉 `join` 的 `turn` 重铸口：`doJoin` 里的 `normalizeEntry` 仍会给缺失的 `turn` 填上自己，于是手工损坏投影后任何平台 `join` 一次就能夺柄（实测 `oc post` 被拒 → `oc join` 得 `TURN=oc` 且**零新增流痕** → `oc post` 成功），这与 `post` 侧"缺 turn 一律 fail-closed"的注释自相矛盾，而且这次夺取不被 `rebuild` 重放。改成 join 同样只对原始值判定，并把 `test/relay.test.sh` 里那条 fail-closed 断言补上 join 侧。
+  3. 补 §十三 item 11 缺的那一半：**post ∥ join 并发**的确定性断言（两者都必写记录，`seq` 连续无重复且两条俱在）。现有同平台并发 post 测试只跑了一次 `appendLog`，从未进入 O_EXCL 的碰撞重试分支，"而非 rename 覆盖"这一半实际未被任何测试触及。
 - [ ] **Step 1: 写失败测试**（`test/guard.test.sh`）
 
 ```bash
@@ -330,7 +336,7 @@ assert_contains "重放复原投影" "$(relay claude rebuild)" "PARTICIPANTS=1"
 - Produces: 面向 AI 的执行模板（后续 Task 10 的 oc/qodercli 模板从这里派生）。frontmatter `name: auto` + `description` 含触发词"自动任务、接力、auto、自动接力"，风格对齐 `skills/consume/SKILL.md`。
 
 - [ ] **Step 1: 实测平台唤醒能力并回填规格** —— 在 Claude Code 会话里用 `run_in_background` 起一个 `sleep 5; echo hi`，确认它退出时是否会话收到通知（§二矩阵标"待验证"，本步把它变成事实）。结论写回 `docs/2026-12-03-auto-relay-design.md` §二 表格，并按结果决定 SKILL.md 用哪一档模板。**这一步不做，后面写出来的模板可能是错的**。
-- [ ] **Step 2: 写参数解析节** —— 点号地址规则 + "免参严格只读、绝不隐式 join"（§七）。**并写 ERR 码表**：写侧 `ERR=no_entry|terminal|not_your_turn|self_delivery|to_required|no_such_participant:<p>|max_rounds|ping_pong|confirm_required|resurrect_denied|not_verifier|not_verifying|no_peer|solo_relay` 与读侧 `REASON=new_msg|not_my_turn|no_new|terminal|missing` 是**两个命名空间**（同一"条目不存在"条件在写侧是 `ERR=no_entry`、在读侧是 `REASON=missing`），表里要并排列出并给出每个码的 AI 处置动作；`no_such_participant` 的动作是"叫 verifier 先 join，别改发别人"，`self_delivery` 的动作是"终验方持柄时应 `--approve`/`--reject`"。**单人接力是 v1 非目标**：`participants == 1` 时 `--submit` 必然命中 `self_delivery`（设计 §十五 让发起方默认兼任 verifier），此时没有出口可收尾——裁定为规格外，SKILL.md 要写明"接力至少 2 个参与方，只 join 了自己就 `--stop` 或 `--wipe --force` 收尾"，并在 `participants == 1` 的 submit 分支回 `ERR=solo_relay`（与"≥2 同伴但没指定 `--to`"的 `ERR=no_peer`/`to_required` 区分开），免得把"没同伴"和"交给自己"混成一件事。
+- [ ] **Step 2: 写参数解析节** —— 点号地址规则 + "免参严格只读、绝不隐式 join"（§七）。**并写 ERR 码表**：写侧 `ERR=no_entry|terminal|not_your_turn|self_delivery|to_required|no_such_participant:<p>|max_rounds|ping_pong|confirm_required|resurrect_denied|not_verifier|not_verifying|no_peer|solo_relay`（**语义按实现**：`no_peer` = 一个同伴都没有即 `participants == 1`；`to_required` = 有 ≥2 个同伴但没显式给 `--to`；`solo_relay` = 单人条目上 `--submit` 的专属出口，检查点必须在 `self_delivery` **之前**，否则永远不可达）与读侧 `REASON=new_msg|not_my_turn|no_new|terminal|missing` 是**两个命名空间**（同一"条目不存在"条件在写侧是 `ERR=no_entry`、在读侧是 `REASON=missing`），表里要并排列出并给出每个码的 AI 处置动作；`no_such_participant` 的动作是"叫 verifier 先 join，别改发别人"，`self_delivery` 的动作是"终验方持柄时应 `--approve`/`--reject`"。**单人接力是 v1 非目标**：`participants == 1` 时 `--submit` 必然命中 `self_delivery`（设计 §十五 让发起方默认兼任 verifier），此时没有出口可收尾——裁定为规格外，SKILL.md 要写明"接力至少 2 个参与方，只 join 了自己就 `--stop` 或 `--wipe --force` 收尾"，并在 `participants == 1` 的 submit 分支回 `ERR=solo_relay`（与"≥2 同伴但没指定 `--to`"的 `ERR=no_peer`/`to_required` 区分开），免得把"没同伴"和"交给自己"混成一件事。
 - [ ] **Step 3: 写决策循环节** —— 把 §八退出码表**逐行**翻译成 AI 动作，含"码 3/5/2 禁止重启 waiter"的强约束句式；每次 `--post` 之后才允许起下一个 waiter；码 4 连续 3 次 → `auto --stop`（§十三第 5 项靠这句落地）。
 - [ ] **Step 4: 写发起/加入节** —— `--verifier`/`--max-rounds` 缺省值与"发起方默认兼任 owner+verifier"。
 - [ ] **Step 5: 写终态与清理节** —— owner 侧 `--confirm-exited --timeout 120` → 全员 exited 或超时即 wipe；非 owner 侧读到码 3 只 `--phase exited` 后停手。blocked 走 `--wipe {token} --force` 并先向人复述 `rounds` 与最后流痕。
