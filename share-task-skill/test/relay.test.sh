@@ -20,6 +20,14 @@ assert_eq "首建 join 记录取值（to=自己/text 空/3 个额外键）" "$(_
 assert_eq "后来 join 记录取值（to=自己/text 空）" "$(_log_vals "$BB/relay/report/log/000000002.json")" "oc||running|running|0|||"
 assert_no_file "不碰 index.json" "$BB/index.json"
 assert_no_file "不碰 topics 队列" "$BB/topics"
+# 投影坏了必须拒绝写入：按空投影覆盖会静默丢掉其他 token 的条目（§五 日志为准，恢复走 rebuild）
+printf '{"version":1,"relays":{"other":{"turn":"x"}},"tombstones":[]} ### broken\n' > "$BB/relay.json"
+out="$(relay qoder join 2>&1)"; rc=$?
+assert_eq "损坏投影时 join 退出码 1" "$rc" "1"
+assert_contains "损坏投影时报错指向 rebuild" "$out" "relay.json 已损坏"
+assert_eq "损坏投影时不追加流痕" "$(ls "$BB/relay/report/log" | wc -l | tr -d ' ')" "2"
+assert_contains "损坏投影时原文未被覆盖" "$(cat "$BB/relay.json")" "other"
+assert_no_file "损坏退出仍释放锁" "$BB/relay/report/.lock"
 setup_bb; relay claude join >/dev/null 2>&1 & relay oc join >/dev/null 2>&1 & wait
 assert_eq "并发 join 不丢流痕" "$(ls "$BB/relay/report/log" | wc -l | tr -d ' ')" "2"
 # ls 出来的文件名天然唯一，旧断言的 sort -u 永不可能失败：改成读记录里的 seq 字段判重

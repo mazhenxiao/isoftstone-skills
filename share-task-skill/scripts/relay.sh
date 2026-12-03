@@ -185,10 +185,12 @@ function readProjection() {
   try {
     proj = JSON.parse(raw);
   } catch (e) {
-    process.stderr.write("WARN: relay.json 无法解析，本次按空投影处理（用 rebuild 复原）: " + e.message + "\n");
-    return emptyProjection();
+    // 不能"按空投影继续"：relay.json 是全局单文件，用空投影覆盖会静默丢掉其他 token 的条目。
+    die("relay.json 已损坏，拒绝按空投影覆盖（先跑 rebuild 子命令从日志复原投影）: " + e.message, 1);
   }
-  if (!proj || typeof proj !== "object" || Array.isArray(proj)) return emptyProjection();
+  if (!proj || typeof proj !== "object" || Array.isArray(proj)) {
+    die("relay.json 形状不对（不是对象），拒绝按空投影覆盖（先跑 rebuild 子命令复原）: " + raw.replace(/\s+/g, " ").slice(0, 60), 1);
+  }
   if (!proj.relays || typeof proj.relays !== "object") proj.relays = {};
   if (!Array.isArray(proj.tombstones)) proj.tombstones = [];
   if (!proj.version) proj.version = 1;
@@ -197,9 +199,15 @@ function readProjection() {
 
 function writeProjection(proj) {
   const tmp = P.join(blackboard, ".relay.json." + process.pid + "." + Date.now() + ".tmp");
-  fs.writeFileSync(tmp, JSON.stringify(proj, null, 2) + "\n");
-  // 这里是"整份投影原子替换"，不是流痕取号，因此 rename 覆盖是正确用法
-  fs.renameSync(tmp, projectionFile);
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(proj, null, 2) + "\n");
+    // 这里是"整份投影原子替换"，不是流痕取号，因此 rename 覆盖是正确用法
+    fs.renameSync(tmp, projectionFile);
+  } catch (e) {
+    // 路径不可写/不可读等：裸抛会打印 V8 堆栈，与其他错误走 die 中文一行的行为不一致
+    try { fs.unlinkSync(tmp); } catch (ignored) {} // 清掉半成品临时文件，别在黑板根目录留垃圾
+    die("写 relay.json 失败: " + e.message, 1);
+  }
 }
 
 // ---- 流痕 append-only：先按日志实际最大 seq 探号，再用 wx 独占创建（§五 并发写必须解决）----
