@@ -8,7 +8,8 @@
 #   - §九 锁用 mkdir（POSIX 原子，macOS 无 flock）自旋重试，锁目录 mtime 超 10s 视为死锁抢占
 #   - §四 隔离：只写 relay.json 与 relay/，永不碰 index.json 与 topics/
 #   - 输出单行 KEY=VALUE 供 AI / waiter.sh 解析；参数错误不产生流痕，也不改投影
-#   - 退出码：0 成功 / 1 运行期错误（锁超时、写盘失败）/ 2 参数或黑板未配置
+#   - 退出码：0 成功 / 1 运行期错误（锁超时、投影损坏、写盘失败）/ 2 参数或黑板未配置
+#     被信号中止时 130（INT）/ 143（TERM），且中止前必已释放锁
 #   - bash 3.2 兼容，零第三方依赖（JSON 走 node -e，不用 jq）
 #   - 中文提示里引用变量必须写成 ${VAR}：bash 会把紧随其后的多字节字符并进变量名（set -u 下直接 unbound）
 
@@ -79,6 +80,7 @@ fi
 TIMESTAMP="$(date +%Y-%m-%dT%H:%M:%S%z)"
 
 # ---- mkdir 锁（§九：macOS 无 flock，mkdir 是 POSIX 原子操作）----
+# 计划里的 seams 对应关系：with_lock = 本段 needs_lock + acquire_lock + 下方 trap release_lock（一次调用一把锁），append_log = node 侧 appendLog()；不要另造一把锁。
 LOCK_DIR="$BLACKBOARD/relay/$TOKEN/.lock"
 LOCK_STALE_SEC=10    # 锁目录超过 10s 未更新 → 认定持锁进程已崩，抢占
 LOCK_RETRIES=200     # 自旋上限（约 20s），超时不硬等，交人工排查
@@ -119,8 +121,15 @@ acquire_lock() {
   done
 }
 
-# 崩溃/被杀时不留孤儿锁（约束 2）
-trap 'release_lock' EXIT INT TERM
+# 崩溃/被杀时不留孤儿锁（约束 2）。
+# 注意：bash 执行完 INT/TERM handler 会**返回脚本继续跑**，不会终止进程。若只写
+# trap 'release_lock' INT TERM，被杀方会在放锁之后继续写投影 = 双写（投影是读-改-写，
+# O_EXCL 救不了），且调用方对一次被杀的操作看到 rc=0。信号路径必须自己 exit（130/143）。
+# 已知残余：信号若落在 node 前台执行期间，bash 会等该子进程跑完才执行 handler（POSIX 语义），
+# 此时最后一次写入仍会落盘；只有整组投递（Ctrl-C / kill -- -pid）才会中断 node。
+trap 'release_lock' EXIT
+trap 'release_lock; exit 130' INT
+trap 'release_lock; exit 143' TERM
 
 # 写类子命令才需要加锁；读类子命令（后续的 check/status/log）落到默认分支，不加锁不写盘。
 # 新增写入动词时务必在此登记。
