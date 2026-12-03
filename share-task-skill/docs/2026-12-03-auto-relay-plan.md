@@ -67,7 +67,7 @@ share-task-skill/
 
 **Interfaces:**
 - Consumes: 无
-- Produces: `relay.sh <blackboard> <token> <platform> join [--verifier <p>] [--max-rounds <n>]` → 首行 `JOINED=<platform> SEQ=<n> PARTICIPANTS=<count> TURN=<platform> STATUS=<status>`；退出码 0 成功 / 2 参数或黑板未配置。`helpers.sh` 自身推导并导出 `ROOT`（= 插件根）、`RELAY`、`WAITER`（两个脚本绝对路径），并提供 `setup_bb`、`assert_eq <desc> <actual> <expected>`、`assert_contains <desc> <haystack> <needle>`、`assert_file`、`assert_no_file`、`relay <platform> <subcommand> [args]`（固定 token=`report`）、`done_testing`。测试文件只需 `ROOT=$(...) ; . helpers.sh` 一行样板，后续 task 不再重复定义。
+- Produces: `relay.sh <blackboard> <token> <platform> join [--verifier <p>] [--max-rounds <n>]` → 首行 `JOINED=<platform> SEQ=<n> PARTICIPANTS=<count> TURN=<当前持柄方> STATUS=<status>`；退出码 0 成功 / 2 参数或黑板未配置。**只有首个 join 方获得 `turn`**，后续 join 不夺柄（`TURN` 回显当前持柄方，不是 join 方）——否则 Task 2 "claude 先 post" 的前提不成立。`helpers.sh` 自身推导并导出 `ROOT`（= 插件根）、`RELAY`、`WAITER`（两个脚本绝对路径），并提供 `setup_bb`、`assert_eq <desc> <actual> <expected>`、`assert_contains <desc> <haystack> <needle>`、`assert_file`、`assert_no_file`、`relay <platform> <subcommand> [args]`（固定 token=`report`）、`done_testing`。测试文件只需 `ROOT=$(...) ; . helpers.sh` 一行样板，后续 task 不再重复定义。
 
 - [ ] **Step 1: 写 `test/helpers.sh`** —— `setup_bb` 用 `mktemp -d` 建临时黑板并导出 `BB`；四个 assert 累加 `PASS`/`FAIL` 计数并在 stderr 打印失败详情；`relay()` 展开为 `bash "$ROOT/scripts/relay.sh" "$BB" report "$@"`；`done_testing` 打印 `合计 N 通过 / M 失败` 并按 M 决定退出码。
 - [ ] **Step 2: 写 `test/run.sh`** —— 遍历 `test/*.test.sh` 逐个 `bash`，非零退出累加失败数，末尾汇总并 `exit`。
@@ -152,7 +152,7 @@ relay oc ack >/dev/null
 assert_contains "ack 后无新流痕" "$(relay oc check)" "REASON=no_new"
 printf 'broken{' > "$BB/relay.json"
 assert_contains "投影损坏不崩" "$(relay oc check; echo rc=$?)" "rc=0"
-assert_contains "损坏时按缺失降级" "$(relay oc check)" "REASON="
+assert_contains "损坏时按缺失降级" "$(relay oc check)" "REASON=missing"
 ```
 
 - [ ] **Step 2: 跑测试确认失败** —— `bash test/guard.test.sh`。
@@ -187,7 +187,7 @@ assert_contains "blocked 后拒 post" "$(relay claude post "x")" "ERR=terminal"
 ```
 
 - [ ] **Step 2: 跑测试确认失败** —— `bash test/relay.test.sh`。
-- [ ] **Step 3: 实现** —— 终态守卫放在写入公共入口（`post/submit/approve/reject/phase/ack` 都先过"条目存在 + 非终态"），避免每个动词重复；`ack` 在终态下仍允许（各方要推进水位后才能 `--phase exited`）。
+- [ ] **Step 3: 实现** —— **守卫顺序在此 task 一次性定型，后续 task 只往里加闸不改顺序**：条目存在 → `status` 非终态（否则 `ERR=terminal`）→ `platform == turn`（否则 `ERR=not_your_turn`）→ 动词专属校验（verifier/round/指纹）。终态守卫放在写入公共入口（`post/submit/approve/reject/phase/ack` 都先过"条目存在 + 非终态"），避免每个动词重复；`ack` 与 `phase exited` 在终态下仍允许（各方读到码 3 后要推进水位并标 exited，否则 owner 的 `--confirm-exited` 永远等不齐）。
 - [ ] **Step 4: 跑测试确认通过** —— `bash test/run.sh`。
 - [ ] **Step 5: 提交** —— `git commit -m "feat(auto-relay): approve/reject/phase 动词与状态视图"`
 
@@ -208,7 +208,7 @@ setup_bb; relay claude join --max-rounds 2 >/dev/null; relay oc join >/dev/null
 relay claude post "r1" >/dev/null; relay oc post --submit "r2" >/dev/null
 assert_contains "第三次交柄超轮次" "$(relay claude reject "r3")" "ERR=max_rounds"
 assert_contains "超限即 blocked" "$(relay claude check)" "REASON=terminal"
-assert_file "超限写了 blocked 流痕" "$BB/relay/report/log/000000004.json"
+assert_file "blocked 流痕是第 5 条" "$BB/relay/report/log/000000005.json"
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
 relay claude post "同一句话" >/dev/null; relay oc post "x" >/dev/null
 assert_contains "同向重复被拦" "$(relay claude post "同一句话")" "ERR=ping_pong"
@@ -229,24 +229,24 @@ assert_contains "同向重复被拦" "$(relay claude post "同一句话")" "ERR=
 
 **Interfaces:**
 - Consumes: Task 3 的 `relay.sh ... check`（判据复用，不重写）
-- Produces: `waiter.sh <blackboard> <token> <platform> [--interval 5] [--timeout 600] [--parent-pid <pid>] [--confirm-exited]`。退出码严格等于 §八表：`1` 有该我看的流痕 / `3` 终态到达 / `4` 超时 / `5` 条目或日志区消失 / `2` 参数错误。无 stdout 契约（可静默），判定只靠退出码。单实例锁 `relay/{token}/.waiter-<platform>.pid`。
+- Produces: `waiter.sh <blackboard> <token> <platform> [--interval 5] [--timeout 600] [--parent-pid <pid>] [--confirm-exited]`。退出码严格等于 §八表：`1` 有该我看的流痕 / `3` 终态到达 / `4` 超时 / `5` 条目或日志区消失 / `2` 参数错误；**外加 `6` 同平台已有 waiter 在跑**（Pre-flight 裁定：不复用 5，5 的语义必须保持"条目消失=全局急停"的纯粹，否则排查时分不清"被擦黑板"还是"自己起重了"；6 与 3/5 同样禁止重启）。`--confirm-exited` 供 owner 收尾用：全员 `phase=exited` → 码 3，超时未齐 → 码 4。无 stdout 契约（可静默），判定只靠退出码。单实例锁 `relay/{token}/.waiter-<platform>.pid`。
 
 - [ ] **Step 1: 写失败测试** `test/waiter.test.sh`
 
 ```bash
-setup_bb; RELAY="$ROOT/scripts/relay.sh"; WAITER="$ROOT/scripts/waiter.sh"
+setup_bb
 relay claude join >/dev/null; relay oc join >/dev/null
 "$WAITER" "$BB" report oc --interval 1 --timeout 2 >/dev/null 2>&1; assert_eq "无留言→码4超时" "$?" "4"
 relay claude post "给 oc" >/dev/null
 "$WAITER" "$BB" report oc --interval 1 --timeout 8 >/dev/null 2>&1; assert_eq "有留言→码1" "$?" "1"
-relay claude post "抢" >/dev/null; relay oc post "做完了" --submit >/dev/null; relay claude approve >/dev/null
+relay oc post "做完了" --submit >/dev/null; relay claude approve >/dev/null
 "$WAITER" "$BB" report oc --interval 1 --timeout 8 >/dev/null 2>&1; assert_eq "终态→码3" "$?" "3"
 rm -rf "$BB/relay/report"
 "$WAITER" "$BB" report oc --interval 1 --timeout 8 >/dev/null 2>&1; assert_eq "条目消失→码5" "$?" "5"
 ```
 
 - [ ] **Step 2: 跑测试确认失败** —— `bash test/waiter.test.sh`。
-- [ ] **Step 3: 实现** —— 每轮检查顺序**必须**是"条目/日志区在不在 → status 是否终态 → check 判据"，把急停信号排在最前（§八）。采样用 `bash` 内置 `SECONDS` 计超时 + `sleep`；`--parent-pid` 每轮 `kill -0` 探活，失败即退出码 5（视作条目已不可用，禁止重启）。pid 文件写入自身 `$$`，启动前若已有 pid 且 `kill -0` 存活则直接以 5 退出（闸 6），陈旧则接管。
+- [ ] **Step 3: 实现** —— 每轮检查顺序**必须**是"条目/日志区在不在 → status 是否终态 → check 判据"，把急停信号排在最前（§八）。采样用 `bash` 内置 `SECONDS` 计超时 + `sleep`；`--parent-pid` 每轮 `kill -0` 探活，失败即退出码 5（视作条目已不可用，禁止重启）。pid 文件写入自身 `$$`，启动前若已有 pid 且 `kill -0` 存活则直接以 **6** 退出（闸 6），陈旧则接管。
 - [ ] **Step 4: 跑测试确认通过** —— `bash test/run.sh`。
 - [ ] **Step 5: 补孤儿与双实例两条测试并确认通过**
 
@@ -257,8 +257,12 @@ sleep 30 & DEAD=$!; kill "$DEAD"; wait "$DEAD" 2>/dev/null
 assert_eq "宿主已死→立即码5" "$?" "5"
 "$WAITER" "$BB" report oc --interval 1 --timeout 30 >/dev/null 2>&1 & FIRST=$!
 sleep 2
-"$WAITER" "$BB" report oc --interval 1 --timeout 5 >/dev/null 2>&1; assert_eq "双实例被拒→码5" "$?" "5"
+"$WAITER" "$BB" report oc --interval 1 --timeout 5 >/dev/null 2>&1; assert_eq "双实例被拒→码6" "$?" "6"
 kill "$FIRST" 2>/dev/null; wait "$FIRST" 2>/dev/null
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+"$WAITER" "$BB" report claude --interval 1 --timeout 2 --confirm-exited >/dev/null 2>&1; assert_eq "未齐人→码4" "$?" "4"
+relay claude phase exited >/dev/null; relay oc phase exited >/dev/null
+"$WAITER" "$BB" report claude --interval 1 --timeout 5 --confirm-exited >/dev/null 2>&1; assert_eq "全员exited→码3" "$?" "3"
 ```
 
 - [ ] **Step 6: 提交** —— `git commit -m "feat(auto-relay): waiter 只读轮询器与五档退出码契约"`
@@ -307,7 +311,7 @@ assert_contains "重放复原投影" "$(relay claude rebuild)" "PARTICIPANTS=1"
 - Consumes: 全部前序 task
 - Produces: 无新接口。本 task 是约束守卫，长期驻留。
 
-- [ ] **Step 1: 写测试** —— 断言四件事：(a) 接力跑完一轮 `join`+`post` 后 `assert_no_file "$BB/index.json"` 与 `assert_no_file "$BB/topics"`；(b) 同 token 先 `produce.sh` 投一条 push 消息再 `auto --post`，`consume.sh --list` 的待消费数**不变**（证明留言没混进队列）；(c) 黑板路径用 `mktemp -d "/tmp/中文 目录.XXXXXX"` 跑通 join/post/check；(d) `git diff --quiet HEAD~7 -- scripts/produce.sh scripts/consume.sh scripts/sync-index.sh scripts/watcher.sh` 证明四个既有脚本零 diff（此条若因提交范围不稳，改为断言 `md5` 与仓库初始提交值一致）。
+- [ ] **Step 1: 写测试** —— 断言四件事：(a) 接力跑完一轮 `join`+`post` 后 `assert_no_file "$BB/index.json"` 与 `assert_no_file "$BB/topics"`；(b) 同 token 先 `produce.sh` 投一条 push 消息再 `auto --post`，`consume.sh --list` 的待消费数**不变**（证明留言没混进队列）；(c) 黑板路径用 `mktemp -d "/tmp/中文 目录.XXXXXX"` 跑通 join/post/check；(d) 四个既有脚本未被改动——**不用 `HEAD~N`**（提交数会随修复轮次漂移，测试会变脆）：改为在本 task 里用 `git show <branch-base>:share-task-skill/scripts/produce.sh | md5` 等四条命令生成基线值，硬编码进 `test/isolation.test.sh` 的断言里，branch-base 提交号写进注释。
 - [ ] **Step 2: 跑测试** —— `bash test/isolation.test.sh`；(d) 若失败说明确实污染了现有文件，**停下来修实现而不是改测试**。
 - [ ] **Step 3: 跑全量** —— `bash test/run.sh`，预期 5 个 test 文件全绿。
 - [ ] **Step 4: 提交** —— `git commit -m "test(auto-relay): 命名空间隔离、不污染既有链路与中文路径回归"`
