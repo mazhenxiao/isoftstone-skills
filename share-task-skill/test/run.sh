@@ -6,6 +6,20 @@
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TEST_DIR="$ROOT/test"
 
+# ---- 语法关卡：状态机主体是 JS，bash -n 查不了它，先过 node --check，失败即整体失败 ----
+CORE="$ROOT/scripts/relay-core.cjs"
+if ! command -v node >/dev/null 2>&1; then
+  echo "FAIL: 未找到 node，无法执行 node --check $CORE" >&2
+  exit 1
+fi
+if core_err="$(node --check "$CORE" 2>&1)"; then
+  echo "语法关卡: node --check scripts/relay-core.cjs → OK"
+else
+  echo "FAIL: node --check scripts/relay-core.cjs 未通过，测试中止" >&2
+  printf '%s\n' "$core_err" >&2
+  exit 1
+fi
+
 files_total=0
 files_failed=0
 failed_names=""
