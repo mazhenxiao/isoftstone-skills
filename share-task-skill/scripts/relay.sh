@@ -10,6 +10,8 @@
 #   - §九 锁用 mkdir（POSIX 原子，macOS 无 flock）自旋重试，锁目录 mtime 超 10s 视为死锁抢占；
 #     node 侧 appendLog 开头断言锁目录存在，漏登记 needs_lock 的动词会响亮失败而非静默无锁写
 #   - §四 隔离：只写 relay.json 与 relay/，永不碰 index.json 与 topics/
+#   - §六 介入判据只在 check 一处实现（Task 5 的 waiter 复用它的输出）：check 纯只读、不加锁、
+#     投影坏了也只降级不重建；ack 只推水位、不写流痕，但它是投影的读-改-写，故与 join/post 同锁
 #   - 输出单行 KEY=VALUE 供 AI / waiter.sh 解析；参数错误不产生流痕，也不改投影
 #   - §九 守卫类拒绝走 stdout 首行 ERR=<code>（no_entry / terminal / not_your_turn / self_delivery /
 #     no_peer / to_required / no_such_participant:<p>）+ 退出码 1，且日志与投影零新增；参数错误才是 stderr + 2
@@ -28,27 +30,43 @@ usage() {
   blackboard  黑板根目录（绝对路径，需已存在）
   token       任务口令（如 report）
   platform    本平台标识（claude / oc / qodercli …），即调用方自己
-  subcommand  动作；当前支持 join / post / submit
+  subcommand  动作；当前支持 join / post / submit / check / ack
   args        join: [--verifier <platform>] [--max-rounds <n>]
               post:  <正文> [--to <platform>] [--submit]；正文以 -- 开头时写成 post -- "<正文>"
               submit: <正文>（= post --submit 的别名；收件人恒为 verifier，给 --to 只会 WARN 后忽略，
                       verifier 已持柄时会被拒——该 approve/reject，不该再交一次柄）
+              check: 无参数。§六 介入判据的唯一实现处，纯只读：不加锁、不建目录、不写任何文件，
+                     Task 5 的 waiter 复用它，不得另写一份判据
+              ack:   无参数。把 participants.<platform>.lastSeenSeq 推到日志当前 maxSeq；
+                     不写流痕（§五 8 种 kind 里没有 ack），但它是投影的读-改-写 → 与 join/post 同锁
 
 成功输出（单行 KEY=VALUE）:
   join   JOINED=<platform> SEQ=<n> PARTICIPANTS=<count> TURN=<持柄方> STATUS=<status>
+         TURN=- 表示条目没有持柄方（手工损坏/从未交柄的投影）：无人持柄 = 谁都不能 post
   post   POSTED=<seq> TURN=<新持柄方> ROUND=<n> STATUS=handoff|verifying
+  check  PENDING=1|0 REASON=<new_msg|not_my_turn|no_new|terminal|missing> MAX_SEQ=<n> MY_SEQ=<n>
+         TURN=<p> STATUS=<s> TAIL_KIND=<k> TAIL_TO=<p> ROUND=<n> MAX_ROUNDS=<n>
+         十个键每次调用都在（缺值给 - / 空串 / 0），解析方不必分支判键；判据本体：
+           PENDING=1 ⟺ status ∈ {handoff,verifying} && turn == 我 && MAX_SEQ > MY_SEQ
+                        && TAIL_KIND ∈ {msg,reject} && (TAIL_KIND == reject || TAIL_TO == 我)
+         MAX_SEQ/TAIL_* 扫日志得出（日志为准），STATUS/TURN/MY_SEQ 读投影得出。
+         条目不存在或投影读不出/损坏 → PENDING=0 REASON=missing 且退出码仍为 0：读侧只降级、
+         永不重建投影；损坏（非缺失）时另往 stderr 打一行 WARN=projection_unreadable
+  ack    ACKED=<seq> 推进后的水位（只前进不回退）；终态下仍允许（读到码 3 后要推水位再标 exited）
 被拒时首行 ERR=<code>（退出码 1，日志与投影零新增；按守卫顺序排列）:
   no_entry 条目不存在            terminal 已 approved/blocked（闸 5）
   not_your_turn 调用方不持柄（闸 1 写侧，含投影缺 turn 的 fail-closed）
   self_delivery 收件人 = 自己（含 --submit 且 verifier 就是自己；永不交柄给自己）
   no_peer  除自己外没有参与方（叫对方先 join）    to_required 参与方 ≥3 必须显式 --to
-  no_such_participant:<p> 收件人不是参与方
+  no_such_participant:<p> 收件人不是参与方（ack 复用此码表示"你还没 join"，它不会静默建参与者）
 
 示例:
   relay.sh /path/to/blackboard report claude join
   relay.sh /path/to/blackboard report oc join --max-rounds 4
   relay.sh /path/to/blackboard report claude post "需 GET /api/list?kw="
   relay.sh /path/to/blackboard report oc post "接口就绪" --submit
+  relay.sh /path/to/blackboard report oc check
+  relay.sh /path/to/blackboard report oc ack
 
 退出码: 0 成功 / 1 运行期错误 / 2 参数或黑板未配置
 EOF
@@ -168,11 +186,14 @@ trap 'release_lock' EXIT
 trap 'release_lock; exit 130' INT
 trap 'release_lock; exit 143' TERM
 
-# 写类子命令才需要加锁；读类子命令（后续的 check/status/log）落到默认分支，不加锁不写盘。
+# 写类子命令才需要加锁；纯读类子命令（check，以及后续的 status/log）落到默认分支：
+# 不加锁、不建目录、不写盘 —— check 是 Task 5 waiter 每 5s 调一次的判据，加锁会把读侧拖进写侧竞争。
+# ack 例外要登记：它一条流痕都不写（§五 8 种 kind 里没有 ack），但它是 relay.json 的读-改-写，
+# 与 join/post 抢同一份投影，不登记就会在无锁状态下撕掉别人的更新。
 # 新增写入动词时务必在此登记。
 needs_lock() {
   case "$1" in
-    join | post | submit) return 0 ;;
+    join | post | submit | ack) return 0 ;;
     *) return 1 ;;
   esac
 }

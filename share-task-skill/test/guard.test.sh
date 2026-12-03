@@ -1,0 +1,170 @@
+#!/usr/bin/env bash
+# guard.test.sh — Task 3：check 介入判据（设计 §六 的唯一实现处）与 ack 水位推进
+#                — check 的 stdout 是 Task 5 waiter 的退出码输入、Task 9 SKILL.md 的解析面，
+#                  所以这里钉的不只是"判对没判对"，还有"键集合与取值形状"（契约一旦定死不再改形）
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"; . "$ROOT/test/helpers.sh"; setup_bb
+
+# 局部探针：test/helpers.sh 是受保护文件（只增不改），本 task 用到的读侧探针放在自己文件里
+_log_count() { ls "$BB/relay/report/log" 2>/dev/null | wc -l | tr -d ' '; }
+_stderr_bytes() { wc -c <"$1" | tr -d ' '; }
+# 手工改投影 —— 设计 §十三 item 6 认可的损坏手段；running / 终态 / seq 说谎这些形状写侧到不了，
+# 只能在此构造，属于合法的读侧降级测试（判据必须对"投影不干净"这件事表现确定）
+_set_status() { node -e 'const fs=require("fs"),f=process.argv[1],j=JSON.parse(fs.readFileSync(f,"utf8"));j.relays.report.status=process.argv[2];fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$BB/relay.json" "$1"; }
+_set_proj_seq() { node -e 'const fs=require("fs"),f=process.argv[1],j=JSON.parse(fs.readFileSync(f,"utf8"));j.relays.report.seq=Number(process.argv[2]);fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$BB/relay.json" "$1"; }
+_has_key() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(Object.prototype.hasOwnProperty.call(j.relays.report.participants,process.argv[2]))' "$BB/relay.json" "$1"; }
+# 改写尾部流痕：reject 动词要到 Task 4 才存在，而 §六 判据的尾记录分支现在就得钉住
+_patch_tail() { node -e 'const fs=require("fs"),P=require("path"),d=process.argv[1];const ns=fs.readdirSync(d).filter(function(n){return /^[0-9]{9}\.json$/.test(n)}).sort();const f=P.join(d,ns[ns.length-1]);const j=JSON.parse(fs.readFileSync(f,"utf8"));j.kind=process.argv[2];j.to=process.argv[3];fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$BB/relay/report/log" "$1" "$2"; }
+# 整棵黑板的指纹（node 内置 crypto，零第三方依赖）：目录也计入，证明 check 一个字节、一个目录都不动
+_tree_sum() { node -e 'const fs=require("fs"),P=require("path"),c=require("crypto"),root=process.argv[1];const walk=function(d,pre){const out=[];for(const n of fs.readdirSync(d).sort()){const rel=pre?pre+"/"+n:n,f=P.join(d,n);if(fs.statSync(f).isDirectory()){out.push("D "+rel);out.push.apply(out,walk(f,rel));}else{out.push("F "+rel+" "+fs.readFileSync(f,"utf8"));}}return out;};console.log(c.createHash("sha256").update(walk(root,"").join("\n")).digest("hex").slice(0,16));' "$BB"; }
+# check 键集合（Task 5/9 假设"每次调用 10 键全在"，缺值用空串/0 占位）
+_missing_keys() {
+  local miss="" k
+  for k in PENDING REASON MAX_SEQ MY_SEQ TURN STATUS TAIL_KIND TAIL_TO ROUND MAX_ROUNDS; do
+    case "$1" in
+    *"$k="*) : ;;
+    *) miss="$miss $k" ;;
+    esac
+  done
+  printf '%s\n' "${miss# }"
+}
+
+# ---- brief Step 1 原文（逐字采用；外层大括号只是把这段的 stderr 收进文件，
+#      免得损坏投影场景必然打出的 WARN 行污染 test/run.sh 的批注输出）----
+brief_err="${BB}/brief.err" # 块内首行就是 setup_bb，会换掉 BB，收集路径必须先钉住
+{
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+assert_contains "oc 该动手"   "$(relay oc check)"   "PENDING=1"
+assert_contains "oc 知道原因"  "$(relay oc check)"  "REASON=new_msg"
+assert_contains "claude 不该动" "$(relay claude check)" "PENDING=0"
+assert_contains "claude 原因是非持柄" "$(relay claude check)" "REASON=not_my_turn"
+relay oc ack >/dev/null
+assert_contains "ack 后无新流痕" "$(relay oc check)" "REASON=no_new"
+printf 'broken{' > "$BB/relay.json"
+assert_contains "投影损坏不崩" "$(relay oc check; echo rc=$?)" "rc=0"
+assert_contains "损坏时按缺失降级" "$(relay oc check)" "REASON=missing"
+} 2>"$brief_err"
+assert_contains "brief 现场的损坏投影给了 WARN" "$(cat "$brief_err")" "WARN=projection_unreadable"
+assert_eq "brief 现场两次降级 check 共两行 WARN" "$(wc -l <"$brief_err" | tr -d ' ')" "2"
+# ---- 输出契约：单行 10 键、顺序与取值逐字钉死 ----
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+out="$(relay oc check)"
+assert_eq "check 10 键齐全（持柄方视角）" "$(_missing_keys "$out")" ""
+assert_eq "check 只输出一行" "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "1"
+assert_eq "check 整行形状（该我动手）" "$out" \
+  "PENDING=1 REASON=new_msg MAX_SEQ=3 MY_SEQ=2 TURN=oc STATUS=handoff TAIL_KIND=msg TAIL_TO=oc ROUND=1 MAX_ROUNDS=12"
+assert_eq "check 整行形状（非持柄方视角）" "$(relay claude check)" \
+  "PENDING=0 REASON=not_my_turn MAX_SEQ=3 MY_SEQ=3 TURN=oc STATUS=handoff TAIL_KIND=msg TAIL_TO=oc ROUND=1 MAX_ROUNDS=12"
+assert_contains "未 join 的平台也能判（水位按 0 计）" "$(relay qoder check)" "PENDING=0 REASON=not_my_turn MAX_SEQ=3 MY_SEQ=0"
+# check 是纯只读：不加锁、不写盘、不碰别人的锁（Task 5 每 5s 调一次，任何写入都是并发事故）
+_before="$(_tree_sum)"
+mkdir "$BB/relay/report/.lock"
+out="$(relay oc check)"; c_rc=$?
+assert_contains "别人持锁时 check 照样出判据（不等锁）" "$out" "PENDING=1"
+assert_eq "别人持锁时 check 退出码 0" "$c_rc" "0"
+assert_file "check 不碰别人的锁" "$BB/relay/report/.lock"
+rmdir "$BB/relay/report/.lock"
+assert_eq "check 不改黑板一个字节（含目录）" "$(_tree_sum)" "$_before"
+relay oc check >/dev/null 2>"$BB/c.err"
+assert_no_file "check 不自建锁目录" "$BB/relay/report/.lock"
+assert_eq "check 正常路径不写 stderr" "$(_stderr_bytes "$BB/c.err")" "0"
+# ---- §六 各短路分支 ----
+# 条目不存在（未配置 / 已 wipe）：REASON=missing 且必须安静（waiter 常态轮询它）
+setup_bb
+relay oc check >"$BB/miss.out" 2>"$BB/miss.err"; miss_rc=$?
+assert_eq "无条目 → check 退出码 0（不崩）" "$miss_rc" "0"
+assert_contains "无条目 REASON=missing" "$(cat "$BB/miss.out")" "REASON=missing"
+assert_contains "无条目 PENDING=0" "$(relay oc check)" "PENDING=0 REASON=missing"
+assert_contains "无条目时数值键占位" "$(relay oc check)" "MAX_SEQ=0 MY_SEQ=0 TURN=- STATUS=-"
+assert_eq "无条目时 10 键仍齐全" "$(_missing_keys "$(cat "$BB/miss.out")")" ""
+assert_eq "无条目时不写 stderr" "$(_stderr_bytes "$BB/miss.err")" "0"
+assert_no_file "无条目时 check 不建目录" "$BB/relay"
+# status 前置条件（§六 判据第一条）：running 既不是终态也不在 {handoff,verifying} 里，
+# 此时即使 turn==我、水位落后、尾痕是指向我的 msg，也不得判定该动手。写侧正常到不了这个
+# 形状（交柄必进 handoff/verifying），只能手工构造 —— 契约不允许新增 REASON 值，故回 no_new。
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+_set_status running
+assert_contains "running 下持柄方也不动手" "$(relay oc check)" "PENDING=0 REASON=no_new"
+assert_contains "running 时水位仍如实回显" "$(relay oc check)" "MAX_SEQ=3 MY_SEQ=2"
+_set_status approved
+assert_contains "approved → terminal" "$(relay oc check)" "REASON=terminal"
+_set_status blocked
+assert_contains "blocked → terminal（Task 5 靠它出码 3）" "$(relay oc check)" "REASON=terminal"
+assert_contains "终态优先于水位（同一现场只有一个 REASON）" "$(relay oc check)" "PENDING=0 REASON=terminal MAX_SEQ=3 MY_SEQ=2"
+# 尾记录分支：join 这类痕不构成介入（maxSeq 前进了也不行）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+relay oc ack >/dev/null
+relay oc post "回 claude" >/dev/null
+relay claude ack >/dev/null
+relay qoder join >/dev/null
+assert_eq "join 尾痕整行形状（水位前进了也不算介入）" "$(relay claude check)" \
+  "PENDING=0 REASON=no_new MAX_SEQ=5 MY_SEQ=4 TURN=claude STATUS=handoff TAIL_KIND=join TAIL_TO=qoder ROUND=2 MAX_ROUNDS=12"
+assert_contains "join 尾痕不构成介入" "$(relay claude check)" "PENDING=0 REASON=no_new"
+# MAX_SEQ 来自日志（真相），不是投影里那个可能说谎的 seq
+_set_proj_seq 99
+assert_contains "投影 seq 说谎不影响 MAX_SEQ" "$(relay claude check)" "MAX_SEQ=5"
+assert_contains "投影 seq 说谎时判据不变" "$(relay claude check)" "PENDING=0 REASON=no_new"
+# reject 尾痕：§六 的 (kind == reject || to == 我) 前半。reject 动词到 Task 4 才落地，
+# 这里手工把尾痕改成 kind=reject/to=""，把读侧分支提前钉住（日志由测试自己写，可确定复现）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+_patch_tail reject ""
+assert_contains "reject 尾痕如实回显" "$(relay oc check)" "TAIL_KIND=reject TAIL_TO="
+assert_contains "reject 尾痕构成介入" "$(relay oc check)" "PENDING=1 REASON=new_msg"
+assert_contains "reject 尾痕下非持柄方仍不动" "$(relay claude check)" "PENDING=0 REASON=not_my_turn"
+# ---- ack：水位推进 ----
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+assert_contains "ack 回报水位" "$(relay oc ack)" "ACKED=3"
+assert_eq "ack 只输出一行" "$(printf '%s\n' "$(relay oc ack)" | wc -l | tr -d ' ')" "1"
+assert_contains "ack 幂等（重复 ack 不回退水位）" "$(relay oc ack)" "ACKED=3"
+assert_eq "ack 不产生流痕（§五 8 种 kind 里没有 ack）" "$(_log_count)" "3"
+assert_contains "ack 后水位追平 maxSeq" "$(relay oc check)" "MAX_SEQ=3 MY_SEQ=3"
+assert_contains "ack 后 no_new" "$(relay oc check)" "PENDING=0 REASON=no_new"
+assert_contains "ack 不改 turn/status" "$(relay oc check)" "TURN=oc STATUS=handoff"
+assert_no_file "ack 释放锁" "$BB/relay/report/.lock"
+# 终态下 ack 仍允许（§八 码 3：各方读到终态要推水位再标 exited，否则 owner 的 --confirm-exited
+# 永远等不齐；计划 Task 4 明确 ack 豁免终态守卫，因为 ack 一条流痕都不写）
+_set_status approved
+assert_contains "终态下 ack 仍可行" "$(relay oc ack)" "ACKED=3"
+# 未 join 的平台：绝不静默新建参与者（参与者只能由 join 登记），按既有拒绝码返回
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+out="$(relay qoder ack 2>"$BB/ack.err")"; ack_rc=$?
+assert_contains "未 join 的平台 ack 被拒" "$out" "ERR=no_such_participant:qoder"
+assert_eq "ack 被拒退出码 1" "$ack_rc" "1"
+assert_eq "ack 被拒不写 stderr" "$(_stderr_bytes "$BB/ack.err")" "0"
+assert_eq "ack 被拒零流痕" "$(_log_count)" "3"
+assert_eq "ack 被拒不新建参与者" "$(_has_key qoder)" "false"
+assert_no_file "ack 被拒不留锁" "$BB/relay/report/.lock"
+# 条目不存在 → 既有码 no_entry（写侧拒绝走 stdout，与 post 同口径）
+setup_bb
+out="$(relay claude ack 2>"$BB/ack2.err")"; ack_rc=$?
+assert_contains "无条目时 ack 被拒" "$out" "ERR=no_entry"
+assert_eq "无条目时 ack 退出码 1" "$ack_rc" "1"
+assert_eq "无条目时 ack 不写 stderr" "$(_stderr_bytes "$BB/ack2.err")" "0"
+assert_no_file "无条目时 ack 不建投影" "$BB/relay.json"
+assert_no_file "无条目时 ack 不留空目录" "$BB/relay"
+# 投影损坏时 ack 必须响亮失败：它是投影写者，绝不能按空投影覆盖（Task 1 的既有裁定）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+printf 'broken{' > "$BB/relay.json"
+out="$(relay oc ack 2>"$BB/ack3.err")"; ack_rc=$?
+assert_eq "损坏投影时 ack 退出码 1" "$ack_rc" "1"
+assert_contains "损坏投影时 ack 报错指向损坏" "$(cat "$BB/ack3.err")" "relay.json 已损坏"
+assert_eq "损坏投影时 ack 不追加流痕" "$(_log_count)" "3"
+assert_contains "损坏投影时 ack 不覆盖原文" "$(cat "$BB/relay.json")" "broken{"
+# 损坏投影下的 check：日志仍是真相，水位/尾记录照旧，只有投影侧字段降级
+out="$(relay oc check 2>"$BB/c2.err")"
+assert_contains "损坏时 MAX_SEQ 仍来自日志" "$out" "MAX_SEQ=3"
+assert_contains "损坏时尾记录仍在" "$out" "TAIL_KIND=msg TAIL_TO=oc"
+assert_contains "损坏时投影字段占位" "$out" "MY_SEQ=0 TURN=- STATUS=-"
+assert_contains "损坏时给出 WARN" "$(cat "$BB/c2.err")" "WARN=projection_unreadable"
+assert_eq "WARN 只写一行" "$(wc -l <"$BB/c2.err" | tr -d ' ')" "1"
+assert_eq "损坏时 10 键仍齐全" "$(_missing_keys "$out")" ""
+assert_contains "check 绝不重建投影（坏文件原样留着）" "$(cat "$BB/relay.json")" "broken{"
+assert_eq "check 降级路径同样不写日志" "$(_log_count)" "3"
+done_testing

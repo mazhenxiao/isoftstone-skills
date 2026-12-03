@@ -38,6 +38,9 @@ const lockDir = P.join(blackboard, "relay", token, ".lock"); // bash 侧 acquire
 const DEFAULT_MAX_ROUNDS = 12;
 // §六 status 枚举里的终态集合：进入后拒绝一切写日志请求（闸 5"终态不可回退"）
 const TERMINAL_STATUS = { approved: 1, blocked: 1 };
+// §六 介入判据的第一条：只有这两种 status 才可能"该我动手"。running（我正在干活）与 idle
+// 都不在其中——判据是合取式，status 不满足就是不动手，契约不给它单独的 REASON，回 no_new。
+const ACTIONABLE_STATUS = { handoff: 1, verifying: 1 };
 const pad9 = (n) => String(n).padStart(9, "0");
 // 平台名可能撞上 Object.prototype 键（__proto__/constructor），只用自有属性判定参与方
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
@@ -99,6 +102,36 @@ function readProjection() {
   return proj;
 }
 
+// 读侧专用投影读取（check 用）：与 readProjection 的区别是 **既不 die 也绝不重建**。
+// §五 的"日志为准 + rebuild 复原"是写侧与人工恢复的职责；check 每 5s 被 waiter 调一次，
+// 若它顺手重建投影，就等于把唯一写者的位置让给了读侧（并发写事故）。所以：
+// 文件不存在 → 空投影且**不打 WARN**（未配置/已 wipe 是常态，吵起来会淹掉 waiter 的日志）；
+// 存在但读不出/解析失败/形状不对 → 返回 proj:null + 一行 WARN=projection_unreadable（rc 仍 0），
+// 由调用方降级为 REASON=missing。不新增 ERR 码：这不是拒绝，是降级。
+function readProjectionForRead() {
+  let raw;
+  try {
+    raw = fs.readFileSync(projectionFile, "utf8");
+  } catch (e) {
+    if (e.code === "ENOENT") return { proj: emptyProjection(), degraded: false };
+    process.stderr.write("WARN=projection_unreadable 读取 relay.json 失败，check 按缺失降级（不重建投影）: " + e.message + "\n");
+    return { proj: null, degraded: true };
+  }
+  let proj;
+  try {
+    proj = JSON.parse(raw);
+  } catch (e) {
+    process.stderr.write("WARN=projection_unreadable relay.json 已损坏，check 按缺失降级（复原请跑 rebuild）: " + e.message + "\n");
+    return { proj: null, degraded: true };
+  }
+  if (!proj || typeof proj !== "object" || Array.isArray(proj) ||
+      !proj.relays || typeof proj.relays !== "object" || Array.isArray(proj.relays)) {
+    process.stderr.write("WARN=projection_unreadable relay.json 形状不对，check 按缺失降级（复原请跑 rebuild）\n");
+    return { proj: null, degraded: true };
+  }
+  return { proj: proj, degraded: false };
+}
+
 function writeProjection(proj) {
   const tmp = P.join(blackboard, ".relay.json." + process.pid + "." + Date.now() + ".tmp");
   try {
@@ -130,6 +163,26 @@ function maxLogSeq() {
     }
   }
   return max;
+}
+
+// 尾部流痕扫描（check 用）：MAX_SEQ 与尾记录只能来自日志（§五 日志为准），投影坏了也照得见。
+// 日志区不存在 → 全 0/空；尾文件读不出或 JSON 坏了 → kind/to 留空（判据自然落到"尾记录不构成
+// 介入"），绝不因为现场脏就抛栈——check 是 waiter 的输入，必须永远给得出一个形状。
+function tailFromLog() {
+  const max = maxLogSeq();
+  const tail = { max: max, kind: "", to: "" };
+  if (!max) return tail;
+  let rec;
+  try {
+    rec = JSON.parse(fs.readFileSync(P.join(logDir, pad9(max) + ".json"), "utf8"));
+  } catch (e) {
+    return tail;
+  }
+  if (rec && typeof rec === "object" && !Array.isArray(rec)) {
+    if (typeof rec.kind === "string") tail.kind = rec.kind;
+    if (typeof rec.to === "string") tail.to = rec.to;
+  }
+  return tail;
 }
 
 function appendLog(record) {
@@ -370,12 +423,111 @@ function doPost(forceSubmit) {
   );
 }
 
+// ---- check：§六 介入判据的唯一实现处（Task 5 的 waiter 复用本输出，不得另写一份判据）----
+// 纯只读：不加锁（relay.sh 的 needs_lock 里没有它）、不写任何文件、永不重建投影。
+// 输出契约是一行 10 键，Task 5/9 的解析靠"键永远都在"这个假设，所以任何分支都不许省键：
+//   PENDING=1|0 REASON=<new_msg|not_my_turn|no_new|terminal|missing> MAX_SEQ=<n> MY_SEQ=<n>
+//   TURN=<p> STATUS=<s> TAIL_KIND=<k> TAIL_TO=<p> ROUND=<n> MAX_ROUNDS=<n>
+// 取值来源分工（§五 日志为准）：MAX_SEQ / TAIL_* 扫日志目录得出，STATUS / TURN / MY_SEQ 读投影；
+// 投影读不出或损坏 → REASON=missing + 一行 WARN=projection_unreadable + rc 仍 0（降级不是拒绝）。
+// TURN/STATUS 缺失用 "-"（沿用 rejectWith 的既有口径），TAIL_* 用空串（§五 统一 9 键里 to 的
+// 填充值本来就是空串），数值缺失用 0。
+function doCheck() {
+  if (rest.length) die("check 不接受参数：check（只读介入判据）: " + rest.join(" "), 2);
+  const tail = tailFromLog();
+  const read = readProjectionForRead();
+  const entry = read.proj ? read.proj.relays[token] : null;
+  const has = !!entry && typeof entry === "object" && !Array.isArray(entry);
+  const view = {
+    PENDING: 0,
+    REASON: "missing", // 条目不存在 / 投影损坏都落到这里（读侧唯一的"没法判"出口）
+    MAX_SEQ: tail.max,
+    MY_SEQ: 0,
+    TURN: "-",
+    STATUS: "-",
+    TAIL_KIND: tail.kind,
+    TAIL_TO: tail.to,
+    ROUND: 0,
+    MAX_ROUNDS: 0
+  };
+  if (has) {
+    const ps = entry.participants && typeof entry.participants === "object" ? entry.participants : {};
+    const mine = own(ps, platform) && ps[platform] && typeof ps[platform] === "object" ? ps[platform] : null;
+    if (mine && typeof mine.lastSeenSeq === "number") view.MY_SEQ = mine.lastSeenSeq;
+    view.TURN = entry.turn || "-";
+    view.STATUS = entry.status || "-";
+    if (typeof entry.round === "number") view.ROUND = entry.round;
+    if (typeof entry.maxRounds === "number") view.MAX_ROUNDS = entry.maxRounds;
+    // 短路顺序即"先报哪条不满足"（§六 本体是合取式，顺序只影响 REASON 的可读性）：
+    // 终态 → status 不在 {handoff,verifying} → 非持柄 → 无新流痕 → 尾记录不构成介入。
+    // 非持柄排在水位之前：对 AI 来说"柄不在你手上"比"你没有新东西可读"更有指导性，
+    // 且 brief 的 Step 1 测试正是按这个顺序钉的（发起方 post 后自查 → not_my_turn）。
+    if (own(TERMINAL_STATUS, entry.status)) {
+      view.REASON = "terminal"; // Task 5 靠它出码 3
+    } else if (!own(ACTIONABLE_STATUS, entry.status)) {
+      view.REASON = "no_new"; // running / idle / 脏 status：不是终态，但也不该动手
+    } else if (entry.turn !== platform) {
+      view.REASON = "not_my_turn"; // 闸 1 读侧：只推水位不动手（水位由 ack 推进）
+    } else if (tail.max <= view.MY_SEQ) {
+      view.REASON = "no_new"; // 水位已追平（post 隐含 ack，或刚 ack 过）
+    } else if (tail.kind === "reject" || (tail.kind === "msg" && tail.to === platform)) {
+      view.PENDING = 1; // §六：reject 不再要求 to==我，msg 必须指名给我
+      view.REASON = "new_msg";
+    } else {
+      view.REASON = "no_new"; // 尾痕是 join/phase/timeout 这类不构成介入的 kind
+    }
+  }
+  process.stdout.write(
+    "PENDING=" + view.PENDING +
+    " REASON=" + view.REASON +
+    " MAX_SEQ=" + view.MAX_SEQ +
+    " MY_SEQ=" + view.MY_SEQ +
+    " TURN=" + view.TURN +
+    " STATUS=" + view.STATUS +
+    " TAIL_KIND=" + view.TAIL_KIND +
+    " TAIL_TO=" + view.TAIL_TO +
+    " ROUND=" + view.ROUND +
+    " MAX_ROUNDS=" + view.MAX_ROUNDS + "\n"
+  );
+}
+
+// ---- ack：把"我读到哪了"的水位推到当前 maxSeq（§六：不 ack 则判据永远重新满足）----
+// 不写任何流痕（§五 的 8 种 kind 里没有 ack），只改 participants.<me>.lastSeenSeq，
+// 因此它是**投影写者**：relay.sh 的 needs_lock 必须登记 ack（漏了就会被 appendLog 之外的
+// 无锁读-改-写撕掉别人的更新）。它豁免 §九 终态守卫是计划明文裁定的（Task 4）：
+// waiter 出码 3 后各方要推水位再标 exited，否则 owner 的 --confirm-exited 永远等不齐。
+function doAck() {
+  if (rest.length) die("ack 不接受参数：ack（把水位推到当前 maxSeq）: " + rest.join(" "), 2);
+  const proj = readProjection(); // 严格读：损坏/形状不对一律 die，绝不按空投影覆盖
+  const entry = proj.relays[token];
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    rejectWith("no_entry"); // 写侧拒绝口径与 post 一致：stdout 首行 ERR= + rc 1 + 零写入
+    return;
+  }
+  const ps = entry.participants && typeof entry.participants === "object" ? entry.participants : {};
+  const me = own(ps, platform) && ps[platform] && typeof ps[platform] === "object" ? ps[platform] : null;
+  if (!me) {
+    // 不静默新建参与者：登记参与者是 join 的专属职责，让 ack 顺手建人等于开一条绕过 join 的后门
+    rejectWith("no_such_participant:" + platform, entry);
+    return;
+  }
+  const max = maxLogSeq(); // 水位目标是日志真相，不是可能说谎的 entry.seq
+  const cur = typeof me.lastSeenSeq === "number" ? me.lastSeenSeq : 0;
+  me.lastSeenSeq = max > cur ? max : cur; // 只前进不回退（手工删日志/未 rebuild 时 cur 可能更大）
+  me.updatedAt = at;
+  entry.updatedAt = at;
+  writeProjection(proj);
+  process.stdout.write("ACKED=" + me.lastSeenSeq + "\n");
+}
+
 const handlers = {
   join: doJoin,
   post: doPost,
   submit: function () {
     doPost(true);
-  }
+  },
+  check: doCheck,
+  ack: doAck
 };
 if (!own(handlers, sub)) {
   die("未知子命令: [" + sub + "]（当前支持: " + Object.keys(handlers).join(", ") + "）", 2);

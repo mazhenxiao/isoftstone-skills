@@ -199,6 +199,7 @@ sed -e '/existsSync(lockDir)/d' \
     "$ROOT/scripts/relay-core.cjs" >"$probe_core"
 assert_eq "探针副本已去掉未持锁断言（否则两个写者会串行化）" "$(grep -c 'existsSync(lockDir)' "$probe_core")" "0"
 assert_contains "探针副本已插入 EEXIST 标记（否则测不到分支）" "$(cat "$probe_core")" "OEXCL_RETRY"
+assert_contains "探针副本已加宽探号→写号窗口（真实窗口只有纳秒级，不加宽基本撞不上）" "$(cat "$probe_core")" "while (Date.now() - t0 < 50)"
 assert_contains "探针副本未改动取号 flag" "$(cat "$probe_core")" 'flag: "wx"'
 assert_eq "生产 core 仍保留未持锁断言（不给生产开后门）" "$(grep -c 'existsSync(lockDir)' "$ROOT/scripts/relay-core.cjs")" "1"
 probe_ts="$(date +%Y-%m-%dT%H:%M:%S%z)"
@@ -219,9 +220,7 @@ while [ "$markers" -eq 0 ] && [ "$probe_round" -lt 8 ]; do
   wait "$w2" || true
   markers=$((markers + $(grep -c 'OEXCL_RETRY' "$probe_err")))
 done
-hit=0
-if [ "$markers" -gt 0 ]; then hit=1; fi
-assert_eq "post ∥ join 撞号时 O_EXCL 重试分支被命中（共试 $probe_round 轮，命中 $markers 次）" "$hit" "1"
+assert_eq "post ∥ join 撞号时 O_EXCL 重试分支被命中（$probe_round 轮命中 $markers 次）" "$markers" "1"
 assert_eq "post ∥ join 两条记录俱在" "$(_log_count)" "5"
 assert_eq "post ∥ join seq 连续无重复（未被 rename 式覆盖）" "$(node -e 'const fs=require("fs"),d=process.argv[1];console.log(fs.readdirSync(d).map(f=>JSON.parse(fs.readFileSync(d+"/"+f,"utf8")).seq).sort((a,b)=>a-b).join(" "))' "$BB/relay/report/log")" "1 2 3 4 5"
 assert_eq "post ∥ join 撞号后日志区无空文件" "$(node -e 'const fs=require("fs"),d=process.argv[1];console.log(fs.readdirSync(d).filter(f=>fs.statSync(d+"/"+f).size===0).length)' "$BB/relay/report/log")" "0"
