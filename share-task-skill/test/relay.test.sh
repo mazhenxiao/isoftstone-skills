@@ -143,4 +143,88 @@ assert_contains "no_peer 带参与方计数" "$(relay claude post "只有我一�
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null; relay qoder join >/dev/null
 assert_contains "≥3 方省 --to 仍是 to_required" "$(relay claude post "三方缺省收件人")" "ERR=to_required"
 assert_contains "to_required 带参与方计数" "$(relay claude post "三方缺省收件人")" "PARTICIPANTS=3"
+# ---- Task 3 Step 0：Task 2 复审遗留的 3 条硬化项 ----
+# 投影 turn 的原始值（缺失回报 "-"）：join 侧 fail-closed 要钉的是"投影里到底有没有 turn"，
+# 而不是 join 回显了什么——回显可以骗人，投影才是下一个动词读到的东西
+_turn_raw() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report;console.log(j.turn||"-")' "$BB/relay.json"; }
+# 硬化 1：自旋等锁的竞争者，父目录被赢家放锁后 rmdir 掉，不得因此永久 ENOENT 假超时。
+# 现场（无条目时两个进程同时 post）：双方都只会走 no_entry 拒绝 = 零写入，但赢家在
+# release_lock 之后 rmdir relay/report/，输家此刻正睡在 0.1s 重试里，它下一轮 mkdir .lock
+# 拿到的是 ENOENT，而 _dir_mtime 读不出来 → 不判陈旧 → 一路自旋到 LOCK_RETRIES 上限，
+# 表现为一次虚假的「ERROR: 获取 relay 锁超时」（rc=1、耗时数十秒）。
+setup_bb
+relay claude post "并发都要被拒" >"$BB/rk1" 2>"$BB/rk1.err" &
+k1=$!
+relay claude post "并发都要被拒" >"$BB/rk2" 2>"$BB/rk2.err" &
+k2=$!
+rk1=0; wait "$k1" || rk1=$?
+rk2=0; wait "$k2" || rk2=$?
+assert_contains "拿到锁的一方走 no_entry" "$(cat "$BB/rk1")" "ERR=no_entry"
+assert_contains "自旋的一方也走 no_entry（不得假锁超时）" "$(cat "$BB/rk2")" "ERR=no_entry"
+assert_eq "自旋的一方退出码 1" "$rk2" "1"
+assert_eq "拿到锁的一方退出码 1" "$rk1" "1"
+assert_eq "并发拒绝双方都不写 stderr" "$(cat "$BB/rk1.err" "$BB/rk2.err" | wc -c | tr -d ' ')" "0"
+assert_no_file "并发拒绝后不留空目录" "$BB/relay"
+assert_no_file "并发拒绝后不建投影" "$BB/relay.json"
+# 硬化 2：join 不得给缺 turn 的条目重铸 turn —— 否则手工损坏投影后任何平台 join 一次即夺柄，
+# 且已加入方的重复 join 是幂等的（零流痕），这次夺取根本不被 rebuild 重放（Task 2 复审实测）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+_drop_turn
+assert_contains "缺 turn 时已加入方 join 回报无人持柄" "$(relay oc join)" "TURN=-"
+assert_eq "缺 turn 时 join 不给投影补 turn" "$(_turn_raw)" "-"
+assert_contains "缺 turn 时 join 后 post 仍被拒" "$(relay oc post "join 夺柄")" "ERR=not_your_turn"
+assert_eq "缺 turn 时幂等 join 零流痕" "$(_log_count)" "3"
+assert_contains "缺 turn 时新平台 join 也不持柄" "$(relay qoder join)" "TURN=-"
+assert_eq "缺 turn 时新 join 仍留痕（登记本身合法）" "$(_log_count)" "4"
+assert_eq "缺 turn 时新 join 后投影仍无 turn" "$(_turn_raw)" "-"
+assert_contains "新 join 方 post 仍被拒" "$(relay qoder post "join 夺柄")" "ERR=not_your_turn"
+assert_eq "缺 turn 时 join 不改 status/round" "$(node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report;console.log([j.status,j.round].join(" "))' "$BB/relay.json")" "handoff 1"
+assert_no_file "缺 turn 时 join 不留锁" "$BB/relay/report/.lock"
+# 硬化 3（§十三 item 11 的另一半）：证明 O_EXCL 取号的 EEXIST 碰撞重试分支真的会被执行，
+# 而不是只看"最后没丢记录"。同平台并发 post 只调用一次 appendLog，永远进不了该分支：
+# 两个正常 relay 进程先在 mkdir 锁上串行化，第二个进程探到的 maxLogSeq 已经含第一条。
+# 手段是测试专用的：把 relay-core.cjs 复制一份到临时目录，sed 掉 appendLog 开头那行
+# 「未持锁即写流痕」断言（否则两个写者会在锁上串行化、根本撞不上号），把"探号→写号"之间
+# 的窗口加宽 50ms（真实机器上这个窗口本来就存在，只是纳秒级），并在 EEXIST 分支插入标记串，
+# 然后让 post ∥ join 两个无锁写者同时取号。生产代码里没有任何跳过锁的开关或环境变量，
+# 生产 core 的那行断言由下面第 3 条钉住；取号语句本身（flag:"wx" + EEXIST→seq+1）一字未改。
+# 投影不在断言范围：故意去锁会让投影读-改-写互相覆盖，而那正是 mkdir 锁负责防的事（§五 步骤 1/3），
+# 本探针只问"取号这一半会不会覆盖输家"。
+probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/relay-oexcl.XXXXXX")" || { echo "FATAL: mktemp -d 失败" >&2; exit 1; }
+probe_core="$probe_dir/core.cjs"
+sed -e '/existsSync(lockDir)/d' \
+    -e 's|let seq = maxLogSeq() + 1;|let seq = maxLogSeq() + 1; { const t0 = Date.now(); while (Date.now() - t0 < 50) {} }|' \
+    -e 's|if (e.code === "EEXIST") continue;|if (e.code === "EEXIST") { console.error("OEXCL_RETRY"); continue; }|' \
+    "$ROOT/scripts/relay-core.cjs" >"$probe_core"
+assert_eq "探针副本已去掉未持锁断言（否则两个写者会串行化）" "$(grep -c 'existsSync(lockDir)' "$probe_core")" "0"
+assert_contains "探针副本已插入 EEXIST 标记（否则测不到分支）" "$(cat "$probe_core")" "OEXCL_RETRY"
+assert_contains "探针副本未改动取号 flag" "$(cat "$probe_core")" 'flag: "wx"'
+assert_eq "生产 core 仍保留未持锁断言（不给生产开后门）" "$(grep -c 'existsSync(lockDir)' "$ROOT/scripts/relay-core.cjs")" "1"
+probe_ts="$(date +%Y-%m-%dT%H:%M:%S%z)"
+markers=0
+probe_round=0
+while [ "$markers" -eq 0 ] && [ "$probe_round" -lt 8 ]; do
+  probe_round=$((probe_round + 1))
+  setup_bb
+  relay claude join >/dev/null; relay oc join >/dev/null
+  relay claude post "种一条" >/dev/null
+  probe_err="$probe_dir/err.$probe_round"
+  : >"$probe_err"
+  node "$probe_core" "$BB" report oc post "无锁并发 post" "$probe_ts" 2>>"$probe_err" &
+  w1=$!
+  node "$probe_core" "$BB" report qoder join "$probe_ts" 2>>"$probe_err" &
+  w2=$!
+  wait "$w1" || true
+  wait "$w2" || true
+  markers=$((markers + $(grep -c 'OEXCL_RETRY' "$probe_err")))
+done
+hit=0
+if [ "$markers" -gt 0 ]; then hit=1; fi
+assert_eq "post ∥ join 撞号时 O_EXCL 重试分支被命中（共试 $probe_round 轮，命中 $markers 次）" "$hit" "1"
+assert_eq "post ∥ join 两条记录俱在" "$(_log_count)" "5"
+assert_eq "post ∥ join seq 连续无重复（未被 rename 式覆盖）" "$(node -e 'const fs=require("fs"),d=process.argv[1];console.log(fs.readdirSync(d).map(f=>JSON.parse(fs.readFileSync(d+"/"+f,"utf8")).seq).sort((a,b)=>a-b).join(" "))' "$BB/relay/report/log")" "1 2 3 4 5"
+assert_eq "post ∥ join 撞号后日志区无空文件" "$(node -e 'const fs=require("fs"),d=process.argv[1];console.log(fs.readdirSync(d).filter(f=>fs.statSync(d+"/"+f).size===0).length)' "$BB/relay/report/log")" "0"
+rm -rf "$probe_dir"
+assert_no_file "探针临时目录已清理" "$probe_dir"
 done_testing

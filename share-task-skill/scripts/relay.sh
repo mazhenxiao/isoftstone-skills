@@ -113,6 +113,7 @@ TIMESTAMP="$(date +%Y-%m-%dT%H:%M:%S%z)"
 # ---- mkdir 锁（§九：macOS 无 flock，mkdir 是 POSIX 原子操作）----
 # 计划里的 seams 对应关系：with_lock = 本段 needs_lock + acquire_lock + 下方 trap release_lock（一次调用一把锁），append_log = node 侧 appendLog()；不要另造一把锁。
 LOCK_DIR="$BLACKBOARD/relay/$TOKEN/.lock"
+TOKEN_DIR="$BLACKBOARD/relay/$TOKEN"   # LOCK_DIR 的父目录，自旋期间可能被赢家删掉
 LOCK_STALE_SEC=10    # 锁目录超过 10s 未更新 → 认定持锁进程已崩，抢占
 LOCK_RETRIES=200     # 自旋上限（约 20s），超时不硬等，交人工排查
 LOCK_RETRY_SEC=0.1
@@ -134,6 +135,11 @@ acquire_lock() {
   local i now mtime
   i=0
   while true; do
+    # 每轮重试前补一次父目录（mkdir -p 幂等，且绝不碰已存在的 .lock）：赢家释放锁之后会
+    # rmdir 掉自己顺手建空的 relay/{token}/（拒绝路径零残留），此刻正在自旋的竞争者若只在
+    # 进入前建过一次，后续 mkdir "$LOCK_DIR" 会永久 ENOENT —— 表现为一次虚假的「获取 relay
+    # 锁超时」（Task 2 复审实测 rc=1、数十秒）。父目录不存在不是"锁被占"，不能等下去。
+    mkdir -p "$TOKEN_DIR" 2>/dev/null || true
     if mkdir "$LOCK_DIR" 2>/dev/null; then
       LOCK_HELD=1
       return 0
@@ -172,7 +178,7 @@ needs_lock() {
 }
 
 if needs_lock "$SUBCOMMAND"; then
-  mkdir -p "$BLACKBOARD/relay/$TOKEN"
+  mkdir -p "$TOKEN_DIR"
   if ! acquire_lock; then
     echo "ERROR: 获取 relay 锁超时（对端进程可能卡死）: $LOCK_DIR" >&2
     exit 1
@@ -182,8 +188,8 @@ fi
 # node 的退出码先接住而不是让 set -e 直接终止：拒绝路径还要在放锁之后做一次空目录清理。
 # §十 要求终态擦完不留残渣，而上面的 mkdir -p 在建锁目录时就顺手建了 relay/{token}/，
 # 于是"条目不存在/参数错"这类零写入的调用会在黑板上留一个空壳。清理必须在 release_lock
-# 之后由 bash 做（.lock 就在该目录里，node 侧 rmdirSync 只会拿到 ENOTEMPTY），且用 rmdir
-# 而非 rm -rf：非空即失败，绝不碰已经落盘的流痕。
+# 之后由 bash 做（.lock 就在该目录里，node 在放锁前动手必得 ENOTEMPTY，而此刻竞争者可能正
+# 在自旋等锁），且用 rmdir 而非 rm -rf：非空即失败，绝不碰已经落盘的流痕。
 rc=0
 node "$CORE" "$BLACKBOARD" "$TOKEN" "$PLATFORM" "$SUBCOMMAND" "$TIMESTAMP" "$@" || rc=$?
 

@@ -43,10 +43,13 @@ const pad9 = (n) => String(n).padStart(9, "0");
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const emptyProjection = () => ({ version: 1, relays: {}, tombstones: [] });
 
-// 残缺投影兜底：join / post 共用同一套默认值，避免"join 补齐了、post 写出 turn=undefined"
-// 注意 post 的持柄校验跑在本函数之前：turn 一旦兜底成调用方，第三道闸就对所有平台失效
+// 残缺投影兜底：join / post 共用同一套默认值（owner/verifier/maxRounds/status/round/participants）
+// **不给 turn 兜底**（Task 2 复审硬化）：兜底成调用方等于给任何平台开一个"join 一次就夺柄"
+// 的口子——手工损坏（丢了 turn）的投影上，`oc post` 被拒 → `oc join` 得 TURN=oc 且零新增流痕
+// （已加入方的重复 join 幂等）→ `oc post` 成功，而这次夺取不被 rebuild 重放。
+// 与 doPost 里"缺 turn 一律 fail-closed"同口径：没人持柄 = 谁都不能写，join 只做登记。
+// 新建条目路径不受影响：doJoin 在建条目时已显式写入 turn。
 function normalizeEntry(entry) {
-  if (!entry.turn) entry.turn = platform;
   if (!entry.owner) entry.owner = platform;
   if (!entry.verifier) entry.verifier = entry.owner; // §十五 发起方默认兼任 owner 与终验方
   if (typeof entry.maxRounds !== "number") entry.maxRounds = DEFAULT_MAX_ROUNDS;
@@ -148,7 +151,8 @@ function appendLog(record) {
   die("流痕取号连续冲突超过 1000 次，日志区状态异常", 1);
 }
 
-// ---- join：登记参与方（幂等）。只有首个 join 方拿到 turn，后续 join 不夺柄 ----
+// ---- join：登记参与方（幂等）。只有首个 join 方拿到 turn，后续 join 不夺柄，
+//      也不给丢了 turn 的条目补 turn（§九 闸 1：夺柄只能发生在 msg/reject 的 to 上）----
 function doJoin() {
   let verifier = "";
   let maxRounds = 0;
@@ -233,8 +237,8 @@ function doJoin() {
     "JOINED=" + platform +
     " SEQ=" + entry.seq +
     " PARTICIPANTS=" + Object.keys(entry.participants).length +
-    " TURN=" + entry.turn +
-    " STATUS=" + entry.status + "\n"
+    " TURN=" + (entry.turn || "-") + // "-" = 条目没有持柄方（手工损坏的投影），与拒绝出口同口径
+    " STATUS=" + (entry.status || "-") + "\n"
   );
 }
 
@@ -281,9 +285,10 @@ function doPost(forceSubmit) {
     rejectWith("terminal", entry); // 闸 5：擦完又被写回来 = 约束 3 被反向击穿
     return;
   }
-  // 第三道闸必须用原始 turn 判定，且排在 normalizeEntry 之前：normalizeEntry 会把缺失的
-  // turn 兜底成调用方，那样"丢了 turn 的条目"会让所有平台都通过持柄校验（§十三 item 6 的手工
-  // 损坏投影正是这种输入）。缺 turn 一律 fail-closed：没人持柄 = 谁都不能写。
+  // 第三道闸必须用原始 turn 判定，且排在 normalizeEntry 之前（§十三 item 6 的手工损坏投影正是
+  // "丢了 turn 的条目"这种输入）。缺 turn 一律 fail-closed：没人持柄 = 谁都不能写。
+  // normalizeEntry 现已不给 turn 兜底（join 侧同样关掉了这个重铸口），但这条校验的位置不能动：
+  // 一旦挪到兜底之后，将来任何人再往兜底里加回 turn 默认值，这道闸就会对所有平台失效。
   if (entry.turn !== platform) {
     rejectWith("not_your_turn", entry); // 闸 1 写侧：非持柄方留言会把 turn 覆盖掉，正在干活那位的留言就丢了
     return;
