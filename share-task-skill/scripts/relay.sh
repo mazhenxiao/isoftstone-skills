@@ -2,13 +2,17 @@
 # relay.sh — 自动接力（auto relay）状态机原语：relay.json 投影与 relay/{token}/log/ 流痕的唯一写者
 # 用法：relay.sh <blackboard> <token> <platform> <subcommand> [args...]
 # 示例：relay.sh /path/to/blackboard report claude join --verifier claude --max-rounds 12
+#       relay.sh /path/to/blackboard report claude post "需 GET /api/list?kw="
 # 说明（权威设计：docs/2026-12-03-auto-relay-design.md）：
 #   - §五 事件溯源：流痕用 O_EXCL（flag wx）创建，已存在则 seq+1 重试，不存在"覆盖输家"这条路；
 #     投影 relay.json 在同一次锁内读→改→tmp/mv 写回，且投影 seq 恒等于日志最大 seq
-#   - §九 锁用 mkdir（POSIX 原子，macOS 无 flock）自旋重试，锁目录 mtime 超 10s 视为死锁抢占
+#   - §九 锁用 mkdir（POSIX 原子，macOS 无 flock）自旋重试，锁目录 mtime 超 10s 视为死锁抢占；
+#     node 侧 appendLog 开头断言锁目录存在，漏登记 needs_lock 的动词会响亮失败而非静默无锁写
 #   - §四 隔离：只写 relay.json 与 relay/，永不碰 index.json 与 topics/
 #   - 输出单行 KEY=VALUE 供 AI / waiter.sh 解析；参数错误不产生流痕，也不改投影
-#   - 退出码：0 成功 / 1 运行期错误（锁超时、投影损坏、写盘失败）/ 2 参数或黑板未配置
+#   - §九 守卫类拒绝走 stdout 首行 ERR=<code>（no_entry / terminal / not_your_turn / to_required /
+#     self_delivery / no_such_participant:<p>）+ 退出码 1，且日志与投影零新增；参数错误才是 stderr + 2
+#   - 退出码：0 成功 / 1 运行期错误（守卫拒绝、锁超时、投影损坏、写盘失败）/ 2 参数或黑板未配置
 #     被信号中止时 130（INT）/ 143（TERM），且中止前必已释放锁
 #   - bash 3.2 兼容，零第三方依赖（JSON 走 node -e，不用 jq）
 #   - 中文提示里引用变量必须写成 ${VAR}：bash 会把紧随其后的多字节字符并进变量名（set -u 下直接 unbound）
@@ -23,11 +27,22 @@ usage() {
   blackboard  黑板根目录（绝对路径，需已存在）
   token       任务口令（如 report）
   platform    本平台标识（claude / oc / qodercli …），即调用方自己
-  subcommand  动作；当前支持 join，args: [--verifier <platform>] [--max-rounds <n>]
+  subcommand  动作；当前支持 join / post / submit
+  args        join: [--verifier <platform>] [--max-rounds <n>]
+              post:  <正文> [--to <platform>] [--submit]；正文以 -- 开头时写成 post -- "<正文>"
+              submit: <正文>（= post --submit 的别名；收件人恒为 verifier，给 --to 只会 WARN 后忽略）
+
+成功输出（单行 KEY=VALUE）:
+  join   JOINED=<platform> SEQ=<n> PARTICIPANTS=<count> TURN=<持柄方> STATUS=<status>
+  post   POSTED=<seq> TURN=<新持柄方> ROUND=<n> STATUS=handoff|verifying
+被拒时首行 ERR=<code>（退出码 1，日志与投影零新增）:
+  no_entry | terminal | not_your_turn | to_required | self_delivery | no_such_participant:<p>
 
 示例:
   relay.sh /path/to/blackboard report claude join
   relay.sh /path/to/blackboard report oc join --max-rounds 4
+  relay.sh /path/to/blackboard report claude post "需 GET /api/list?kw="
+  relay.sh /path/to/blackboard report oc post "接口就绪" --submit
 
 退出码: 0 成功 / 1 运行期错误 / 2 参数或黑板未配置
 EOF
@@ -135,7 +150,7 @@ trap 'release_lock; exit 143' TERM
 # 新增写入动词时务必在此登记。
 needs_lock() {
   case "$1" in
-    join) return 0 ;;
+    join | post | submit) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -168,9 +183,39 @@ function die(msg, code) {
 
 const projectionFile = P.join(blackboard, "relay.json");
 const logDir = P.join(blackboard, "relay", token, "log");
+const lockDir = P.join(blackboard, "relay", token, ".lock"); // bash 侧 acquire_lock 的同一路径
 const DEFAULT_MAX_ROUNDS = 12;
+// §六 status 枚举里的终态集合：进入后拒绝一切写日志请求（闸 5"终态不可回退"）
+const TERMINAL_STATUS = { approved: 1, blocked: 1 };
 const pad9 = (n) => String(n).padStart(9, "0");
+// 平台名可能撞上 Object.prototype 键（__proto__/constructor），只用自有属性判定参与方
+const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const emptyProjection = () => ({ version: 1, relays: {}, tombstones: [] });
+
+// 残缺投影兜底：join / post 共用同一套默认值，避免"join 补齐了、post 写出 turn=undefined"
+function normalizeEntry(entry) {
+  if (!entry.turn) entry.turn = platform;
+  if (!entry.owner) entry.owner = platform;
+  if (!entry.verifier) entry.verifier = entry.owner; // §十五 发起方默认兼任 owner 与终验方
+  if (typeof entry.maxRounds !== "number") entry.maxRounds = DEFAULT_MAX_ROUNDS;
+  if (!entry.status) entry.status = "running";
+  if (typeof entry.round !== "number") entry.round = 0;
+  if (!entry.participants || typeof entry.participants !== "object") entry.participants = {};
+  return entry;
+}
+
+// §九 拒绝出口：首行 ERR=<code>，走 stdout（与成功输出同一解析面），退出码 1，且不写任何文件。
+// 用 process.exitCode 而非 process.exit：stdout 接到管道时 write 是异步的，exit 会截掉这一行。
+function rejectWith(code, entry) {
+  let line = "ERR=" + code;
+  if (entry) {
+    line += " TURN=" + (entry.turn || "-") +
+      " STATUS=" + (entry.status || "-") +
+      " ROUND=" + (typeof entry.round === "number" ? entry.round : 0);
+  }
+  process.stdout.write(line + "\n");
+  process.exitCode = 1;
+}
 
 // ---- 投影 relay.json：读→改→tmp/mv（§五 日志为准，投影坏了可 rebuild 复原）----
 function readProjection() {
@@ -231,6 +276,8 @@ function maxLogSeq() {
 }
 
 function appendLog(record) {
+  // 写流痕必须持锁（§九）。needs_lock 漏登记某个动词时，这里响亮失败而不是静默留下无锁写入
+  if (!fs.existsSync(lockDir)) die("内部错误：未持锁即写流痕（该动词未登记进 needs_lock？）", 1);
   fs.mkdirSync(logDir, { recursive: true });
   let seq = maxLogSeq() + 1;
   for (let tries = 0; tries < 1000; tries++, seq++) {
@@ -287,13 +334,7 @@ function doJoin() {
   } else if (verifier || maxRounds) {
     process.stderr.write("WARN: 条目已存在，--verifier / --max-rounds 只在发起时生效，本次忽略\n");
   }
-  if (!entry.owner) entry.owner = platform;
-  if (!entry.turn) entry.turn = platform;
-  if (!entry.verifier) entry.verifier = entry.owner; // 残缺投影兜底，避免写出 turn=undefined 之类的流痕
-  if (typeof entry.maxRounds !== "number") entry.maxRounds = DEFAULT_MAX_ROUNDS;
-  if (!entry.status) entry.status = "running";
-  if (typeof entry.round !== "number") entry.round = 0;
-  if (!entry.participants || typeof entry.participants !== "object") entry.participants = {};
+  normalizeEntry(entry); // 残缺投影兜底，避免写出 turn=undefined 之类的流痕
 
   const me = entry.participants[platform];
   if (me && typeof me === "object") {
@@ -343,8 +384,129 @@ function doJoin() {
   );
 }
 
-const handlers = { join: doJoin };
-if (!Object.prototype.hasOwnProperty.call(handlers, sub)) {
+// ---- post / submit：留言 + 交柄（§六 状态机主循环，§九 闸 1 写侧持柄校验）----
+function doPost(forceSubmit) {
+  let toArg = "";
+  let submit = forceSubmit === true;
+  let text = null;
+  for (let i = 0; i < rest.length; i++) {
+    const flag = rest[i];
+    if (flag === "--to") {
+      i += 1;
+      toArg = rest[i] || "";
+      if (!toArg) die("--to 需要平台标识", 2);
+    } else if (flag === "--submit") {
+      submit = true;
+    } else if (flag === "--") {
+      // 正文以 -- 开头时（如 "--max-rounds 没透传"）用 -- 结束选项解析，否则这类留言会被当未知参数拒掉
+      if (text !== null) die("post 只接受一条留言正文，重复指定了 --", 2);
+      i += 1;
+      if (i >= rest.length || !rest[i]) die("-- 之后需要非空留言正文", 2);
+      text = rest[i];
+      if (i + 1 < rest.length) die("post 只接受一条留言正文，多余参数: " + rest[i + 1], 2);
+      i = rest.length; // 正文已取到，结束循环
+    } else if (text === null && flag.indexOf("--") !== 0) {
+      text = flag; // 第一个位置参数就是留言正文
+    } else {
+      die("post 不接受参数: " + flag + "（正文请作为第一个位置参数）", 2);
+    }
+  }
+  if (text === null) die("post 需要留言正文：post \"…\" [--to <platform>] [--submit]", 2);
+  if (!text) die("post 留言正文不能为空", 2);
+
+  const proj = readProjection();
+  let entry = proj.relays[token];
+
+  // 守卫顺序（§九，Task 4 沿用，不得调换）：条目存在 → status 非终态 → platform == turn → 动词专属
+  // 任一不过都在写日志与写投影之前 return，因此拒绝路径必然零新增
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    rejectWith("no_entry"); // 连 TURN/STATUS 都无从回显
+    return;
+  }
+  normalizeEntry(entry);
+  if (own(TERMINAL_STATUS, entry.status)) {
+    rejectWith("terminal", entry); // 闸 5：擦完又被写回来 = 约束 3 被反向击穿
+    return;
+  }
+  if (entry.turn !== platform) {
+    rejectWith("not_your_turn", entry); // 闸 1 写侧：非持柄方留言会把 turn 覆盖掉，正在干活那位的留言就丢了
+    return;
+  }
+
+  let to;
+  if (submit) {
+    to = entry.verifier; // §六：--submit = "我这侧做完了，交终验方"，收件人不由 --to 决定
+    if (toArg && toArg !== entry.verifier) {
+      process.stderr.write("WARN: --submit 的收件人恒为 verifier(" + entry.verifier + ")，本次忽略 --to=" + toArg + "\n");
+    }
+  } else if (toArg) {
+    if (toArg === platform) {
+      rejectWith("self_delivery", entry); // 闸 1 兜"自问自答"：交柄给自己等于永不交柄
+      return;
+    }
+    to = toArg;
+  } else {
+    const peers = Object.keys(entry.participants).filter(function (p) {
+      return p !== platform;
+    });
+    if (peers.length !== 1) {
+      rejectWith("to_required", entry); // §十一：只有两方才能自动给对方，多方缺省轮流没有正确答案
+      return;
+    }
+    to = peers[0];
+  }
+  if (!own(entry.participants, to)) {
+    rejectWith("no_such_participant:" + to, entry); // 柄交给没加入的一方 = 接力静默断掉
+    return;
+  }
+
+  const from = entry.status; // §五 from = 变更前的 status（running → handoff / handoff → verifying）
+  const toStatus = submit ? "verifying" : "handoff";
+  entry.round += 1; // §十一：round 按一次交柄计 1，不按完整循环
+  // §五 统一 9 键，且 msg 记录不带 turn/verifier/maxRounds（那 3 键只属于首建条目的 join）
+  const seq = appendLog({
+    seq: 0,
+    at: at,
+    actor: platform,
+    kind: "msg",
+    to: to,
+    round: entry.round,
+    from: from,
+    to_status: toStatus,
+    text: text
+  });
+
+  entry.status = toStatus;
+  entry.turn = to;
+  let me = entry.participants[platform];
+  if (!me || typeof me !== "object") {
+    me = { role: entry.owner === platform ? "owner" : "peer", joinedAt: at, waiterPid: null };
+    entry.participants[platform] = me; // 残缺投影兜底：turn 指着我却没登记，也不能因此崩在半路
+  }
+  me.phase = "waiting"; // 交了柄就是等对方，不再是我在干活
+  me.lastSeenSeq = seq; // §六：--post 隐含一次 ack，否则同一留言被反复开工（接力版死循环最常见形态）
+  me.updatedAt = at;
+  entry.seq = maxLogSeq(); // 不变式：投影 seq 恒等于日志最大 seq
+  entry.updatedAt = at;
+
+  writeProjection(proj);
+
+  process.stdout.write(
+    "POSTED=" + seq +
+    " TURN=" + to +
+    " ROUND=" + entry.round +
+    " STATUS=" + toStatus + "\n"
+  );
+}
+
+const handlers = {
+  join: doJoin,
+  post: doPost,
+  submit: function () {
+    doPost(true);
+  }
+};
+if (!own(handlers, sub)) {
   die("未知子命令: [" + sub + "]（当前支持: " + Object.keys(handlers).join(", ") + "）", 2);
 }
 handlers[sub]();
