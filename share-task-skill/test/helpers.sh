@@ -35,7 +35,10 @@ setup_bb() {
 _bb_cleanup() {
   local d
   while IFS= read -r d; do
-    [ -n "$d" ] && [ -d "$d" ] && rm -rf "$d"
+    # 用 if 而非 a && b && c：后者在目录已不存在时返回非零，会打断开了 set -e 的调用方
+    if [ -n "$d" ] && [ -d "$d" ]; then
+      rm -rf "$d"
+    fi
   done <<EOF
 ${BB_KEEP}
 EOF
