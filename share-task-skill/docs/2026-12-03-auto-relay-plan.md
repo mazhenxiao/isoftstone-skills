@@ -166,7 +166,7 @@ assert_contains "损坏时按缺失降级" "$(relay oc check)" "REASON=missing"
 ```
 
 - [ ] **Step 2: 跑测试确认失败** —— `bash test/guard.test.sh`。
-- [ ] **Step 3: 实现 `check` 与 `ack`** —— `check` 按 §六 判据顺序短路：条目不存在→`missing`；`status ∈ {approved,blocked}`→`terminal`；`maxSeq <= my.lastSeenSeq`→`no_new`；`turn != me`→`not_my_turn`；尾流痕 `kind ∈ {msg,reject}` 且（`kind==reject` 或 `to==me`）→`new_msg`，否则 `no_new`。投影缺失时用日志重算（不崩）。
+- [ ] **Step 3: 实现 `check` 与 `ack`** —— `check` 按 §六 判据短路，顺序固定为：条目不存在或投影不可读 → `missing`（**rc=0** + stderr 一行 `WARN=projection_unreadable`）；`status ∈ {approved,blocked}` → `terminal`；`status ∉ {handoff,verifying}`（即 `running/idle`）→ `no_new`（§六 要求 status 可动作，契约不许新增 REASON 值）；`turn != me` → `not_my_turn`（**必须排在水位之前**，否则 Step 1 的 `claude post 后自查` 会变成 `no_new`）；`maxSeq <= my.lastSeenSeq` → `no_new`；区间 `(my.lastSeenSeq, maxSeq]` 内存在 `kind ∈ {msg,reject}` 且（`kind == reject` 或 `to == me`）→ `new_msg`，否则 `no_new`。`MAX_SEQ`/`TAIL_*` 只来自扫 `relay/$TOKEN/log/` 目录（日志为准），`STATUS`/`TURN`/水位来自投影；**check 永不重建投影**（复原是 `rebuild` 的职责，原计划"投影缺失时用日志重算"与它自己的测试矛盾，已删）。日志区不可读（非 ENOENT 的 readdir 失败）也折成 `PENDING=0 REASON=missing` + `WARN=log_unreadable` + rc=0：check 是 waiter 的输入，**任何情况下都必须输出完整 10 键**。
 - [ ] **Step 4: 跑测试确认通过** —— `bash test/run.sh`（此时两个 test 文件都要绿）。
 - [ ] **Step 5: 提交** —— `git commit -m "feat(auto-relay): check 介入判据唯一实现与 ack 水位推进"`
 

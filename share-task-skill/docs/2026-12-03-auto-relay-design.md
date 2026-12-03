@@ -188,9 +188,13 @@ idle ──全员join──> running ──post交柄──> handoff ──接�
 我该动手 ⟺ status ∈ {handoff, verifying}
          && turn == 我
          && maxSeq > my.lastSeenSeq
-         && 尾部记录 kind ∈ {msg, reject}
-         && (尾部记录 kind == reject || 尾部.to == 我)
+         && 区间 (my.lastSeenSeq, maxSeq] 内存在一条 kind ∈ {msg, reject}
+            且 (kind == reject || to == 我) 的记录
 ```
+
+**为什么是"区间内存在"而不是"看尾部那一条"**（2026-12-03 Task 3 评审实测改定的判据）：只看尾记录会造出一条真实的死链，而它恰好是约束 1 的反例。复现：`claude join`(1) → `oc join`(2) → `claude post --to oc`(3) → 第三方 `bob join`(4)。此时 `oc check` 的尾记录是 `kind=join`，判据不成立 → `REASON=no_new`；oc 只会 ack，把水位一口气推到 4，**那条给它的留言 (3) 就此永久遮蔽**，而其他方全部 `not_my_turn`，没有人会再动——§二 自己点名的"无人继续的死链"由判据自身制造，不需要任何损坏。同一形状也能由 0 字节尾文件触发。区间扫描把"我还没读到的、给我的事"这件事定义完整，`TAIL_KIND`/`TAIL_TO` 仍如实回显尾记录（给人看的现场），只是不再参与判定。
+
+扫描方向从 `maxSeq` 往回退到 `lastSeenSeq+1`，命中即停（正常情况第一条就命中，成本与尾记录读同阶）。
 
 ### 全景时序
 
@@ -322,7 +326,7 @@ waiter 原本的默认 `--timeout 600` 与宿主对后台命令的 10 分钟强�
 | 2 | **租约即条目** | 条目/日志区被删 → 退出码 5 → 码 3/5/2 永不重启（§八表） | 逻辑写错时仍可外部急停；**最硬的一道** |
 | 3 | **轮次上限** | `round` 计数，超限 → `blocked` | 无限来回 |
 | 4 | **ping-pong 指纹** | 同方向连续 2 次 `text` 的 hash 相同 → `blocked` | 内容没推进的空转 |
-| 5 | **终态不可回退** | `approved`/`blocked` 后拒绝一切写入 | 擦完被复活 |
+| 5 | **终态不可回退** | `approved`/`blocked` 后拒绝一切**写流痕**；终态下只豁免 `ack` 推水位与 `phase exited` 两个**纯投影**写（都不碰 `status/turn/round`，见 §六、§八码 3） | 擦完被复活 |
 | 6 | **单实例锁 + 父进程探活** | `relay/{token}/.waiter-{platform}.pid` 起前探活；`--parent-pid` 宿主已退出即自杀 | 同平台多会话重复接力；宿主 CLI 退出后的孤儿 waiter |
 
 孤儿窗口上限 = `--timeout`（默认 540s）：即便 CLI 退出时后台子进程未被回收，waiter 最迟 9 分钟自行消失（刻意留在宿主 10 分钟强停线之前，见 §二 实测记录），且期间没有 AI 会话消费它的通知 → 不会推进任何状态。满足约束 2（无残留 job）。
