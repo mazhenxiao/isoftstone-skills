@@ -11,6 +11,13 @@ assert_contains "后来者不夺柄" "$out" "TURN=claude"
 out="$(relay oc join)"
 assert_contains "重复 join 幂等（不再写流痕）" "$out" "SEQ=2"
 assert_contains "重复 join 不夺柄" "$out" "TURN=claude"
+# 流痕键集合钉死（设计 §五）：所有记录统一 9 键；只有首次建条目的 join 额外带 turn/verifier/maxRounds
+_log_keys() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(Object.keys(j).sort().join(","))' "$1"; }
+_log_vals() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log([j.to,j.text,j.from,j.to_status,j.round,j.turn,j.verifier,j.maxRounds].join("|"))' "$1"; }
+assert_eq "首建 join 记录 = 9 键 + turn/verifier/maxRounds" "$(_log_keys "$BB/relay/report/log/000000001.json")" "actor,at,from,kind,maxRounds,round,seq,text,to,to_status,turn,verifier"
+assert_eq "后来 join 记录 = 统一 9 键（不带 turn/verifier/maxRounds）" "$(_log_keys "$BB/relay/report/log/000000002.json")" "actor,at,from,kind,round,seq,text,to,to_status"
+assert_eq "首建 join 记录取值（to=自己/text 空/3 个额外键）" "$(_log_vals "$BB/relay/report/log/000000001.json")" "claude||running|running|0|claude|claude|12"
+assert_eq "后来 join 记录取值（to=自己/text 空）" "$(_log_vals "$BB/relay/report/log/000000002.json")" "oc||running|running|0|||"
 assert_no_file "不碰 index.json" "$BB/index.json"
 assert_no_file "不碰 topics 队列" "$BB/topics"
 setup_bb; relay claude join >/dev/null 2>&1 & relay oc join >/dev/null 2>&1 & wait

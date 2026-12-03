@@ -292,16 +292,26 @@ function doJoin() {
     // 重复 join：只 bump updatedAt，不重置 phase、不推进水位、不再写 join 流痕
     me.updatedAt = at;
   } else {
-    const seq = appendLog({
+    // §五 统一 9 键：不适用的也要填值（join 的 to = 自己、text = ""），
+    // 让 check/status/rebuild 共用一套重放器；seq 由 appendLog 用 O_EXCL 取号后回填。
+    const record = {
+      seq: 0,
       at: at,
       actor: platform,
       kind: "join",
+      to: platform,
       round: entry.round,
+      from: entry.status, // join 不改状态，故 from == to_status
       to_status: entry.status,
-      turn: entry.turn,
-      verifier: entry.verifier,
-      maxRounds: entry.maxRounds
-    });
+      text: ""
+    };
+    if (isNew) {
+      // 只有首次建条目的 join 记录额外带这 3 个键，否则 rebuild 重放会丢终验方与轮次上限
+      record.turn = entry.turn;
+      record.verifier = entry.verifier;
+      record.maxRounds = entry.maxRounds;
+    }
+    const seq = appendLog(record);
     entry.participants[platform] = {
       role: entry.owner === platform ? "owner" : "peer",
       phase: "waiting",
