@@ -117,7 +117,7 @@ git commit -m "feat(auto-relay): relay.sh join + 事件溯源写入骨架与零�
 - [ ] **Step 1: 写失败测试**（追加到 `test/relay.test.sh`）
 
 ```bash
-relay claude join >/dev/null; relay oc join >/dev/null
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
 out="$(relay claude post "需 GET /api/list?kw=")"; assert_contains "post 交柄给 oc" "$out" "TURN=oc"
 assert_contains "post 进 handoff" "$out" "STATUS=handoff"
 assert_contains "轮次计一次" "$out" "ROUND=1"
