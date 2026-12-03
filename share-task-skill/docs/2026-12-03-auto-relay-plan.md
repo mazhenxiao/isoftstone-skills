@@ -112,7 +112,7 @@ git commit -m "feat(auto-relay): relay.sh join + 事件溯源写入骨架与零�
 
 **Interfaces:**
 - Consumes: Task 1 的 `join`；锁与取号 seams：`needs_lock()`/`acquire_lock()`/`release_lock()`（bash 侧，一次调用一把锁 + EXIT trap）与 node 侧 `appendLog()`
-- Produces: `relay.sh ... post <text> [--to <platform>] [--submit]` → `POSTED=<seq> TURN=<to> ROUND=<n> STATUS=<handoff|verifying>`；`--submit` 时 `TURN=<verifier>`。拒绝时首行 `ERR=not_your_turn` 或 `ERR=no_such_participant:<p>`，退出码 1，且**日志与投影零新增**。两方场景 `--to` 可省（自动给对方）；参与方 ≥3 时 `--to` 必填，缺省报 `ERR=to_required`。
+- Produces: `relay.sh ... post <text> [--to <platform>] [--submit]` → `POSTED=<seq> TURN=<to> ROUND=<n> STATUS=<handoff|verifying>`；`--submit` 时 `TURN=<verifier>`。拒绝时首行 `ERR=not_your_turn` 或 `ERR=no_such_participant:<p>`，退出码 1，且**日志与投影零新增**。两方场景 `--to` 可省（自动给对方）；参与方 ≥3 时 `--to` 必填，缺省报 `ERR=to_required`。本 task 同时交付两处 seams：`post` 登记进 `needs_lock()`，且 node 侧 `appendLog()` 开头断言 `relay/{token}/.lock` 必须已存在，否则 `die("内部错误：未持锁即写流痕", 1)`——后续任何写动词都必须走这把锁，漏登记会立刻响亮失败而不是静默降级。
 
 - [ ] **Step 1: 写失败测试**（追加到 `test/relay.test.sh`）
 
