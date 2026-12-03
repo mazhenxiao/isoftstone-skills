@@ -191,7 +191,7 @@ assert_contains "blocked 后拒 post" "$(relay claude post "x")" "ERR=terminal"
 ```
 
 - [ ] **Step 2: 跑测试确认失败** —— `bash test/relay.test.sh`。
-- [ ] **Step 3: 实现** —— **守卫顺序在此 task 一次性定型，后续 task 只往里加闸不改顺序**：条目存在 → `status` 非终态（否则 `ERR=terminal`）→ `platform == turn`（否则 `ERR=not_your_turn`）→ 动词专属校验（verifier/round/指纹）。终态守卫放在写入公共入口（`post/submit/approve/reject/phase/ack` 都先过"条目存在 + 非终态"），避免每个动词重复；`ack` 与 `phase exited` 在终态下仍允许（各方读到码 3 后要推进水位并标 exited，否则 owner 的 `--confirm-exited` 永远等不齐）。**交接说明**：`ERR=terminal` 已由 Task 2 提前在 `post/submit` 分支落地，本 task 要做的是把它上提到公共写入入口、覆盖 `approve/reject/phase/ack` 并实现上述两条豁免，同时**裁定** `verifying` 下持柄 verifier 用 `post --to X` 回 `handoff` 是否必须留 `kind=reject` 痕（设计 §六 状态机只给 `verifying` 两个出口，§五 的 kind 表把 `reject` 定义为"终验打回"；Task 2 现记的是 `msg`，审计痕迹与 Task 5 指纹输入都受影响）。
+- [ ] **Step 3: 实现** —— **守卫顺序在此 task 一次性定型，后续 task 只往里加闸不改顺序**：条目存在 → `status` 非终态（否则 `ERR=terminal`）→ `platform == turn`（否则 `ERR=not_your_turn`）→ 动词专属校验（verifier/round/指纹）。终态守卫放在写入公共入口（`post/submit/approve/reject/phase/ack` 都先过"条目存在 + 非终态"），避免每个动词重复；`ack` 与 `phase exited` 在终态下仍允许（各方读到码 3 后要推进水位并标 exited，否则 owner 的 `--confirm-exited` 永远等不齐）。**交接说明**：`ERR=terminal` 已由 Task 2 提前在 `post/submit` 分支落地，本 task 要做的是把它上提到公共写入入口、覆盖 `approve/reject/phase/ack` 并实现上述两条豁免，同时**裁定** `verifying` 下持柄 verifier 用 `post --to X` 回 `handoff` 是否必须留 `kind=reject` 痕（设计 §六 状态机只给 `verifying` 两个出口，§五 的 kind 表把 `reject` 定义为"终验打回"；Task 2 现记的是 `msg`，审计痕迹与 Task 5 指纹输入都受影响）。另补 Task 2 遗留的一处裁定落地：`participants == 1` 时 `--submit` 走 `ERR=solo_relay`（单人接力是 v1 非目标，不给它开"交柄给自己"的特例），该分支不得新增流痕。
 - [ ] **Step 4: 跑测试确认通过** —— `bash test/run.sh`。
 - [ ] **Step 5: 提交** —— `git commit -m "feat(auto-relay): approve/reject/phase 动词与状态视图"`
 
