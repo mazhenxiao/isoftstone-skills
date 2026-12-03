@@ -191,7 +191,7 @@ assert_contains "blocked 后拒 post" "$(relay claude post "x")" "ERR=terminal"
 ```
 
 - [ ] **Step 2: 跑测试确认失败** —— `bash test/relay.test.sh`。
-- [ ] **Step 3: 实现** —— **守卫顺序在此 task 一次性定型，后续 task 只往里加闸不改顺序**：条目存在 → `status` 非终态（否则 `ERR=terminal`）→ `platform == turn`（否则 `ERR=not_your_turn`）→ 动词专属校验（verifier/round/指纹）。终态守卫放在写入公共入口（`post/submit/approve/reject/phase/ack` 都先过"条目存在 + 非终态"），避免每个动词重复；`ack` 与 `phase exited` 在终态下仍允许（各方读到码 3 后要推进水位并标 exited，否则 owner 的 `--confirm-exited` 永远等不齐）。
+- [ ] **Step 3: 实现** —— **守卫顺序在此 task 一次性定型，后续 task 只往里加闸不改顺序**：条目存在 → `status` 非终态（否则 `ERR=terminal`）→ `platform == turn`（否则 `ERR=not_your_turn`）→ 动词专属校验（verifier/round/指纹）。终态守卫放在写入公共入口（`post/submit/approve/reject/phase/ack` 都先过"条目存在 + 非终态"），避免每个动词重复；`ack` 与 `phase exited` 在终态下仍允许（各方读到码 3 后要推进水位并标 exited，否则 owner 的 `--confirm-exited` 永远等不齐）。**交接说明**：`ERR=terminal` 已由 Task 2 提前在 `post/submit` 分支落地，本 task 要做的是把它上提到公共写入入口、覆盖 `approve/reject/phase/ack` 并实现上述两条豁免，同时**裁定** `verifying` 下持柄 verifier 用 `post --to X` 回 `handoff` 是否必须留 `kind=reject` 痕（设计 §六 状态机只给 `verifying` 两个出口，§五 的 kind 表把 `reject` 定义为"终验打回"；Task 2 现记的是 `msg`，审计痕迹与 Task 5 指纹输入都受影响）。
 - [ ] **Step 4: 跑测试确认通过** —— `bash test/run.sh`。
 - [ ] **Step 5: 提交** —— `git commit -m "feat(auto-relay): approve/reject/phase 动词与状态视图"`
 
@@ -330,7 +330,7 @@ assert_contains "重放复原投影" "$(relay claude rebuild)" "PARTICIPANTS=1"
 - Produces: 面向 AI 的执行模板（后续 Task 10 的 oc/qodercli 模板从这里派生）。frontmatter `name: auto` + `description` 含触发词"自动任务、接力、auto、自动接力"，风格对齐 `skills/consume/SKILL.md`。
 
 - [ ] **Step 1: 实测平台唤醒能力并回填规格** —— 在 Claude Code 会话里用 `run_in_background` 起一个 `sleep 5; echo hi`，确认它退出时是否会话收到通知（§二矩阵标"待验证"，本步把它变成事实）。结论写回 `docs/2026-12-03-auto-relay-design.md` §二 表格，并按结果决定 SKILL.md 用哪一档模板。**这一步不做，后面写出来的模板可能是错的**。
-- [ ] **Step 2: 写参数解析节** —— 点号地址规则 + "免参严格只读、绝不隐式 join"（§七）。
+- [ ] **Step 2: 写参数解析节** —— 点号地址规则 + "免参严格只读、绝不隐式 join"（§七）。**并写 ERR 码表**：写侧 `ERR=no_entry|terminal|not_your_turn|self_delivery|to_required|no_such_participant:<p>|max_rounds|ping_pong|confirm_required|resurrect_denied|not_verifier|not_verifying` 与读侧 `REASON=new_msg|not_my_turn|no_new|terminal|missing` 是**两个命名空间**（同一"条目不存在"条件在写侧是 `ERR=no_entry`、在读侧是 `REASON=missing`），表里要并排列出并给出每个码的 AI 处置动作；`no_such_participant` 的动作是"叫 verifier 先 join，别改发别人"，`self_delivery` 的动作是"终验方持柄时应 `--approve`/`--reject`"。
 - [ ] **Step 3: 写决策循环节** —— 把 §八退出码表**逐行**翻译成 AI 动作，含"码 3/5/2 禁止重启 waiter"的强约束句式；每次 `--post` 之后才允许起下一个 waiter；码 4 连续 3 次 → `auto --stop`（§十三第 5 项靠这句落地）。
 - [ ] **Step 4: 写发起/加入节** —— `--verifier`/`--max-rounds` 缺省值与"发起方默认兼任 owner+verifier"。
 - [ ] **Step 5: 写终态与清理节** —— owner 侧 `--confirm-exited --timeout 120` → 全员 exited 或超时即 wipe；非 owner 侧读到码 3 只 `--phase exited` 后停手。blocked 走 `--wipe {token} --force` 并先向人复述 `rounds` 与最后流痕。
