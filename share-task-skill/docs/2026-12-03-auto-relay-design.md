@@ -115,6 +115,10 @@
 }
 ```
 
+**统一 9 键**：每条记录都带 `seq/at/actor/kind/to/round/from/to_status/text` 这 9 个键，不适用的填空值（`join` 的 `to` = 自己、`text` = `""`；`approve` 的 `to` = `""`）。读侧只需一套解析，不需要按 `kind` 分支猜键名——这是 `check`/`status`/`rebuild` 能共用一个重放器的原因。
+
+`kind == "join"` 且**首次建条目**的那条记录额外带 3 个键：`turn`、`verifier`、`maxRounds`。原因是条目创建信息在日志里没有别的载体，少了它们，`rebuild` 重放出来的条目就丢终验方与轮次上限。后入者不夺柄，因此它们的 `join` 记录不带这 3 个键。
+
 `kind` 全集（8 种）：
 
 | kind | 产生于 | 含义 |

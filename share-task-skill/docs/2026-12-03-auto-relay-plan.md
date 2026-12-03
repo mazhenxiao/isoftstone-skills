@@ -82,16 +82,20 @@ assert_file "投影已建" "$BB/relay.json"
 assert_file "日志区已建" "$BB/relay/report/log/000000001.json"
 out="$(relay oc join)"
 assert_contains "双方参与" "$out" "PARTICIPANTS=2"
+assert_contains "后来者不夺柄" "$out" "TURN=claude"
+out="$(relay oc join)"
+assert_contains "重复 join 幂等（不再写流痕）" "$out" "SEQ=2"
+assert_contains "重复 join 不夺柄" "$out" "TURN=claude"
 assert_no_file "不碰 index.json" "$BB/index.json"
 assert_no_file "不碰 topics 队列" "$BB/topics"
 setup_bb; relay claude join >/dev/null 2>&1 & relay oc join >/dev/null 2>&1 & wait
 assert_eq "并发 join 不丢流痕" "$(ls "$BB/relay/report/log" | wc -l | tr -d ' ')" "2"
-assert_eq "seq 无重复" "$(ls "$BB/relay/report/log" | sort -u | wc -l | tr -d ' ')" "2"
+assert_eq "seq 无重复" "$(node -e 'const fs=require("fs"),d=process.argv[1];const s=fs.readdirSync(d).map(f=>JSON.parse(fs.readFileSync(d+"/"+f,"utf8")).seq);console.log(new Set(s).size)' "$BB/relay/report/log")" "2"
 done_testing
 ```
 
 - [ ] **Step 4: 跑测试确认失败** —— `bash test/relay.test.sh`，预期 `scripts/relay.sh: No such file or directory`。
-- [ ] **Step 5: 实现 `scripts/relay.sh` 的骨架 + `join`** —— 参数解析（`blackboard token platform subcommand`，未知 subcommand → exit 2）；`with_lock()` 用 `mkdir "$BB/relay/$TOKEN/.lock"` 自旋重试、锁目录 mtime 超 10s 视为死锁抢占；`append_log()` 用 `fs.writeFileSync(f, data, {flag:"wx"})` 取号，EEXIST 则 seq+1 重试；`join` 在锁内读投影 → 建条目（缺省 `owner`/`verifier` = 首个 join 方、`turn` = 自己、`status=running`、`round=0`、`maxRounds` 缺省 12、`seq` = 日志实际最大 seq）→ 追加 `kind=join` 流痕 → tmp+mv 写回投影。重复 join 幂等：已存在 participants 只更新 `updatedAt`，不重置 phase、不再写 join 流痕。
+- [ ] **Step 5: 实现 `scripts/relay.sh` 的骨架 + `join`** —— 参数解析（`blackboard token platform subcommand`，未知 subcommand → exit 2）；锁的 seams 定型为**一次调用一把锁**：`needs_lock()` 登记写动词 → `acquire_lock()` 用 `mkdir "$BB/relay/$TOKEN/.lock"` 自旋重试、锁目录 mtime 超 10s 视为死锁抢占 → `trap 'release_lock' EXIT` 释放，且 `INT`/`TERM` 必须 `release_lock; exit 130/143`（bash 的信号 trap 执行完会**返回脚本继续跑**，只写 `trap 'release_lock' INT TERM` 会导致释放锁后照常写投影 = 双写）。取号在 node 侧 `appendLog()`：`fs.writeFileSync(f, data, {flag:"wx"})`，EEXIST 则 seq+1 重试。`join` 在锁内读投影 → 建条目（缺省 `owner`/`verifier` = 首个 join 方、`turn` = 自己、`status=running`、`round=0`、`maxRounds` 缺省 12、`seq` = 日志实际最大 seq）→ 追加 `kind=join` 流痕（统一 9 键 + 首建条目额外带 `turn/verifier/maxRounds`，见设计 §五）→ tmp+mv 写回投影；投影解析失败或写入失败一律 `die` 退出，**不得**用空投影覆盖（日志已追加，覆盖会静默丢掉其他 token 条目）。重复 join 幂等：已存在 participants 只更新 `updatedAt`，不重置 phase、不再写 join 流痕。
 - [ ] **Step 6: 跑测试确认通过** —— `bash test/relay.test.sh`，预期全部 PASS 且退出码 0。
 - [ ] **Step 7: 提交**
 
@@ -107,7 +111,7 @@ git commit -m "feat(auto-relay): relay.sh join + 事件溯源写入骨架与零�
 - Modify: `test/relay.test.sh`
 
 **Interfaces:**
-- Consumes: Task 1 的 `join`、`with_lock`、`append_log`
+- Consumes: Task 1 的 `join`；锁与取号 seams：`needs_lock()`/`acquire_lock()`/`release_lock()`（bash 侧，一次调用一把锁 + EXIT trap）与 node 侧 `appendLog()`
 - Produces: `relay.sh ... post <text> [--to <platform>] [--submit]` → `POSTED=<seq> TURN=<to> ROUND=<n> STATUS=<handoff|verifying>`；`--submit` 时 `TURN=<verifier>`。拒绝时首行 `ERR=not_your_turn` 或 `ERR=no_such_participant:<p>`，退出码 1，且**日志与投影零新增**。两方场景 `--to` 可省（自动给对方）；参与方 ≥3 时 `--to` 必填，缺省报 `ERR=to_required`。
 
 - [ ] **Step 1: 写失败测试**（追加到 `test/relay.test.sh`）
