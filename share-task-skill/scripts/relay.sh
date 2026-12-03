@@ -10,8 +10,8 @@
 #     node 侧 appendLog 开头断言锁目录存在，漏登记 needs_lock 的动词会响亮失败而非静默无锁写
 #   - §四 隔离：只写 relay.json 与 relay/，永不碰 index.json 与 topics/
 #   - 输出单行 KEY=VALUE 供 AI / waiter.sh 解析；参数错误不产生流痕，也不改投影
-#   - §九 守卫类拒绝走 stdout 首行 ERR=<code>（no_entry / terminal / not_your_turn / to_required /
-#     self_delivery / no_such_participant:<p>）+ 退出码 1，且日志与投影零新增；参数错误才是 stderr + 2
+#   - §九 守卫类拒绝走 stdout 首行 ERR=<code>（no_entry / terminal / not_your_turn / self_delivery /
+#     no_peer / to_required / no_such_participant:<p>）+ 退出码 1，且日志与投影零新增；参数错误才是 stderr + 2
 #   - 退出码：0 成功 / 1 运行期错误（守卫拒绝、锁超时、投影损坏、写盘失败）/ 2 参数或黑板未配置
 #     被信号中止时 130（INT）/ 143（TERM），且中止前必已释放锁
 #   - bash 3.2 兼容，零第三方依赖（JSON 走 node -e，不用 jq）
@@ -30,13 +30,18 @@ usage() {
   subcommand  动作；当前支持 join / post / submit
   args        join: [--verifier <platform>] [--max-rounds <n>]
               post:  <正文> [--to <platform>] [--submit]；正文以 -- 开头时写成 post -- "<正文>"
-              submit: <正文>（= post --submit 的别名；收件人恒为 verifier，给 --to 只会 WARN 后忽略）
+              submit: <正文>（= post --submit 的别名；收件人恒为 verifier，给 --to 只会 WARN 后忽略，
+                      verifier 已持柄时会被拒——该 approve/reject，不该再交一次柄）
 
 成功输出（单行 KEY=VALUE）:
   join   JOINED=<platform> SEQ=<n> PARTICIPANTS=<count> TURN=<持柄方> STATUS=<status>
   post   POSTED=<seq> TURN=<新持柄方> ROUND=<n> STATUS=handoff|verifying
-被拒时首行 ERR=<code>（退出码 1，日志与投影零新增）:
-  no_entry | terminal | not_your_turn | to_required | self_delivery | no_such_participant:<p>
+被拒时首行 ERR=<code>（退出码 1，日志与投影零新增；按守卫顺序排列）:
+  no_entry 条目不存在            terminal 已 approved/blocked（闸 5）
+  not_your_turn 调用方不持柄（闸 1 写侧，含投影缺 turn 的 fail-closed）
+  self_delivery 收件人 = 自己（含 --submit 且 verifier 就是自己；永不交柄给自己）
+  no_peer  除自己外没有参与方（叫对方先 join）    to_required 参与方 ≥3 必须显式 --to
+  no_such_participant:<p> 收件人不是参与方
 
 示例:
   relay.sh /path/to/blackboard report claude join
@@ -163,7 +168,12 @@ if needs_lock "$SUBCOMMAND"; then
   fi
 fi
 
-# node 的退出码经 set -e 直接透传；EXIT 陷阱负责放锁
+# node 的退出码先接住而不是让 set -e 直接终止：拒绝路径还要在放锁之后做一次空目录清理。
+# §十 要求终态擦完不留残渣，而上面的 mkdir -p 在建锁目录时就顺手建了 relay/{token}/，
+# 于是"条目不存在/参数错"这类零写入的调用会在黑板上留一个空壳。清理必须在 release_lock
+# 之后由 bash 做（.lock 就在该目录里，node 侧 rmdirSync 只会拿到 ENOTEMPTY），且用 rmdir
+# 而非 rm -rf：非空即失败，绝不碰已经落盘的流痕。
+rc=0
 node -e '
 const fs = require("fs");
 const P = require("path");
@@ -193,6 +203,7 @@ const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
 const emptyProjection = () => ({ version: 1, relays: {}, tombstones: [] });
 
 // 残缺投影兜底：join / post 共用同一套默认值，避免"join 补齐了、post 写出 turn=undefined"
+// 注意 post 的持柄校验跑在本函数之前：turn 一旦兜底成调用方，第三道闸就对所有平台失效
 function normalizeEntry(entry) {
   if (!entry.turn) entry.turn = platform;
   if (!entry.owner) entry.owner = platform;
@@ -206,12 +217,14 @@ function normalizeEntry(entry) {
 
 // §九 拒绝出口：首行 ERR=<code>，走 stdout（与成功输出同一解析面），退出码 1，且不写任何文件。
 // 用 process.exitCode 而非 process.exit：stdout 接到管道时 write 是异步的，exit 会截掉这一行。
-function rejectWith(code, entry) {
+// count 只给"收件人解析不出来"的两个码带上参与方数，让 AI 分清"该叫人来 join"还是"该补 --to"。
+function rejectWith(code, entry, count) {
   let line = "ERR=" + code;
   if (entry) {
     line += " TURN=" + (entry.turn || "-") +
       " STATUS=" + (entry.status || "-") +
       " ROUND=" + (typeof entry.round === "number" ? entry.round : 0);
+    if (typeof count === "number") line += " PARTICIPANTS=" + count;
   }
   process.stdout.write(line + "\n");
   process.exitCode = 1;
@@ -423,15 +436,18 @@ function doPost(forceSubmit) {
     rejectWith("no_entry"); // 连 TURN/STATUS 都无从回显
     return;
   }
-  normalizeEntry(entry);
   if (own(TERMINAL_STATUS, entry.status)) {
     rejectWith("terminal", entry); // 闸 5：擦完又被写回来 = 约束 3 被反向击穿
     return;
   }
+  // 第三道闸必须用原始 turn 判定，且排在 normalizeEntry 之前：normalizeEntry 会把缺失的
+  // turn 兜底成调用方，那样"丢了 turn 的条目"会让所有平台都通过持柄校验（§十三 item 6 的手工
+  // 损坏投影正是这种输入）。缺 turn 一律 fail-closed：没人持柄 = 谁都不能写。
   if (entry.turn !== platform) {
     rejectWith("not_your_turn", entry); // 闸 1 写侧：非持柄方留言会把 turn 覆盖掉，正在干活那位的留言就丢了
     return;
   }
+  normalizeEntry(entry); // 守卫都过了，其余残缺字段才按 join 同款兜底
 
   let to;
   if (submit) {
@@ -440,20 +456,29 @@ function doPost(forceSubmit) {
       process.stderr.write("WARN: --submit 的收件人恒为 verifier(" + entry.verifier + ")，本次忽略 --to=" + toArg + "\n");
     }
   } else if (toArg) {
-    if (toArg === platform) {
-      rejectWith("self_delivery", entry); // 闸 1 兜"自问自答"：交柄给自己等于永不交柄
-      return;
-    }
     to = toArg;
   } else {
     const peers = Object.keys(entry.participants).filter(function (p) {
       return p !== platform;
     });
-    if (peers.length !== 1) {
-      rejectWith("to_required", entry); // §十一：只有两方才能自动给对方，多方缺省轮流没有正确答案
+    // §十一：只有两方才能自动给对方。"没人可发"（1 方）与"没有正确答案"（≥3 方）分开报，
+    // 前者最常见的成因是对方还没 join，处置动作是叫人来，而不是补 --to
+    if (peers.length === 0) {
+      rejectWith("no_peer", entry, Object.keys(entry.participants).length);
+      return;
+    }
+    if (peers.length > 1) {
+      rejectWith("to_required", entry, Object.keys(entry.participants).length);
       return;
     }
     to = peers[0];
+  }
+  // 闸 1 在本文件里是无例外不变式：任何路径都不把柄交给自己，含 --submit 落到 verifier==自己。
+  // §十五 发起方默认兼任终验方，放行它等于允许"自问自答 + 隐含 ack"：turn 仍是自己、水位又追平
+  // maxSeq，§六 判据永不命中，只能等超时计数攒满才收敛。终验方已持柄时该 approve/reject，不该 submit。
+  if (to === platform) {
+    rejectWith("self_delivery", entry);
+    return;
   }
   if (!own(entry.participants, to)) {
     rejectWith("no_such_participant:" + to, entry); // 柄交给没加入的一方 = 接力静默断掉
@@ -510,4 +535,12 @@ if (!own(handlers, sub)) {
   die("未知子命令: [" + sub + "]（当前支持: " + Object.keys(handlers).join(", ") + "）", 2);
 }
 handlers[sub]();
-' "$BLACKBOARD" "$TOKEN" "$PLATFORM" "$SUBCOMMAND" "$TIMESTAMP" "$@"
+' "$BLACKBOARD" "$TOKEN" "$PLATFORM" "$SUBCOMMAND" "$TIMESTAMP" "$@" || rc=$?
+
+if needs_lock "$SUBCOMMAND"; then
+  release_lock
+  rmdir "$BLACKBOARD/relay/$TOKEN" 2>/dev/null || true
+  rmdir "$BLACKBOARD/relay" 2>/dev/null || true
+fi
+
+exit "$rc"
