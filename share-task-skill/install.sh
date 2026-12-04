@@ -13,7 +13,7 @@ INSTALL_PATH="${CLAUDE_PLUGINS_DIR}/${PLUGIN_NAME}"
 
 # hooks 子命令的插件根目录 = install.sh 自身所在目录（任意 clone 位置均可正确注册）。
 # 建议在稳定的源码仓路径下执行（避免使用 cache 版本目录：插件升级后版本号变化会导致 hook 指向失效）。
-# hook command 模板已用单引号包裹，路径含中文/空格均可。
+# hook command 模板已用单引号包裹，路径含中文/空格均可；含单引号的路径一律拒绝注册（见 install_hooks）。
 PLUGIN_ROOT="$SCRIPT_DIR"
 
 # 检测目标安装方式
@@ -67,32 +67,50 @@ register_plugin() {
   fi
 
   # 版本号从 package.json 读，避免这里的常量和包版本各写各的而漂移
+  # P0-2：路径经 env 进 node，脚本体用单引号包死（原写法把 '$PLUGIN_ROOT' 拼进 node -p 表达式 = JS 代码位）
   local plugin_version
-  plugin_version="$(node -p "JSON.parse(require('fs').readFileSync('$PLUGIN_ROOT/package.json','utf8')).version" 2>/dev/null || true)"
+  plugin_version="$(
+    ST_PLUGIN_ROOT="$PLUGIN_ROOT" node -e '
+      const fs = require("fs");
+      try {
+        const pkg = JSON.parse(fs.readFileSync(process.env.ST_PLUGIN_ROOT + "/package.json", "utf8"));
+        if (typeof pkg.version === "string") process.stdout.write(pkg.version);
+      } catch (e) {
+        // 读不到或解析失败：输出保持为空，由下面的非空校验报错退出
+      }
+    ' 2>/dev/null || true
+  )"
   if [[ -z "$plugin_version" ]]; then
     echo "错误：读不到 $PLUGIN_ROOT/package.json 的 version，无法注册插件版本" >&2
     exit 1
   fi
 
   # 用 node 来安全地操作 JSON
-  node -e "
-    const fs = require('fs');
-    const path = '$INSTALLED_JSON';
-    const data = JSON.parse(fs.readFileSync(path, 'utf8'));
+  # P0-2：与 install_hooks 同一形状——脚本体单引号包死，数据一律走 env，
+  # 不做任何字符串拼接（version / 路径 / 时间戳都可能是外部可控数据，拼进双引号即落进 JS 代码位）
+  ST_INSTALLED_JSON="$INSTALLED_JSON" \
+  ST_PLUGIN_NAME="$PLUGIN_NAME" \
+  ST_INSTALL_PATH="$INSTALL_PATH" \
+  ST_PLUGIN_VERSION="$plugin_version" \
+  ST_NOW="$now" \
+  node -e '
+    const fs = require("fs");
+    const path = process.env.ST_INSTALLED_JSON;
+    const data = JSON.parse(fs.readFileSync(path, "utf8"));
 
-    const key = '${PLUGIN_NAME}@local';
+    const key = process.env.ST_PLUGIN_NAME + "@local";
     data.plugins[key] = [{
-      scope: 'user',
-      installPath: '$INSTALL_PATH',
-      version: '$plugin_version',
-      installedAt: '${now}',
-      lastUpdated: '${now}',
-      gitCommitSha: 'local'
+      scope: "user",
+      installPath: process.env.ST_INSTALL_PATH,
+      version: process.env.ST_PLUGIN_VERSION,
+      installedAt: process.env.ST_NOW,
+      lastUpdated: process.env.ST_NOW,
+      gitCommitSha: "local"
     }];
 
-    fs.writeFileSync(path, JSON.stringify(data, null, 2) + '\n');
-    console.log('已注册到 installed_plugins.json: ' + key);
-  "
+    fs.writeFileSync(path, JSON.stringify(data, null, 2) + "\n");
+    console.log("已注册到 installed_plugins.json: " + key);
+  '
 
   # 确保旧 skills 目录不存在（避免冲突）
   local old_skill="$HOME/.claude/skills/${PLUGIN_NAME}"
@@ -110,16 +128,19 @@ uninstall() {
     echo "已移除: $INSTALL_PATH"
   fi
 
-  # 从 installed_plugins.json 移除
-  node -e "
-    const fs = require('fs');
-    const path = '$INSTALLED_JSON';
-    if (!fs.existsSync(path)) return;
-    const data = JSON.parse(fs.readFileSync(path, 'utf8'));
-    delete data.plugins['${PLUGIN_NAME}@local'];
-    fs.writeFileSync(path, JSON.stringify(data, null, 2) + '\n');
-    console.log('已从 installed_plugins.json 移除');
-  "
+  # 从 installed_plugins.json 移除（同 register_plugin：脚本体单引号、数据走 env）
+  # 注：原来靠顶层 `return` 兜"文件不存在就跳过"，但 node 24 的 -e 按 script 编译，
+  # 顶层 return 直接 SyntaxError（本机实测，uninstall 整段失效）→ 改成正向 if 块，语义不变。
+  ST_INSTALLED_JSON="$INSTALLED_JSON" ST_PLUGIN_NAME="$PLUGIN_NAME" node -e '
+    const fs = require("fs");
+    const path = process.env.ST_INSTALLED_JSON;
+    if (fs.existsSync(path)) {
+      const data = JSON.parse(fs.readFileSync(path, "utf8"));
+      delete data.plugins[process.env.ST_PLUGIN_NAME + "@local"];
+      fs.writeFileSync(path, JSON.stringify(data, null, 2) + "\n");
+      console.log("已从 installed_plugins.json 移除");
+    }
+  '
 
   echo "卸载完成"
 }
@@ -127,6 +148,19 @@ uninstall() {
 # 注册 claude 侧自动消费 hooks（幂等，可重复执行）
 install_hooks() {
   local settings_json="$HOME/.claude/settings.json"
+
+  # P0-3：hook_command 里的路径不是"跑一次"的数据，而是被写进 ~/.claude/settings.json、
+  # 之后每个会话由宿主 shell 重新解析执行的命令。外层用单引号包裹，路径里只要出现一个 '
+  # 就会闭合引号并把后半段变成命令位（转义不可行：宿主再解析时仍会被拆）。因此拒绝式校验，
+  # 并在任何写动作（含 mkdir）之前退出。
+  case "$PLUGIN_ROOT" in
+    *"'"*)
+      echo "错误：插件路径含单引号（${PLUGIN_ROOT}），无法安全注册 session hook。" >&2
+      echo "请把插件目录放在不含单引号的路径下再重试（其余字符包括空格/中文均可）。" >&2
+      exit 2
+      ;;
+  esac
+
   local hook_command="bash '${PLUGIN_ROOT}/scripts/consume.sh' --auto --platform claude"
 
   if [[ ! -f "${PLUGIN_ROOT}/scripts/consume.sh" ]]; then

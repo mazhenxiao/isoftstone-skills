@@ -146,7 +146,7 @@ BASE_MD5_SKILL_START=ddce72cbb50a07b85d2d620271bc8807
 BASE_MD5_SKILL_SET=f5d65b9c3f34f89b2647cbd87e2a6a62
 BASE_MD5_SKILL_GET=f9ebd9dce2e7530f690b1a57e5b9be81
 BASE_MD5_SKILL_CONSUME=21e38b0859b34ad2daa28a35ae6ee2bb
-# 豁免记录（§四.1 对 install.sh 内容唯一放行的一次，授权出处 = §十一 P0-6 + 需求方 2026-12-04 指示）：
+# 豁免记录 1（§四.1 对 install.sh 内容的第一次放行，授权出处 = §十一 P0-6 + 需求方 2026-12-04 指示）：
 #   变更：注册进 installed_plugins.json 的 version 不再硬编码 '1.1.0'，改为从同目录 package.json 读取；
 #         读不到就报错退出（不静默写占位值）。hook 注册与其余逻辑零改动。
 #   旧值 → 新值：6046b58e611259095f6249c91e770cdb → 4c7b407854675dabb17d9a51c675d0f0
@@ -154,7 +154,19 @@ BASE_MD5_SKILL_CONSUME=21e38b0859b34ad2daa28a35ae6ee2bb
 #         装出来的插件被登记成旧版本；改取 package.json 后这类漂移整类消失。
 #   本文件常数与 install.sh 改动在同一次提交里换（历史任意时刻都不红）。重算基线：
 #     printf '%s ' install.sh; git show HEAD:share-task-skill/install.sh | md5 -q   # 豁免生效后
-BASE_MD5_INSTALL=4c7b407854675dabb17d9a51c675d0f0
+# 豁免记录 2（授权出处 = injection-audit.md P0-2/P0-3 + 需求方 2026-12-04 指令）：
+#   变更：install.sh 三处 node 脚本体（读 package.json version 的 node -p、register_plugin、uninstall）
+#         从"双引号串拼 $变量"改为"单引号脚本体 + 数据只走 env"，脚本体内不再出现任何 $ 插值；
+#         install_hooks 在算出 hook_command、并在任何写动作（含 mkdir ~/.claude）之前拒绝含单引号的
+#         PLUGIN_ROOT（exit 2）；uninstall 里的顶层 `return` 换成正向 if 块（node 24 把 -e 按 script
+#         编译，顶层 return 是 SyntaxError，本机实测 uninstall 原本整段失效）。
+#         hook 命令的三段语义 bash + consume.sh + --auto --platform claude 原样保留（下方有钉子）。
+#   旧值 → 新值：4c7b407854675dabb17d9a51c675d0f0 → 740202ebc0f377f1d8f2df7c786341e6
+#   理由：version 取自待安装插件自带的 package.json、installPath/hooks 取自 clone 目录名，都是分发方
+#         可控数据；拼进 node -e 双引号体即落进 JS 代码位 —— 审计实测"装一次机 = 操作者本机任意命令"
+#         （临时 HOME 下哨兵文件落地），写进 settings.json 的那条是同一 sink 的持久化变体（每会话自动跑）。
+#   红→绿证据与复现脚本：.superpowers/sdd/2026-12-03-auto-relay-plan/install-sh-security-report.md
+BASE_MD5_INSTALL=740202ebc0f377f1d8f2df7c786341e6
 _md5() {
   # macOS 用 md5，Linux 兜底 md5sum；两边都要给出同一个 32 位十六进制串
   if command -v md5 >/dev/null 2>&1; then
@@ -182,12 +194,44 @@ for spec in \
   "install.sh:BASE_MD5_INSTALL"; do
   path="${spec%%:*}"
   var="${spec##*:}"
-  assert_eq "$path 内容未被改动（基线 = 上方常数）" "$(_md5 <"$ROOT/$path")" "${!var}"
+  assert_eq "$path 内容未被改动（基线 = 上方常数；install.sh 见豁免记录）" "$(_md5 <"$ROOT/$path")" "${!var}"
 done
 # P0-6 的**性质**钉子，独立于 md5：md5 会在下次正当改动时被换掉，这条不会。
 # 版本常量一旦回到硬编码，package.json 升版就会漏改它（Task 11 实际就漂了 1.1.0）。
 assert_eq "install.sh 不硬编码注册版本号（取 package.json）" \
   "$(grep -cE "version: '[0-9]" "$ROOT/install.sh" || true)" "0"
+# P0-2 的**性质**钉子，同样独立于 md5：node 脚本体一旦回到双引号串，version / installPath 这类
+# 分发方可控数据就重新落进 JS 代码位（injection-audit.md P0-2 实测"装一次机 = 本机任意命令"）。
+# 数据只许走 env/argv，所以"双引号 node -e/-p"这个形状本身必须是 0 次。
+assert_eq "install.sh 不含双引号 node 脚本体（数据只走 env）" \
+  "$(grep -cE 'node -[ep][[:space:]]*"' "$ROOT/install.sh" || true)" "0"
+# P0-3 的**性质**钉子：hook_command 会被宿主在每个会话里重新解析执行，路径里一个 ' 就闭合外层引号，
+# 所以含单引号的 PLUGIN_ROOT 必须被拒绝且零副作用；同时不许把好路径一起挡掉（正反例各复证一遍）。
+# 现场全在 mktemp -d 内、HOME 也指过去 —— 绝不写真实 ~/.claude（临时目录交给 BB_KEEP 统一清）。
+p03_home="$(mktemp -d "${TMPDIR:-/tmp}/p03-home.XXXXXX")"
+p03_root="$(mktemp -d "${TMPDIR:-/tmp}/p03-root.XXXXXX")"
+BB_KEEP="${BB_KEEP}${p03_home}
+${p03_root}
+"
+good_dir="$p03_root/插件 目录"
+mkdir -p "$good_dir/scripts"
+cp "$ROOT/install.sh" "$good_dir/install.sh"
+printf '#!/usr/bin/env bash\n' > "$good_dir/scripts/consume.sh"
+if HOME="$p03_home" bash "$good_dir/install.sh" hooks >/dev/null 2>&1; then good_rc=0; else good_rc=$?; fi
+assert_eq "hooks: 空格/中文路径照常注册（rc=0）" "$good_rc" "0"
+assert_file "hooks: 正例确实写了 settings.json" "$p03_home/.claude/settings.json"
+assert_contains "hooks: 命令三段语义未变（consume.sh --auto --platform claude）" \
+  "$(F="$p03_home/.claude/settings.json" node -e 'const fs=require("fs");const d=JSON.parse(fs.readFileSync(process.env.F,"utf8"));const l=(d.hooks||{}).SessionStart||[];process.stdout.write(String((l[0]||{}).hooks&&(l[0].hooks[0]||{}).command||""))')" \
+  "scripts/consume.sh' --auto --platform claude"
+bad_dir="$p03_root/X'Y"
+bad_home="$p03_root/home"
+mkdir -p "$bad_dir/scripts" "$bad_home"
+cp "$ROOT/install.sh" "$bad_dir/install.sh"
+printf '#!/usr/bin/env bash\n' > "$bad_dir/scripts/consume.sh"
+if HOME="$bad_home" bash "$bad_dir/install.sh" hooks >/dev/null 2>&1; then bad_rc=0; else bad_rc=$?; fi
+if [ "$bad_rc" -gt 0 ]; then bad_rejected=yes; else bad_rejected=no; fi
+assert_eq "hooks: PLUGIN_ROOT 含单引号 → 拒绝安装（非 0 退码）" "$bad_rejected" "yes"
+assert_no_file "hooks: 拒绝时连 ~/.claude 都不创建" "$bad_home/.claude"
 # 快照断言（**不是** §四 的永久定律，只是本 task 落地当天的形状）：scripts/ 下除既有 4 个脚本外，
 # 只多了 relay 的 3 个新文件；用 ls -A 是为了连 dotfile（备份/临时文件）一起抓住。
 # 将来正当新增脚本时，在这串常量里补上文件名即可 —— 换这行不违反 §四.1，也不涉及基线值豁免流程。
