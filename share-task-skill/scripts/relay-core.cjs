@@ -8,7 +8,8 @@
 //     本文件 appendLog 开头断言锁目录存在，漏登记 needs_lock 的动词会响亮失败而非静默无锁写
 //   - §四 隔离：只写 relay.json 与 relay/，永不碰 index.json 与 topics/
 //   - 输出单行 KEY=VALUE 供 AI / waiter.sh 解析；参数错误不产生流痕，也不改投影
-//   - §九 守卫类拒绝走 stdout 首行 ERR=<code> + 退出码 1，且日志与投影零新增；参数错误才是 stderr + 2
+//   - §九 守卫类拒绝走 stdout 首行 ERR=<code> + 退出码 1，且日志与投影零新增（唯一例外：闸 3/4 命中
+//     时按设计补写一条 kind=blocked 痕转终态，这是"异常必须留痕给人看"的一部分）；参数错误才是 stderr + 2
 //   - 退出码：0 成功 / 1 运行期错误（守卫拒绝、投影损坏、写盘失败）/ 2 参数或黑板未配置
 //   - 必须叫 .cjs：package.json 有 "type": "module"，命名 .js 会被 node 当 ESM 而 require 直接失效
 //   - 本文件从 relay.sh 的 `node -e '…'` 原样抽出（Task 2 复审裁定），为的是能被 `node --check`
@@ -178,21 +179,26 @@ function maxRoundsOf(entry) {
   return typeof entry.maxRounds === "number" ? entry.maxRounds : DEFAULT_MAX_ROUNDS;
 }
 
-// round 语义（§十一）：一次交柄计 1。post 的 msg 与 reject 的打回都是把柄交到别人手上，
-// 所以两者都要过这道闸——否则 submit/reject 来回永远不计数，闸 3 对最常见的空转形同虚设。
-// 判定用"这次交柄之后"的值（round + 1），因为超限的那一次恰恰是不该发生的一次。
+// round 语义（§十一）：一次交柄计 1，只有 post/submit 真的写 msg 痕时才会涨。
+// 为什么 reject 不判上限：进 verifying 只有一条路（post --submit），而它必然计一轮，
+// 所以 submit↔reject 来回每圈都在涨 round，闸 3 绕不开。给 reject 再加一道判定反而有害——
+// 它判的是"round+1"却不涨 round，到上限那一刻把终验方的打回理由整条吞掉，人来看只知超限不知为何没过。
+// post 路径判定用"这次交柄之后"的值（round + 1），因为超限的那一次恰恰是不该发生的一次。
 function overRound(entry) {
   return (typeof entry.round === "number" ? entry.round : 0) + 1 > maxRoundsOf(entry);
 }
 
 // 只看同方向（actor→to）的 kind=msg 子序列：倒扫到第一条同方向 msg 就定论，它就是"连续"的上一条。
 // reject 不入序列：终验方用同一句理由打回两次是常态（对方没改到位），拦它会把合法打回误杀成空转。
-// 读不出的记录跳过（脏尾文件不得遮蔽判定），与 pendingInWindow 同口径。
+// 读不出的记录一律返回 false（判不了就不拦）：这里误判的代价是终态 blocked、只能人工 wipe，
+// 漏判的代价只是多走一跳——由闸 3 兜住总量。与 pendingInWindow 的"跳过脏记录"方向相反是故意的：
+// 读侧跳过是为了不丢活（代价白等一次采样），写侧跳过却是为了多拦一刀。
 function repeatedFingerprint(from, to, fp) {
   const probe = maxLogSeq(true);
   for (let seq = probe > 0 ? probe : 0; seq >= 1; seq--) {
     const rec = readRecord(seq);
-    if (!rec || rec.kind !== "msg") continue;
+    if (!rec) return false;
+    if (rec.kind !== "msg") continue;
     if (rec.actor !== from || rec.to !== to) continue;
     return fingerprint(rec.text || "") === fp;
   }
@@ -723,11 +729,6 @@ function doReject() {
   }
   if (!own(entry.participants || {}, to)) {
     rejectWith("no_such_participant:" + to, entry);
-    return;
-  }
-  if (overRound(entry)) { // 打回也算一次交柄（§十一），否则 submit/reject 来回绕开闸 3
-    blockAndReject(proj, entry, "max_rounds",
-      "max_rounds: " + (entry.round + 1) + ">" + maxRoundsOf(entry));
     return;
   }
   const seq = appendLog(makeRecord(entry, "reject", to, "handoff", text));

@@ -70,14 +70,15 @@ usage() {
           中间每方一行"  <platform>  <role>  <phase>[ ★] 已读到 #<n>"（★ 标当前持柄方），
           末行"最后流痕  #<seq> <actor> → <to> | <kind> | <text>"；无条目时单行"…  |  无条目…"且退出码 0
   log     首行"流痕 <token>  共 <N> 条  显示 <M> 条"，其后倒序每行"<seq> <actor> → <to> | <kind> | <text>"
-被拒时首行 ERR=<code>（退出码 1，日志与投影零新增；按守卫顺序排列）:
+被拒时首行 ERR=<code>（退出码 1。除 max_rounds/ping_pong 会补写一条 kind=blocked 痕、把条目推成终态外，
+日志与投影零新增。顺序按 post 的守卫排列；reject 不会出 max_rounds——打回不涨轮次）:
   no_entry 条目不存在            terminal 已 approved/blocked（闸 5）
   not_your_turn 调用方不持柄（闸 1 写侧，含投影缺 turn 的 fail-closed）
   self_delivery 收件人 = 自己（含 --submit 且 verifier 就是自己；永不交柄给自己）
   no_peer  除自己外没有参与方（叫对方先 join）    to_required 参与方 ≥3 必须显式 --to
   no_such_participant:<p> 收件人不是参与方（ack/phase/stop 复用此码表示"你还没 join"，它不会静默建参与者）
   verifying_use_reject status=verifying 下 post：终验阶段只有 approve/reject 两个出口
-  max_rounds    闸 3：这次交柄会让 round > maxRounds → 同时写一条 kind=blocked 痕转终态
+  max_rounds    闸 3：这次交柄会让 round > maxRounds → 同时写一条 kind=blocked 痕转终态（只有 post 判）
   ping_pong     闸 4：同方向（actor→to）上一条 kind=msg 的正文指纹与本次相同 → 同上转 blocked
   not_verifier  调用方不是终验方         not_verifying 还没进 verifying（没人 submit）
   no_recipient  投影里找不到打回对象（手工损坏才会出现，reject 不猜收件人）

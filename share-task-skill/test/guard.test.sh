@@ -245,17 +245,21 @@ _rec() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],
 setup_bb; relay claude join --max-rounds 2 >/dev/null; relay oc join >/dev/null
 relay claude post "r1" >/dev/null
 relay oc post --submit "r2" >/dev/null
-out="$(relay claude reject "r3")"
-assert_contains "第三次交柄超轮次" "$out" "ERR=max_rounds"
+out="$(relay claude reject "接口缺分页参数")"
+assert_contains "打回不判上限：每圈必有一跳 submit 计轮，闸 3 绕不开" "$out" "REJECTED=5"
+assert_eq "打回理由原样落痕（超限那跳没被吞掉）" "$(_rec 5)" "claude|reject|oc|verifying|handoff|2|接口缺分页参数"
+out="$(relay oc post "改好了" --submit)"
+assert_contains "下一跳交柄才撞上限" "$out" "ERR=max_rounds"
+assert_eq "撞闸的首行就是 ERR，不同时回显 POSTED（防既落痕又转终态的双写）" "$(printf '%s\n' "$out" | head -1 | cut -d= -f1)" "ERR"
 assert_contains "超限的 ERR 行本身标 blocked" "$out" "STATUS=blocked"
 assert_contains "超限即 blocked" "$(relay claude check)" "REASON=terminal"
-assert_file "blocked 流痕是第 5 条" "$BB/relay/report/log/000000005.json"
-assert_eq "blocked 痕取值（kind=blocked、不交柄、不写 to）" "$(_rec 5)" "claude|blocked||verifying|blocked|2|max_rounds: 3>2"
-assert_eq "超限只多这一条痕" "$(_log_count)" "5"
+assert_file "blocked 流痕是第 6 条" "$BB/relay/report/log/000000006.json"
+assert_eq "blocked 痕取值（kind=blocked、不交柄、不写 to）" "$(_rec 6)" "oc|blocked||handoff|blocked|2|max_rounds: 3>2"
+assert_eq "超限只多这一条痕" "$(_log_count)" "6"
 assert_eq "超限不再涨轮次" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.round)' "$BB/relay.json")" "2"
-assert_eq "超限不挪柄" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.turn)' "$BB/relay.json")" "claude"
-assert_contains "blocked 后续写一律 terminal" "$(relay claude post "r4")" "ERR=terminal"
-assert_eq "terminal 被拒不再写痕" "$(_log_count)" "5"
+assert_eq "超限不挪柄" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.turn)' "$BB/relay.json")" "oc"
+assert_contains "blocked 后续写一律 terminal（终态守卫排在持柄之前）" "$(relay claude post "r4")" "ERR=terminal"
+assert_eq "terminal 被拒不再写痕" "$(_log_count)" "6"
 # 边界：正好等于上限放行，越过才拦（round 按一次交柄计，§十一）
 setup_bb; relay claude join --max-rounds 1 >/dev/null; relay oc join >/dev/null
 assert_contains "第 1 次交柄等于上限放行" "$(relay claude post "r1")" "POSTED=3 TURN=oc ROUND=1"
@@ -291,15 +295,25 @@ relay oc phase working >/dev/null
 relay oc post "别的" >/dev/null
 relay claude phase done >/dev/null
 assert_contains "夹了 phase 仍算同向连续重复" "$(relay claude post "旧话")" "ERR=ping_pong"
-# reject 的正文不进指纹序列（否则同一理由打回两次会被误判成空转）
+# reject 的正文不参与同向指纹序列：终验方用同一句理由打回两次是常态（对方没改到位）。
+# 判别力来自 #6 之后 claude->oc 方向上一条真 msg 是 #3"开工"：若 reject 入序列，#7 会撞上 #5"不合规"
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
 relay claude post "开工" >/dev/null
 relay oc post "做完了" --submit >/dev/null
 assert_contains "第一次打回" "$(relay claude reject "不合规")" "REJECTED=5"
-relay oc post "再改改" >/dev/null
-relay claude post "先自测一轮" >/dev/null
-relay oc post "又做完了" --submit >/dev/null
-assert_contains "同样理由第二次打回不被指纹误拦" "$(relay claude reject "不合规")" "REJECTED=9"
+relay oc post "改好了" >/dev/null
+assert_contains "与打回同句的留言不算空转重复" "$(relay claude post "不合规")" "POSTED=7"
+assert_eq "放行时没有 blocked 痕" "$(_log_count)" "7"
+# 脏记录（进程被杀/OOM 留下的坏 JSON）不得把合法留言定成空转：判不了就不拦，收敛交给闸 3。
+# 截断的 #5 是 claude->oc 方向上一条真 msg；旧实现越过它去比 #3"第一轮的话"，正好同句 → 误杀
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "第一轮的话" >/dev/null
+relay oc post "收到" >/dev/null
+relay claude post "第二轮的话" >/dev/null
+relay oc post "改好了" >/dev/null
+: > "$BB/relay/report/log/000000005.json"
+assert_contains "同向上一条读不出时放行" "$(relay claude post "第一轮的话")" "POSTED=7"
+assert_eq "放行时没有 blocked 痕" "$(_log_count)" "7"
 # 参数错误（退出码 2）不得留下一条 blocked 痕
 setup_bb; relay claude join --max-rounds 1 >/dev/null; relay oc join >/dev/null
 relay claude post "r1" >/dev/null

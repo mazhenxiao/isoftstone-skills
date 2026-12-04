@@ -324,9 +324,9 @@ waiter 原本的默认 `--timeout 600` 与宿主对后台命令的 10 分钟强�
 |---|---|---|---|
 | 1 | **令牌单写权** | 读侧：`turn==我` 才动手，否则只 `--ack` 推进水位；写侧：非持柄方 `--post` 直接拒绝 | 自问自答、双方同时改、抢柄覆盖留言 |
 | 2 | **租约即条目** | 条目/日志区被删 → 退出码 5 → 码 3/5/2 永不重启（§八表） | 逻辑写错时仍可外部急停；**最硬的一道** |
-| 3 | **轮次上限** | `round` 计数，超限 → `blocked` | 无限来回 |
-| 4 | **ping-pong 指纹** | 同方向连续 2 次 `text` 的 hash 相同 → `blocked` | 内容没推进的空转 |
-| 5 | **终态不可回退** | `approved`/`blocked` 后拒绝一切**写流痕**；终态下只豁免 `ack` 推水位与 `phase exited` 两个**纯投影**写（都不碰 `status/turn/round`，见 §六、§八码 3） | 擦完被复活 |
+| 3 | **轮次上限** | `round` 计数，超限 → `blocked`。只在 `post` 路径判定：`round` 由交柄的 msg 痕涨，进 `verifying` 必经一次 `submit`，所以 `submit↔reject` 来回每圈都在计轮，闸不会绕开；给 `reject` 再加一道判定反而会**吞掉终验方的打回理由**（判 `round+1` 却不涨 `round`，痕文本与痕的 `round` 字段自相矛盾） | 无限来回 |
+| 4 | **ping-pong 指纹** | 同方向连续 2 次 `text` 的 hash 相同 → `blocked`。序列只取 `kind=msg`（`reject` 正文不入序列：同一句理由打回两次是常态）；倒扫**遇到读不出的记录即判"不重复"**——写侧误判的代价是终态、只能人工 wipe，漏判只多走一跳且由闸 3 兜住，这与读侧 `pendingInWindow` 跳过脏记录（为不丢活）方向相反，是故意的 | 内容没推进的空转 |
+| 5 | **终态不可回退** | `approved`/`blocked` 后拒绝一切**写流痕**；终态下只豁免 `ack` 推水位与 `phase exited`——`ack` 是纯投影写（不碰 `status/turn/round`、不落痕），`phase exited` **会落一条 `kind=exit` 痕**（收尾要靠它数人）但同样不碰 `status/turn/round`。见 §六、§八码 3 | 擦完被复活 |
 | 6 | **单实例锁 + 父进程探活** | `relay/{token}/.waiter-{platform}.pid` 起前探活；`--parent-pid` 宿主已退出即自杀 | 同平台多会话重复接力；宿主 CLI 退出后的孤儿 waiter |
 
 孤儿窗口上限 = `--timeout`（默认 540s）：即便 CLI 退出时后台子进程未被回收，waiter 最迟 9 分钟自行消失（刻意留在宿主 10 分钟强停线之前，见 §二 实测记录），且期间没有 AI 会话消费它的通知 → 不会推进任何状态。满足约束 2（无残留 job）。
@@ -356,6 +356,8 @@ auto --wipe {token} [--all]   （全程持 relay/{token}/.lock mkdir 锁）
 tombstone 只含元信息、不含留言正文，不算污染黑板。
 
 **自动擦除路径（approved）**：`--approve` 后 owner 起一次 `waiter --confirm-exited --timeout 120`；全员 `phase=exited` 或超时且 `seq`/`status` 无变化 → 判定可清理 → 自动 wipe。**超时是"对端已死"的证据，而不是继续等下去的理由**——这是约束 1 与约束 3 的交点。
+
+"全员"按 `participants` 的**键数**算（一个平台最多登记一次，重复 `--phase exited` 不会虚增分子），且**键数为 0 时不算齐**——一个参与方都没登记就放行 wipe，等于把"没人确认"当成"所有人都确认了"。
 
 **`blocked` 的擦除路径**（原稿缺失，导致非 approved 出口全都违反约束 3）：`blocked` 不自动擦，需人显式 `auto --wipe {token}` 并二次确认；确认文案必须带 `rounds` 与最后一条流痕，让人看清"卡在哪"再决定删不删。选这个而不是自动擦，是因为 `blocked` 意味着任务没做完，自动擦会销毁排查现场。
 
