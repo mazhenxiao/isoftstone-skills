@@ -76,6 +76,18 @@ LAST_REASON="no_new"
 LAST_ROUND=0
 LAST_MAX=12
 OLD_PID=""
+# ---- 共用取值工具（先定义再用：_read_pid_file 与下面的解析闸口都依赖它）----
+# 0 ~ 9 位纯数字。两处用途：pid 文件的进程号、判据行里的轮次/计数。
+# 长度上限 9 是必须的而不是洁癖：bash 的 `[ x -gt y ]` 用 intmax 解析，20 位纯数字会当场往
+# stderr 吐一条 `[: 99999999999999999999: integer expression expected` 裸 shell 报错
+#（bash 3.2/5.x 两种措辞，实测同现）—— 而 pid 文件是**黑板上的文件**，谁都能写。
+_is_uint() {
+  case "$1" in
+    "" | *[!0-9]*) return 1 ;;
+  esac
+  [ "${#1}" -le 9 ]
+}
+
 # 读 pid 文件里的进程号，只有"文件在 + 内容能解析成正整数"才算拿到了主人。
 # 返回 1 = 判不了（不在 / 读不出 / 空 / 非纯数字）；调用方对"判不了"必须 fail-closed，
 # 绝不能静默接管（闸 6 的意义就是同平台只有一个 waiter）。
@@ -85,9 +97,7 @@ _read_pid_file() {
   OLD_PID=""
   [ -f "$PID_FILE" ] || return 1
   OLD_PID="$(tr -d '[:space:]' 2>/dev/null <"$PID_FILE")"
-  case "$OLD_PID" in
-    "" | *[!0-9]*) return 1 ;;
-  esac
+  _is_uint "$OLD_PID" || return 1 # 非纯数字 / 超长 → 判不出主人（也挡掉 intmax 溢出裸报错）
   [ "$OLD_PID" -gt 0 ] || return 1
   return 0
 }
@@ -123,11 +133,13 @@ if [[ $# -lt 3 ]]; then
 fi
 shift 3
 
-# 一律要求正整数：SECONDS 本来就是整数刻度，收小数只会让"到点判定"多一层取整歧义
+# 一律要求正整数：SECONDS 本来就是整数刻度，收小数只会让"到点判定"多一层取整歧义。
+# 长度上限 9 位（评审 N-5）：_is_uint 已经保证了纯数字，但 bash 的 `[ -gt ]` 用 intmax 解析，
+# 20 位数会当场往 stderr 吐 `[: 99999999999999999999: integer expected` —— 判定虽然是 fail-closed
+# 的码 2，这一行 shell 裸报错正是本轮刚堵掉的"stderr 只许有 WARN/ERROR"形状的漏网之鱼。
+# 9 位 = 31 年，间隔/超时/进程号三个用途都用不到更长的数。
 _is_pos_int() {
-  case "$1" in
-    "" | *[!0-9]*) return 1 ;;
-  esac
+  _is_uint "$1" || return 1 # 纯数字 + 长度上限都在 _is_uint 里（与 pid 文件同一口径）
   [ "$1" -gt 0 ]
 }
 
@@ -143,10 +155,9 @@ while [ $# -gt 0 ]; do
       TIMEOUT="$2"; shift 2 ;;
     --parent-pid)
       [ $# -ge 2 ] || die2 bad_parent_pid "--parent-pid 需要进程号"
-      case "$2" in
-        "" | *[!0-9]*) die2 bad_parent_pid "--parent-pid 需要正整数，收到: [$2]" ;;
-      esac
-      [ "$2" -gt 0 ] || die2 bad_parent_pid "--parent-pid 需要正整数，收到: [$2]"
+      # 走同一个 _is_pos_int：原先这里另写了一份 case + `[ -gt 0 ]`，于是超长数字同样漏一条
+      # 裸 shell 报错（评审 N-5 的第二处），且和 interval/timeout 的判据漂移。
+      _is_pos_int "$2" || die2 bad_parent_pid "--parent-pid 需要正整数，收到: [$2]"
       PARENT_PID="$2"; shift 2 ;;
     --confirm-exited)
       CONFIRM_EXITED=1; shift ;;
@@ -174,9 +185,148 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE:-$0}")" && pwd)"
 RELAY="$SCRIPT_DIR/relay.sh"
 [ -f "$RELAY" ] || die2 no_relay_sh "未找到 relay.sh（应与 waiter.sh 同目录，安装不完整？）: $RELAY"
 
-_kv() { printf '%s\n' "$2" | tr ' ' '\n' | grep "^$1=" | head -1 | cut -d= -f2-; }
+# ---- 外部文本的解析闸口（评审 N-8：安全级，本轮的主修对象）----
+# 数据来源只有两处，但两处都是**别的平台写进黑板的文本**：
+#   1) relay.sh … check 的那一行摘要。TURN=/STATUS= 直接取自 relay.json，TAIL_KIND=/TAIL_TO=
+#      取自 relay/{token}/log/*.json —— 全是黑板上的文件；relay 侧对平台名的校验只有
+#      "非空 / 不以点开头 / 不含 /"三条（references/relay-protocol.md 还允许接入方自己写投影），
+#      所以这些字段里可以出现 `; & | \` $( ) 空格 换行 =` 这类字符而毫无阻拦。
+#   2) --confirm-exited 探针行的 ROUND/MAX_ROUNDS（取自投影数值字段，已被 node 侧 typeof 挡过一层）。
+# 铁律：外部文本只能是**数据**，一个字都不许成为 shell 词法的一部分。三条禁令各对应测试里一组红：
+#   a) 禁 eval / source / 命令替换 / 反引号（反引号与 $() 一旦在外部文本里被再解析一次就是本机执行）；
+#   b) 禁把外部文本放进**不带引号**的展开去切分（`${line// /$'\n'}`、`for x in $line`、
+#      `set -- $line` 这类写法会把载荷拆成命令名/参数，复审实测同形状的 `;touch /tmp/pwn32` 建出了文件）；
+#   c) 禁让外部文本进入算术上下文、摘要行或"我们的诊断行"——值必须先过白名单形状，行必须先过"恰好一行"。
+# 于是这里不用任何外命令切分（原 _kv 的 tr|grep|head|cut 那套一并下线），只用**带引号的参数切片**
+# 逐 token 扫：键必须命中白名单，值必须过形状，同一个键出现两次即整行不采信。
+_J_LINES=0
+_J_OTHER=0
+LF=$'\n'
+_F_PENDING=""
+_F_MISSING=""
+_F_CORRUPT=""
+_F_REASON=""
+_F_EXITED=""
+_F_TOTAL=""
+_F_ROUND=""
+_F_MAX=""
+_judge() { # <判据行前缀> <必填键> <外部输出> → 结果进 _F_*；返回 1 = 整体不可信
+  local mark="$1" need="$2" rest="$3" head tok key val line="" keys=" "
+  _J_LINES=0
+  _J_OTHER=0
+  _F_PENDING="" _F_MISSING="" _F_CORRUPT="" _F_REASON=""
+  _F_EXITED="" _F_TOTAL="" _F_ROUND="" _F_MAX=""
+  # 逐行扫（`$'\n'` 是 bash 3.2 支持的转义，不用 bash4 才有的 mapfile）
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *"$LF"*) head="${rest%%"$LF"*}"; rest="${rest#*"$LF"}" ;;
+      *)       head="$rest";          rest="" ;;
+    esac
+    [ -n "$head" ] || continue
+    case "$head" in
+      "$mark"*) _J_LINES=$((_J_LINES + 1)); line="$head" ;;
+      *)        _J_OTHER=$((_J_OTHER + 1)) ;;
+    esac
+  done
+  # "恰好一行判据，而且只有这一行"：多出来的行只可能是外部文本里的换行造出来的 ——
+  # 换行 = 对端可以在同一串输出里再造一条 `PENDING=…`，`tail -1` 挑到的就是它造的，
+  # 于是退码（以及 AI 接下来 ack→wipe 的动作）整体交给对端。整行按不可信处理，不做取舍。
+  if [ "$_J_LINES" != "1" ] || [ "$_J_OTHER" != "0" ]; then return 1; fi
+  # | 也当分隔符（§六 摘要行的下一版是 ≤7 字段的竖线形状，两种都吃得下）；
+  # 载荷里的 | 因此只会变成"多一个 token"，被下面的白名单挡在判定之外。
+  rest="${line//|/ }"
+  while [ -n "$rest" ]; do
+    case "$rest" in
+      *" "*) tok="${rest%% *}"; rest="${rest#* }" ;;
+      *)     tok="$rest";      rest="" ;;
+    esac
+    [ -n "$tok" ] || continue
+    case "$tok" in
+      *=*) ;;
+      *) continue ;; # 裸 token（`;touch`、`N8SENT_4` 这类残片）：忽略，绝不进命令位置
+    esac
+    key="${tok%%=*}"
+    val="${tok#*=}"
+    # 同一个键出现两次 = 这行被加过料（载荷里塞 ` REASON=terminal` 就想伪造判据）
+    case " $keys " in *" $key "*) return 1 ;; esac
+    keys="$keys$key "
+    case "$key" in
+      PENDING | MISSING | CORRUPT)
+        case "$val" in
+          0 | 1) ;;
+          *) return 1 ;;
+        esac
+        case "$key" in
+          PENDING) _F_PENDING="$val" ;;
+          MISSING) _F_MISSING="$val" ;;
+          *) _F_CORRUPT="$val" ;;
+        esac ;;
+      REASON)
+        # REASON 是唯一会被写进我们摘要行的外部字段 → 只收 §六 的判据词表，其余整行不采信
+        case "$val" in
+          new_msg | no_new | not_my_turn | terminal | missing) _F_REASON="$val" ;;
+          *) return 1 ;;
+        esac ;;
+      ROUND | MAX_ROUNDS | EXITED | TOTAL)
+        _is_uint "$val" || return 1
+        case "$key" in
+          ROUND) _F_ROUND="$val" ;;
+          MAX_ROUNDS) _F_MAX="$val" ;;
+          EXITED) _F_EXITED="$val" ;;
+          *) _F_TOTAL="$val" ;;
+        esac ;;
+      *) continue ;; # TURN / STATUS / TAIL_KIND / TAIL_TO / MAX_SEQ / MY_SEQ / 未知键：
+                     # 外部文本主要落在这里，不参与任何判定，也就没有一条路能把黑板里的
+                     # 字符串送进命令、算术上下文或摘要行。
+    esac
+  done
+  case "$need" in
+    PENDING) [ -n "$_F_PENDING" ] || return 1 ;;
+    MISSING) [ -n "$_F_MISSING" ] || return 1 ;;
+  esac
+  return 0
+}
+
+# ---- 探测结果的唯一落盘处（评审 N-6：confirm-exited 与主循环共用同一口径）----
+# 修订前两条路径各写一套"本轮判据可用吗、LAST_* 什么时候改"：
+#   主循环把取值直接盖进 LAST_ROUND/LAST_MAX（字段缺失时盖成空串 → 摘要行塌成 `ROUND=/`，
+#   评审 N-2 只在 confirm 路径堵了，主循环那一半还活着）；confirm 路径则是"取到才盖、
+#   取不到留上一轮"，且失败时既不计数也不统一 REASON 用词。
+# 现在两边都只经由这两个函数改状态：失败 → PROBE_FAILS+1、REASON=check_unavailable、
+# 轮次比保持上一轮；成功 → 计数清零、只有拿到合法值才落盘。
+# PROBE_FAILS 目前唯一的读取处是 _withhold 的那一行 WARN（把"多少轮判据不可信"给人），
+# §八 的"连续 <3 次可重启"仍然是宿主/AI 侧跨进程计数，waiter 不在此擅自加闸改退码。
+PROBE_FAILS=0
+DROPPED=0
+UNTRUSTED_WARNED=0
+_probe_failed() { # 本轮判据/探针不可信：跑不出、形状不对、被换行或重复键加料
+  PROBE_FAILS=$((PROBE_FAILS + 1))
+  LAST_REASON="check_unavailable"
+  _withhold
+}
+_probe_ok() { # <REASON(可空=不改)> <ROUND(可空=沿用上一轮)> <MAX(可空=沿用上一轮)>
+  PROBE_FAILS=0
+  [ -n "$1" ] && LAST_REASON="$1"
+  [ -n "$2" ] && LAST_ROUND="$2"
+  [ -n "$3" ] && LAST_MAX="$3"
+  return 0
+}
+# 外部文本永远不会被原样写进 waiter 自己的 stdout/stderr（评审 N-8 的 c 条）。
+# 拦下来的行数够一行 WARN 才报，且只报我们自己算出的数字；宿主 AI 读到的诊断行
+# 因此不可能是对端伪装的"waiter 说话了"。
+_withhold() {
+  local extra=0
+  if [ "$_J_LINES" -gt 1 ]; then extra=$((_J_LINES - 1)); fi
+  DROPPED=$((DROPPED + extra + _J_OTHER))
+  if [ "$DROPPED" -gt 0 ] && [ "$UNTRUSTED_WARNED" != "1" ]; then
+    UNTRUSTED_WARNED="1"
+    printf 'WARN=check_untrusted_output 已拦下 %s 行非判据输出（黑板原文不转给人，判据按不可信处理）\n' \
+      "$DROPPED" >&2
+  fi
+}
 
 # 急停探针：纯 bash 内置，不起进程。条目或日志区消失 = §九 闸 2（最硬的一道，删条目即全局急停）。
+
 entry_gone() { [ ! -f "$BLACKBOARD/relay.json" ] || [ ! -d "$LOG_DIR" ]; }
 parent_gone() { [ -n "$PARENT_PID" ] && ! kill -0 "$PARENT_PID" 2>/dev/null; }
 
@@ -254,45 +404,54 @@ while :; do
   if parent_gone; then finish 5 parent_gone "$LAST_ROUND" "$LAST_MAX"; fi
 
   if [ "$CONFIRM_EXITED" = "1" ]; then
-    probe="$(confirm_probe)"
-    case "$probe" in
-      "MISSING=1"*)
-        # 同一个码 5，两种现场：投影读不出（rebuild 救得回）vs 条目真被擦（永不重启）
-        case "$probe" in *CORRUPT=1*) finish 5 projection_corrupt "$LAST_ROUND" "$LAST_MAX" ;; esac
-        finish 5 missing "$LAST_ROUND" "$LAST_MAX" ;;
-    esac
-    LAST_ROUND="$(_kv ROUND "$probe")"
-    LAST_MAX="$(_kv MAX_ROUNDS "$probe")"
-    exited="$(_kv EXITED "$probe")"
-    total="$(_kv TOTAL "$probe")"
-    # TOTAL=0 不算齐：一个参与方都没登记就放行 wipe，等于把"没人确认"当成"所有人都确认了"
-    if [ "$total" -ge 1 ] && [ "$exited" = "$total" ]; then
-      finish 3 all_exited "$LAST_ROUND" "$LAST_MAX"
-    fi
-    LAST_REASON="waiting_peers"
-  else
-    chk="$(bash "$RELAY" "$BLACKBOARD" "$TOKEN" "$PLATFORM" check 2>&1)"
-    line="$(printf '%s\n' "$chk" | grep '^PENDING=' | tail -1)"
-    # 非判据行（WARN=…）原样转给人：正常路径上一行都没有，所以不会污染 stderr
-    # （空输出时不打：否则 grep -v 会往 stderr 塞一行裸空行，把"零噪声"契约磨平）
-    if [ -n "$chk" ]; then printf '%s\n' "$chk" | grep -v '^PENDING=' >&2; fi
-    if [ -z "$line" ]; then
-      LAST_REASON="check_unavailable" # 判据跑不出来：不动手、继续等到超时（超时是有界的）
+    # 探针行同样只经 _judge（评审 N-6：与主循环同一套采信规则与落盘时机）
+    if ! _judge "MISSING=" MISSING "$(confirm_probe)"; then
+      # 一行都没打出来，或打出来的不是可信 KEY=VALUE（node 被 OOM 杀掉 / 安装残缺 / exit≠0）：
+      # 仍是有界的——本轮什么都不认定，跳到下面的 timeout 判定与切片睡，最多 --timeout 后出码 4。
+      _probe_failed
     else
-      LAST_ROUND="$(_kv ROUND "$line")"
-      LAST_MAX="$(_kv MAX_ROUNDS "$line")"
-      LAST_REASON="$(_kv REASON "$line")"
-      case "$LAST_REASON" in
+      if [ "$_F_MISSING" = "1" ]; then
+        # 同一个码 5，两种现场：投影读不出（rebuild 救得回）vs 条目真被擦（永不重启）
+        if [ "$_F_CORRUPT" = "1" ]; then
+          finish 5 projection_corrupt "$LAST_ROUND" "$LAST_MAX"
+        fi
+        finish 5 missing "$LAST_ROUND" "$LAST_MAX"
+      fi
+      _probe_ok waiting_peers "$_F_ROUND" "$_F_MAX"
+      # TOTAL=0 不算齐：一个参与方都没登记就放行 wipe，等于把"没人确认"当成"所有人都确认了"
+      # （值已过 _is_uint，这里的算术上下文不会再漏 `[: : integer expected` 裸报错）
+      if [ "$_F_TOTAL" -ge 1 ] && [ "$_F_EXITED" = "$_F_TOTAL" ]; then
+        finish 3 all_exited "$LAST_ROUND" "$LAST_MAX"
+      fi
+    fi
+  else
+    # 判据只吃 check 的 **stdout**（评审 N-8）：过去 2>&1 把 stderr 折进来再 grep，等于让
+    # relay 的 WARN 行与"黑板文本里的换行造出来的第二条行"共用同一个输入面，
+    # 而 `grep '^PENDING=' | tail -1` 挑的正是最后一条 —— 对端写一句话就能定制我们的退出码。
+    # 现在 stderr 由 waiter 直接继承（诊断原文照给人，不经过我们的解析器），
+    # stdout 单独交给 _judge：它要求"恰好一行、只有这一行"，键值再各过形状。
+    if ! _judge "PENDING=" PENDING "$(bash "$RELAY" "$BLACKBOARD" "$TOKEN" "$PLATFORM" check)"; then
+      _probe_failed # 判据跑不出来/形状不对/被加料：不动手、继续等到超时（超时是有界的）
+    else
+      _probe_ok "$_F_REASON" "$_F_ROUND" "$_F_MAX"
+      case "$_F_REASON" in
         terminal) finish 3 terminal "$LAST_ROUND" "$LAST_MAX" ;;
         missing)
           # check 把"条目不存在"和"投影读不出/损坏"折成同一个 missing（读侧只降级不重建），
-          # 但它会在 stderr 上留 WARN=projection_unreadable + "复原请跑 rebuild"。
           # 码仍是 5（有界、绝不自动重启），REASON 必须分档：前者是被人擦了（永不重启），
           # 后者跑一次 rebuild 就能救回来（评审 Important-3）。
-          case "$chk" in *projection_unreadable*) finish 5 projection_corrupt "$LAST_ROUND" "$LAST_MAX" ;; esac
+          # 分档不再去嗅 check 的 stderr 文本（那是外部文本，见上），改用 confirm 探针那一份
+          # 只读投影的判定：CORRUPT=1 = relay.json 读不出/形状不对 → projection_corrupt；
+          # MISSING=1 且没坏 = 条目真被擦；MISSING=0 = 条目在、是日志区没了 → 仍算 missing。
+          if ! _judge "MISSING=" MISSING "$(confirm_probe)"; then
+            finish 5 missing "$LAST_ROUND" "$LAST_MAX"
+          fi
+          if [ "$_F_MISSING" = "1" ] && [ "$_F_CORRUPT" = "1" ]; then
+            finish 5 projection_corrupt "$LAST_ROUND" "$LAST_MAX"
+          fi
           finish 5 missing "$LAST_ROUND" "$LAST_MAX" ;;
         new_msg)
-          if [ "$(_kv PENDING "$line")" = "1" ]; then
+          if [ "$_F_PENDING" = "1" ]; then
             finish 1 new_msg "$LAST_ROUND" "$LAST_MAX"
           fi ;;
       esac
