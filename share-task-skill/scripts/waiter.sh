@@ -14,7 +14,13 @@
 #   急停探针用 bash 内置 test，0.5s 一次，不起任何进程；
 #   check 判据每 --interval 才跑一次（它要起 node，5s 是 §八 定的成本下限）。
 # 退出前必须往 stdout 打一行退出摘要（§二 实测：宿主通知只带退出码、不带 stdout，也分不清 token）：
-#   RELAY_EXIT=<码> TOKEN=<t> PLATFORM=<p> REASON=<check 的 REASON> ROUND=<n>/<max>
+#   RELAY_EXIT=<码> TOKEN=<t> PLATFORM=<p> REASON=<现场原因> ROUND=<n>/<max>
+#   —— 唯一一处出口 finish()，**含码 2 与 143**：每条出口都要能定位是哪个 token/platform。
+# REASON 取值（决策只看码，REASON 是给人/AI 的细节）：
+#   new_msg / no_new / not_my_turn = check 原判据词；terminal / all_exited / waiting_peers = 终态与收尾；
+#   missing = 条目或日志区已消失（永不重启）；projection_corrupt = 投影读不出（跑 rebuild 能救）；
+#   parent_gone = 宿主已退出（孤儿防线）；check_unavailable = 判据本身跑不出；
+#   already_running = 闸 6 拒起；killed = 收到 INT/TERM；参数错误按开关名点名（bad_interval 等）。
 # bash 3.2 兼容，零第三方依赖。
 
 set -uo pipefail
@@ -33,6 +39,15 @@ usage() {
   -h, --help          看这个说明
 
 退出码: 1 有该我看的流痕 / 2 参数错误 / 3 终态或齐人 / 4 超时 / 5 条目消失或宿主已死 / 6 已有实例
+        143 收到 INT/TERM（信号出口，同样只打一行摘要后消失）
+
+退出摘要（每条出口都往 stdout 打这一行，含码 2）:
+  RELAY_EXIT=<码> TOKEN=<t> PLATFORM=<p> REASON=<原因> ROUND=<n>/<max>
+  REASON: new_msg | no_new | not_my_turn | terminal | all_exited | waiting_peers |
+          missing（条目被擦，永不重启）| projection_corrupt（投影损坏，rebuild 可救）|
+          parent_gone（宿主已死）| check_unavailable | already_running（闸 6）| killed |
+          bad_interval / bad_timeout / bad_parent_pid / bad_name / unknown_arg / missing_args /
+          empty_blackboard / no_blackboard / no_node / no_relay_sh / pid_write_failed（均为码 2）
 EOF
 }
 

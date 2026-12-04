@@ -204,6 +204,51 @@ relay claude phase exited >/dev/null
 relay oc phase exited >/dev/null
 _run_waiter report claude --interval 1 --timeout 2 --confirm-exited
 assert_eq "还有一方未退出→码4 不收尾" "$W_RC" "4"
+# ---- 四个承重点（评审 Important-5：变异后原套件全绿）----
+# (1) --timeout 默认 540：宿主对后台命令有 10 分钟强停线，waiter 必须自己先到点返回码 4，
+#     否则"这一轮是谁结束的"无法区分、链条静默断裂。行为上测不了 540s，钉三处：文档、源码、上界。
+_help="$(bash "$WAITER" -h 2>&1)"
+assert_contains "-h 声明默认超时 540" "$_help" "默认 540"
+_default_timeout="$(grep -E '^TIMEOUT=[0-9]+' "$ROOT/scripts/waiter.sh" | head -1 | cut -d= -f2)"
+assert_eq "源码里的 timeout 默认值就是 540" "$_default_timeout" "540"
+assert_eq "默认值必须留在宿主 600s 强停线之内" "$([ "$_default_timeout" -lt 600 ] && echo yes || echo no)" "yes"
+# (2) 零参与方不算齐人：删掉 `-ge 1` 就是把"没人确认"当成"所有人都确认了"，wipe 会当场销毁活人现场
+setup_bb
+mkdir -p "$BB/relay/report/log"
+printf '{"version":1,"relays":{"report":{"token":"report","status":"handoff","turn":"claude","round":0,"maxRounds":12,"participants":{}}}}\n' >"$BB/relay.json"
+_run_waiter report claude --interval 1 --timeout 2 --confirm-exited
+assert_eq "participants 为空→码4（不算齐人）" "$W_RC" "4"
+assert_contains "participants 为空的 REASON=waiting_peers" "$W_OUT" "REASON=waiting_peers"
+# (3) MAX_ROUNDS 透传：join --max-rounds 4 的条目，摘要必须回显 4 而不是写死 12
+setup_bb; relay claude join --max-rounds 4 >/dev/null; relay oc join >/dev/null
+_run_waiter report oc --interval 1 --timeout 2
+assert_contains "超时摘要回显真实 maxRounds" "$W_OUT" "ROUND=0/4"
+relay claude post "给 oc" >/dev/null
+_run_waiter report oc --interval 1 --timeout 8
+assert_contains "码1 摘要同样回显真实 maxRounds" "$W_OUT" "ROUND=1/4"
+_run_waiter report claude --interval 1 --timeout 2 --confirm-exited
+assert_contains "confirm 模式也回显真实 maxRounds" "$W_OUT" "ROUND=1/4"
+# (4) 投影里没有 maxRounds 时，waiter 的兜底值必须等于 relay-core 的默认值（两处 12 会漂移）
+setup_bb; relay claude join >/dev/null
+_core_default="$(relay claude status | head -1 | sed -n 's|.*轮次 *\([0-9]*\) */ *\([0-9]*\).*|\2|p')"
+assert_eq "能从 status 取到 core 的默认轮次上限" "$_core_default" "12"
+printf '{"version":1,"relays":{"report":{"token":"report","status":"handoff","turn":"claude","round":3,"participants":{"claude":{"platform":"claude"},"oc":{"platform":"oc"}}}}}\n' >"$BB/relay.json"
+_run_waiter report claude --interval 1 --timeout 2 --confirm-exited
+assert_contains "缺 maxRounds 的兜底值 = relay-core 默认值" "$W_OUT" "ROUND=3/$_core_default"
+# (5) 判据本身跑不出来（这里用空壳 node 造现场，等价于 node 被 OOM 杀掉/安装残缺）：
+#     waiter 不许动手、不许崩、不许死等，且不能往 stderr 塞裸空行（Minor-4 的另一半）。
+mkdir -p "$WORK/fakebin"
+printf '#!/bin/sh\nexit 0\n' >"$WORK/fakebin/node"
+chmod +x "$WORK/fakebin/node"
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+( PATH="$WORK/fakebin:$PATH"; export PATH
+  "$WAITER" "$BB" report oc --interval 1 --timeout 2 >"$WORK/fn.out" 2>"$WORK/fn.err" )
+FN_RC=$?
+assert_eq "判据空输出→有界码4（不崩不死等）" "$FN_RC" "4"
+assert_contains "判据空输出的 REASON=check_unavailable" "$(cat "$WORK/fn.out")" "REASON=check_unavailable"
+assert_eq "判据空输出只打一行摘要" "$(grep -c 'RELAY_EXIT' <"$WORK/fn.out")" "1"
+assert_eq "判据空输出不往 stderr 塞空行" "$(grep -c '^$' <"$WORK/fn.err")" "0"
+assert_no_file "判据跑不出也不留 pid 文件" "$(_pid_file oc)"
 # 终态条目 + 全员 exited：--confirm-exited 依旧按 exited 判（终态不再单独出码 3）
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
 relay claude post "给 oc" >/dev/null
