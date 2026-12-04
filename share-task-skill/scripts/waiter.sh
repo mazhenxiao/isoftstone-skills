@@ -210,7 +210,7 @@ _F_EXITED=""
 _F_TOTAL=""
 _F_ROUND=""
 _F_MAX=""
-_judge() { # <判据行前缀> <必填键> <外部输出> → 结果进 _F_*；返回 1 = 整体不可信
+_judge() { # <判据行前缀> <必填键清单（空格分隔）> <外部输出> → 结果进 _F_*；返回 1 = 整体不可信
   local mark="$1" need="$2" rest="$3" head tok key val line="" keys=" "
   _J_LINES=0
   _J_OTHER=0
@@ -280,10 +280,28 @@ _judge() { # <判据行前缀> <必填键> <外部输出> → 结果进 _F_*；�
                      # 字符串送进命令、算术上下文或摘要行。
     esac
   done
-  case "$need" in
-    PENDING) [ -n "$_F_PENDING" ] || return 1 ;;
-    MISSING) [ -n "$_F_MISSING" ] || return 1 ;;
-  esac
+  # 必填键**清单**（复审轮 3 的 R-1）：第三个参数是空格分隔的键名列表，不是单个键。
+  # 过去 confirm 侧只强制 MISSING 一个键，于是"形状合法但缺 EXITED/TOTAL"的探针行被判成
+  # 探针成功：① 空值一路进主循环那处 `[ "$_F_TOTAL" -ge 1 ]` 的算术位，每轮往 stderr 漏一条
+  # `[: : integer expected` 裸 shell 报错（带源文件绝对路径 + 行号，绕过 _withhold，正是 N-5
+  # 要消灭的形状）；② _probe_ok 把"这行什么都没认定"记成 waiting_peers 并把探测失败计数清零，
+  # 与同一现场主循环给出的 check_unavailable 自相矛盾（N-6 口径），反死循环的计数永远攒不起来。
+  # 缺任一必填键 → 整行不采信，交回 _probe_failed（与主循环同一计数、同一落盘口径）。
+  local _req="$need" _rq
+  while [ -n "$_req" ]; do
+    case "$_req" in
+      *" "*) _rq="${_req%% *}"; _req="${_req#* }" ;;
+      *)     _rq="$_req";       _req="" ;;
+    esac
+    [ -n "$_rq" ] || continue
+    case "$_rq" in
+      PENDING) [ -n "$_F_PENDING" ] || return 1 ;;
+      MISSING) [ -n "$_F_MISSING" ] || return 1 ;;
+      EXITED)  [ -n "$_F_EXITED" ]  || return 1 ;;
+      TOTAL)   [ -n "$_F_TOTAL" ]   || return 1 ;;
+      *) return 1 # 调用方写错了必填键名：宁可整行不采信，不静默放行
+    esac
+  done
   return 0
 }
 
@@ -294,8 +312,11 @@ _judge() { # <判据行前缀> <必填键> <外部输出> → 结果进 _F_*；�
 #   取不到留上一轮"，且失败时既不计数也不统一 REASON 用词。
 # 现在两边都只经由这两个函数改状态：失败 → PROBE_FAILS+1、REASON=check_unavailable、
 # 轮次比保持上一轮；成功 → 计数清零、只有拿到合法值才落盘。
-# PROBE_FAILS 目前唯一的读取处是 _withhold 的那一行 WARN（把"多少轮判据不可信"给人），
-# §八 的"连续 <3 次可重启"仍然是宿主/AI 侧跨进程计数，waiter 不在此擅自加闸改退码。
+# PROBE_FAILS 的读取处只有一个：_withhold 的那一行 WARN（评审 Minor-1）。修订前这里是"只写不读"：
+# WARN 报的是 DROPPED（拦下的行数），探测失败的轮数攒着却一个字都不露，反死循环最需要人看见的
+# 那件事反而看不见。现在 WARN 行同时报两个由我们自己算出的数字：行数 DROPPED、轮数 PROBE_FAILS。
+# 计数**不**接进判据：§八 的"连续 <3 次可重启"仍是宿主/AI 侧的跨进程计数，waiter 不在此擅自
+# 加闸改退码（0/4/5/6/7/8 的含义是契约），也不新增 REASON 词。
 PROBE_FAILS=0
 DROPPED=0
 UNTRUSTED_WARNED=0
@@ -320,8 +341,8 @@ _withhold() {
   DROPPED=$((DROPPED + extra + _J_OTHER))
   if [ "$DROPPED" -gt 0 ] && [ "$UNTRUSTED_WARNED" != "1" ]; then
     UNTRUSTED_WARNED="1"
-    printf 'WARN=check_untrusted_output 已拦下 %s 行非判据输出（黑板原文不转给人，判据按不可信处理）\n' \
-      "$DROPPED" >&2
+    printf 'WARN=check_untrusted_output 已拦下 %s 行非判据输出、判据不可用 %s 轮（黑板原文不转给人，判据按不可信处理）\n' \
+      "$DROPPED" "$PROBE_FAILS" >&2
   fi
 }
 
@@ -404,8 +425,10 @@ while :; do
   if parent_gone; then finish 5 parent_gone "$LAST_ROUND" "$LAST_MAX"; fi
 
   if [ "$CONFIRM_EXITED" = "1" ]; then
-    # 探针行同样只经 _judge（评审 N-6：与主循环同一套采信规则与落盘时机）
-    if ! _judge "MISSING=" MISSING "$(confirm_probe)"; then
+    # 探针行同样只经 _judge（评审 N-6：与主循环同一套采信规则与落盘时机）。
+    # 必填键是 MISSING EXITED TOTAL 三个（复审 R-1）：下面那处 `all_exited` 判定要吃 TOTAL/EXITED
+    # 两个数字，键不齐的行不是"探针成功"，是探针没给出人数 —— 按不可信走 _probe_failed。
+    if ! _judge "MISSING=" "MISSING EXITED TOTAL" "$(confirm_probe)"; then
       # 一行都没打出来，或打出来的不是可信 KEY=VALUE（node 被 OOM 杀掉 / 安装残缺 / exit≠0）：
       # 仍是有界的——本轮什么都不认定，跳到下面的 timeout 判定与切片睡，最多 --timeout 后出码 4。
       _probe_failed
@@ -419,7 +442,8 @@ while :; do
       fi
       _probe_ok waiting_peers "$_F_ROUND" "$_F_MAX"
       # TOTAL=0 不算齐：一个参与方都没登记就放行 wipe，等于把"没人确认"当成"所有人都确认了"
-      # （值已过 _is_uint，这里的算术上下文不会再漏 `[: : integer expected` 裸报错）
+      # （走到这里的行必然带齐 MISSING/EXITED/TOTAL 三个键且值都过了 _is_uint，
+      #   所以这两个算术位置既拿不到空值也拿不到超长值，不会漏 `[: : integer expected` 裸报错）
       if [ "$_F_TOTAL" -ge 1 ] && [ "$_F_EXITED" = "$_F_TOTAL" ]; then
         finish 3 all_exited "$LAST_ROUND" "$LAST_MAX"
       fi
@@ -443,6 +467,8 @@ while :; do
           # 分档不再去嗅 check 的 stderr 文本（那是外部文本，见上），改用 confirm 探针那一份
           # 只读投影的判定：CORRUPT=1 = relay.json 读不出/形状不对 → projection_corrupt；
           # MISSING=1 且没坏 = 条目真被擦；MISSING=0 = 条目在、是日志区没了 → 仍算 missing。
+          # 这一处只吃 MISSING/CORRUPT 两个键、不参与上面那处 all_exited 的算术判定，
+          # 所以必填键清单仍按 R-1 之前的口径只写 MISSING（收紧它会把可救的 corrupt 说成 missing）。
           if ! _judge "MISSING=" MISSING "$(confirm_probe)"; then
             finish 5 missing "$LAST_ROUND" "$LAST_MAX"
           fi

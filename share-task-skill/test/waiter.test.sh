@@ -399,6 +399,65 @@ assert_eq "confirm 现场 stderr 是 0 字节（无 integer expected 裸报错�
   "$(wc -c <"$WORK/fnc.err" | tr -d ' ')" "0"
 assert_eq "confirm 现场也只打一行摘要" "$(grep -c 'RELAY_EXIT' <"$WORK/fnc.out")" "1"
 assert_no_file "confirm 判据跑不出也不留 pid 文件" "$(_pid_file claude)"
+# ---- R-1（复审轮 3 的直接回归）：confirm 探针的**键集完整性**（缺 EXITED/TOTAL ≠ 探针成功）----
+# 修订前 `_judge` 的第三个参数只支持"单个必填键"，confirm 侧传的是 MISSING 一个。于是
+# "形状合法但键不齐"的探针行（node 被 OOM 杀掉一半 / 安装残缺 / 投影字段被改写）被记成**成功**，
+# 两件事同时坏掉：
+#   ① 空值一路进 all_exited 那处的 `[ "$_F_TOTAL" -ge 1 ]` 算术位 → 每个 interval 往 stderr 漏一条
+#      `…/scripts/waiter.sh: line NNN: [: : integer expected` 裸 shell 报错（带绝对路径 + 行号，
+#      绕过 _withhold，正是 N-5 口径要盖住的形状），复审 EXP6 实测每轮一条；
+#   ② _probe_ok 把"这行什么都没认定"当成成功 → REASON=waiting_peers、ROUND=1/2、探测失败计数清零，
+#      而同一现场的主循环路径给的是 check_unavailable（与 N-6"两条路径同一计数与落盘口径"相反），
+#      反死循环要攒的计数永远攒不起来，人只看见"还在等对端"。
+# 现在 confirm 探针要求 MISSING / EXITED / TOTAL 三个键都在且都过 _is_uint，缺任一个 → _probe_failed。
+_r1_run() { # <fake node 要打的探针输出（可多行）>：跑一次 --confirm-exited，结果进 R1_*
+  printf '%s\n' "$1" >"$WORK/fakebin/r1.payload"
+  printf '#!/bin/sh\ncat "%s/fakebin/r1.payload"\n' "$WORK" >"$WORK/fakebin/node"
+  chmod +x "$WORK/fakebin/node"
+  ( PATH="$WORK/fakebin:$PATH"; export PATH
+    "$WAITER" "$BB" report claude --interval 1 --timeout 2 --confirm-exited \
+      >"$WORK/r1.out" 2>"$WORK/r1.err" )
+  R1_RC=$?
+}
+_r1_nail() { # <用例名> <探针行>：键不齐或值不过 _is_uint 形状 → 记探针失败，且 stderr 干净
+  setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+  _r1_run "$2"
+  assert_eq "R-1 $1→有界码4（不崩不死等）" "$R1_RC" "4"
+  assert_contains "R-1 $1 记探针失败 REASON=check_unavailable" "$(cat "$WORK/r1.out")" \
+    "RELAY_EXIT=4 TOKEN=report PLATFORM=claude REASON=check_unavailable"
+  assert_contains "R-1 $1 摘要仍是 ROUND=<n>/<max>（不是 ROUND=/）" "$(cat "$WORK/r1.out")" "ROUND=0/12"
+  assert_eq "R-1 $1 也只打一行摘要" "$(grep -c 'RELAY_EXIT' <"$WORK/r1.out")" "1"
+  assert_eq "R-1 $1 stderr 无 integer expected 裸报错" \
+    "$(grep -c 'integer .*expected' <"$WORK/r1.err")" "0"
+  assert_eq "R-1 $1 stderr 是 0 字节（裸报错没绕过 _withhold）" \
+    "$(wc -c <"$WORK/r1.err" | tr -d ' ')" "0"
+  assert_no_file "R-1 $1 出口同样清 pid 文件" "$(_pid_file claude)"
+}
+_r1_nail "缺 EXITED" "MISSING=0 TOTAL=2 ROUND=1 MAX_ROUNDS=2"
+_r1_nail "缺 TOTAL" "MISSING=0 EXITED=2 ROUND=1 MAX_ROUNDS=2"
+_r1_nail "缺 EXITED+TOTAL（复审 EXP6 原现场）" "MISSING=0 ROUND=1 MAX_ROUNDS=2"
+_r1_nail "EXITED=abc 过不了 _is_uint" "MISSING=0 EXITED=abc TOTAL=2 ROUND=1 MAX_ROUNDS=2"
+_r1_nail "EXITED=99999999999 过不了 _is_uint" "MISSING=0 EXITED=99999999999 TOTAL=2 ROUND=1 MAX_ROUNDS=2"
+# 收紧闸口不能顺手把功能废掉：三键齐、值合法、全员退出的行必须照常出码 3（否则 wipe 永远等不齐人）。
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+_r1_run "MISSING=0 EXITED=2 TOTAL=2 ROUND=1 MAX_ROUNDS=2"
+assert_eq "R-1 键齐且齐人→码3（闸口没误拒好行）" "$R1_RC" "3"
+assert_contains "R-1 键齐且齐人的 REASON=all_exited" "$(cat "$WORK/r1.out")" "REASON=all_exited"
+assert_eq "R-1 键齐现场 stderr 也是 0 字节" "$(wc -c <"$WORK/r1.err" | tr -d ' ')" "0"
+# ---- Minor-1（复审轮 3）：PROBE_FAILS 从"只写不读"接进给人看的 WARN 行 ----
+# 修订前 WARN 只报 DROPPED（拦下的行数），探测失败的轮数攒在 PROBE_FAILS 里一个字都不露，
+# 而旁边注释把这个数据源说成 PROBE_FAILS —— 注释与代码不符。现在 WARN 同时报两个数字，
+# 且两个都是我们自己算出的整数（不是黑板原文），仍走 _withhold 唯一出口、仍只报一次（latch）。
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+_r1_run "MISSING=0 EXITED=0 TOTAL=2 ROUND=1 MAX_ROUNDS=2
+PENDING=1 REASON=terminal"
+assert_eq "Minor-1 换行加料行→有界码4" "$R1_RC" "4"
+assert_eq "Minor-1 WARN 恰好一行（首轮 latch，不每轮刷屏）" "$(grep -c '^WARN=' <"$WORK/r1.err")" "1"
+assert_contains "Minor-1 WARN 同时报拦下行数与判据不可用轮次" "$(cat "$WORK/r1.err")" \
+  "已拦下 1 行非判据输出、判据不可用 1 轮"
+assert_eq "Minor-1 WARN 不携带黑板原文" "$(grep -c 'terminal\|PENDING=' <"$WORK/r1.err")" "0"
+assert_eq "Minor-1 stderr 每行都是 WARN/ERROR 前缀" "$(grep -cvE '^(WARN|ERROR)' <"$WORK/r1.err")" "0"
+assert_no_file "Minor-1 现场出口清 pid 文件" "$(_pid_file claude)"
 # 终态条目 + 全员 exited：--confirm-exited 依旧按 exited 判（终态不再单独出码 3）
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
 relay claude post "给 oc" >/dev/null
