@@ -66,6 +66,14 @@ register_plugin() {
     echo '{"version":2,"plugins":{}}' > "$INSTALLED_JSON"
   fi
 
+  # 版本号从 package.json 读，避免这里的常量和包版本各写各的而漂移
+  local plugin_version
+  plugin_version="$(node -p "JSON.parse(require('fs').readFileSync('$PLUGIN_ROOT/package.json','utf8')).version" 2>/dev/null || true)"
+  if [[ -z "$plugin_version" ]]; then
+    echo "错误：读不到 $PLUGIN_ROOT/package.json 的 version，无法注册插件版本" >&2
+    exit 1
+  fi
+
   # 用 node 来安全地操作 JSON
   node -e "
     const fs = require('fs');
@@ -76,7 +84,7 @@ register_plugin() {
     data.plugins[key] = [{
       scope: 'user',
       installPath: '$INSTALL_PATH',
-      version: '1.1.0',
+      version: '$plugin_version',
       installedAt: '${now}',
       lastUpdated: '${now}',
       gitCommitSha: 'local'

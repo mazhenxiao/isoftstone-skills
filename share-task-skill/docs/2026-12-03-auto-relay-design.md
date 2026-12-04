@@ -66,7 +66,7 @@
 
 需求方的核心诉求。四条：
 
-1. **现有实现零 diff**——`produce.sh` / `consume.sh` / `sync-index.sh` / `watcher.sh` 与 5 个 SKILL.md 全部不改；`install.sh` 不改、不新增 hook。新逻辑全在新文件。
+1. **现有实现零 diff**——`produce.sh` / `consume.sh` / `sync-index.sh` / `watcher.sh` 与 start/set/get/consume 四个 SKILL.md 全部不改（`clear/SKILL.md` 是唯一被放行的，见 §十一）；`install.sh` 不新增 hook，内容只被 P0-6 放行一处（注册版本号改取 `package.json`）。新逻辑全在新文件。
 2. **不写 index.json**——`sync-index.sh` 是整文件盲目覆盖写（`printf > tmp; mv`，无锁无 CAS）。接力若也走"读 index → 改 → 整体写回"，会把 `get`/`clear` 依赖的 index.json 打烂。接力状态独立存 `relay.json`。
 3. **不走 topics 队列**——接力指令若写进 `topics/{token}.{platform}/queue/`，claude 的 UserPromptSubmit hook 会把"请修改 /api/x"当对端摘要注入用户正在进行的**无关会话**。这条不是洁癖，是正确性要求。
 4. **原有 pull / push 模式互不感知**，可并行使用。
@@ -386,10 +386,11 @@ tombstone 只含元信息、不含留言正文，不算污染黑板。
 | `scripts/waiter.sh` | 新增 | 带退出条件的后台轮询器 |
 | `references/relay-protocol.md` | 新增 | 协议规范 + oc/qodercli 接入模板 |
 | `README.md` | 小改 | 加一节 + 命令速查一行 + 目录树 |
-| `skills/clear/SKILL.md` | **+1 行** | 全量清除时顺带删 relay 命名空间（已拍板：加） |
-| `package.json` / `.claude-plugin/plugin.json` | 版本号 | 1.1.0 → 1.2.0 |
+| `skills/clear/SKILL.md` | **+2 行** | 全量清除时顺带删 relay 命名空间（已拍板：加）+ 首段范围句同步 |
+| `package.json` | 版本号 | 1.1.0 → 1.2.0（`.claude-plugin/plugin.json` 没有 version 字段，不动） |
+| `install.sh` | **P0-6（自动补）** | 注册进 `installed_plugins.json` 的 `version` 从硬编码 `1.1.0` 改为读 `package.json`，否则升版后装出来的插件被登记成旧版本 |
 
-**唯一改到现有文件的地方**：`clear/SKILL.md` 全量模式加 1 行删 relay 命名空间。其余 5 个 SKILL.md 与 4 个脚本严格零 diff。
+**改到现有文件的地方只有两处**：`clear/SKILL.md` 全量模式加删 relay 命名空间的说明（+2 行），以及 `install.sh` 的 P0-6 版本号取值（仅这一行来源变更，hook 注册与其余逻辑不动）。其余 4 个 SKILL.md（start/set/get/consume）与 4 个既有脚本严格零 diff——`test/isolation.test.sh` 的 (d) 块按内容 md5 + mode 钉住它们，`install.sh` 的基线改值走该文件里记录的豁免流程。
 
 ### 已拍板项
 

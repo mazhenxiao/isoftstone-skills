@@ -121,12 +121,14 @@ assert_eq "脏路径 wipe 后只剩 relay.json（含 dotfile）" "$(_shape "$BB"
 
 # ---- (d) §四.1 零 diff 清单：4 个既有脚本 + 4 个 SKILL.md + install.sh 一字节都没变 ----
 # 依据（权威条款）：docs/2026-12-03-auto-relay-design.md
-#   §四.1 "现有实现零 diff"：produce/consume/sync-index/watcher 四个脚本 + 5 个 SKILL.md 全部不改，
-#         install.sh 不改、不新增 hook；
-#   §十一 改动文件清单：既有文件里只允许 `clear/SKILL.md` +1 行、README、package.json/plugin.json 版本号。
-# 所以本块钉 start/set/get/consume 四个 SKILL.md 与 install.sh（Task 9–11 不碰它们，钉住不设陷阱）；
+#   §四.1 "现有实现零 diff"：produce/consume/sync-index/watcher 四个脚本 + start/set/get/consume 四个
+#         SKILL.md 全部不改，install.sh 不新增 hook；
+#   §十一 改动文件清单：既有文件里只允许 `clear/SKILL.md`（+v3 段落）、README、package.json 版本号，
+#         以及 install.sh 的 **P0-6 例外**（只改注册进 installed_plugins.json 的 version 值来源，
+#         不动 hook 注册、不改其余任何逻辑）。
+# 所以本块钉 start/set/get/consume 四个 SKILL.md 与 install.sh（钉住不设陷阱）；
 # **故意不钉** clear/SKILL.md、README.md、package.json —— 它们按设计会被后面的 task 改。
-# 基线值取自主线基线提交 be07c1e8d（branch-base）。重生成命令（仓库任意层级都能跑，两边都给）：
+# 基线值取自主线基线提交 be07c1e8d（branch-base）。install.sh 是唯一的例外，见它的豁免记录。重生成命令（仓库任意层级都能跑，两边都给）：
 #   macOS : for f in scripts/consume.sh scripts/produce.sh scripts/sync-index.sh scripts/watcher.sh \
 #             skills/start/SKILL.md skills/set/SKILL.md skills/get/SKILL.md skills/consume/SKILL.md install.sh; do
 #             printf '%s ' "$f"; git show be07c1e8d:share-task-skill/$f | md5 -q; done
@@ -144,7 +146,15 @@ BASE_MD5_SKILL_START=ddce72cbb50a07b85d2d620271bc8807
 BASE_MD5_SKILL_SET=f5d65b9c3f34f89b2647cbd87e2a6a62
 BASE_MD5_SKILL_GET=f9ebd9dce2e7530f690b1a57e5b9be81
 BASE_MD5_SKILL_CONSUME=21e38b0859b34ad2daa28a35ae6ee2bb
-BASE_MD5_INSTALL=6046b58e611259095f6249c91e770cdb
+# 豁免记录（§四.1 对 install.sh 内容唯一放行的一次，授权出处 = §十一 P0-6 + 需求方 2026-12-04 指示）：
+#   变更：注册进 installed_plugins.json 的 version 不再硬编码 '1.1.0'，改为从同目录 package.json 读取；
+#         读不到就报错退出（不静默写占位值）。hook 注册与其余逻辑零改动。
+#   旧值 → 新值：6046b58e611259095f6249c91e770cdb → 4c7b407854675dabb17d9a51c675d0f0
+#   理由：硬编码常量和 package.json 各写各的，Task 11 把包版本 1.1.0 → 1.2.0 时漏改这里，
+#         装出来的插件被登记成旧版本；改取 package.json 后这类漂移整类消失。
+#   本文件常数与 install.sh 改动在同一次提交里换（历史任意时刻都不红）。重算基线：
+#     printf '%s ' install.sh; git show HEAD:share-task-skill/install.sh | md5 -q   # 豁免生效后
+BASE_MD5_INSTALL=4c7b407854675dabb17d9a51c675d0f0
 _md5() {
   # macOS 用 md5，Linux 兜底 md5sum；两边都要给出同一个 32 位十六进制串
   if command -v md5 >/dev/null 2>&1; then
@@ -172,8 +182,12 @@ for spec in \
   "install.sh:BASE_MD5_INSTALL"; do
   path="${spec%%:*}"
   var="${spec##*:}"
-  assert_eq "$path 与 branch-base be07c1e8d 一致" "$(_md5 <"$ROOT/$path")" "${!var}"
+  assert_eq "$path 内容未被改动（基线 = 上方常数）" "$(_md5 <"$ROOT/$path")" "${!var}"
 done
+# P0-6 的**性质**钉子，独立于 md5：md5 会在下次正当改动时被换掉，这条不会。
+# 版本常量一旦回到硬编码，package.json 升版就会漏改它（Task 11 实际就漂了 1.1.0）。
+assert_eq "install.sh 不硬编码注册版本号（取 package.json）" \
+  "$(grep -cE "version: '[0-9]" "$ROOT/install.sh" || true)" "0"
 # 快照断言（**不是** §四 的永久定律，只是本 task 落地当天的形状）：scripts/ 下除既有 4 个脚本外，
 # 只多了 relay 的 3 个新文件；用 ls -A 是为了连 dotfile（备份/临时文件）一起抓住。
 # 将来正当新增脚本时，在这串常量里补上文件名即可 —— 换这行不违反 §四.1，也不涉及基线值豁免流程。
