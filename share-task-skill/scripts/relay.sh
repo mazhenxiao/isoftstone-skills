@@ -8,7 +8,13 @@
 #   - §五 事件溯源：流痕用 O_EXCL（flag wx）创建，已存在则 seq+1 重试，不存在"覆盖输家"这条路；
 #     投影 relay.json 在同一次锁内读→改→tmp/mv 写回，且投影 seq 恒等于日志最大 seq
 #   - §九 锁用 mkdir（POSIX 原子，macOS 无 flock）自旋重试，锁目录 mtime 超 10s 视为死锁抢占；
+#     本文件拿到 token 锁后往 .lock/owner 写自己的 shell pid（wipe 删目录前据此核对锁身份）；
 #     node 侧 appendLog 开头断言锁目录存在，漏登记 needs_lock 的动词会响亮失败而非静默无锁写
+#   - 两把锁与取锁顺序（评审 C-1）：relay.json 是一份**全局**文件，按 token 的 .lock 防不住跨 token
+#     的读-改-写丢更新，故 node 另取一把全局锁 relay/.lock 保护"投影读→改→写回"整段。顺序恒为
+#     token → global（bash 先拿 token 锁才起 node，node 持全局锁期间不再申请任何 token 锁），
+#     反向不存在 → 无死锁；全局锁有界等待 15s + 死进程/10s 过期抢占 → 无活锁。只读动词（check/
+#     status/log）两把锁都不取，waiter 的 5s 轮询不受影响
 #   - §四 隔离：只写 relay.json 与 relay/，永不碰 index.json 与 topics/
 #   - §六 介入判据只在 check 一处实现（Task 5 的 waiter 复用它的输出）：check 纯只读、不加锁、
 #     投影坏了也只降级不重建；ack 只推水位、不写流痕，但它是投影的读-改-写，故与 join/post 同锁
@@ -49,10 +55,19 @@ usage() {
                        摘投影条目 + 写 tombstone → 删 relay/{token}/ 整目录（含 .lock 与 pid 文件）。
                        只允许 approved/blocked；blocked 必须带 --force（二次确认）；--all 才连带删
                        {token}/ 摘要区与 topics/{token}.* 队列（默认不越界，见 §十 删除边界）。
+                       身份限制：调用方必须是 owner / verifier / 已登记参与方之一，陌生平台一律
+                       ERR=no_such_participant:<p>（擦黑板是破坏性动作，--force 不是身份通行证）。
                        不删 relay.json 本身——tombstone 要在里面拦住迟到 join 复活已擦的任务
-              rebuild: 无参数。从 relay/{token}/log/ 按 seq 升序重放，复原 relay.json 里本 token 的
-                       条目（participants/turn/round/status/verifier/maxRounds）；不写流痕、不动
-                       别人的条目。投影丢失或可疑时的复原手段（§五 日志是唯一真相）
+              rebuild: 常规用法无参数（仅首条流痕读不出时带 --owner/--max-rounds，见下）。
+                       从 relay/{token}/log/ 按 seq 升序重放，复原 relay.json 里本 token 的条目
+                       （participants/turn/round/status/verifier/maxRounds）；不写流痕、不动别人的条目。
+                       投影丢失或可疑时的复原手段（§五 日志是唯一真相）。两个前置：
+                       ① relay.json 本身读不出时先 `mv relay.json relay.json.broken` 再跑（rebuild
+                          自己也要读这份文件，不挪开就谁也复原不了）；
+                       ② 该 token 已有 tombstone 案底时拒绝复活条目，请改跑 wipe 收尾（残骸清理）。
+                       仅当首条流痕读不出（条目事实的唯一载体）时需人工补齐：
+                       rebuild --owner <p> --max-rounds <n> [--verifier <p>，缺省 = owner]；
+                       少给一项就 ERR=rebuild_damaged（绝不凭空把 maxRounds 抬回默认 12）
               status:  无参数。§七 多行状态视图，纯只读（不加锁、不建目录、不写盘）
               log:     [N|--all]。倒序流痕视图，缺省 20 条，纯只读
 
@@ -69,7 +84,9 @@ usage() {
          MAX_SEQ/TAIL_* 扫日志得出（日志为准），STATUS/TURN/MY_SEQ 读投影得出。
          条目不存在或投影读不出/损坏 → PENDING=0 REASON=missing 且退出码仍为 0：读侧只降级、
          永不重建投影；损坏（非缺失）时另往 stderr 打一行 WARN=projection_unreadable。
-         日志区整体读不出同样折成 missing + WARN=log_unreadable，但终态优先（waiter 靠 terminal 退出）
+         日志区整体读不出同样折成 missing + WARN=log_unreadable，但终态优先（waiter 靠 terminal 退出）。
+         日志区**不存在**而条目还在（被人整体删掉）也折成 missing + WARN=log_missing（评审 I-7）：
+         同一现场 waiter 给码 5，两套判据不许吵架；条目本来不存在（未发起/已 wipe）时保持安静
   ack     ACKED=<seq> 推进后的水位（只前进不回退）；终态下仍允许（读到码 3 后要推水位再标 exited）
   approve APPROVED=<seq> STATUS=approved
   reject  REJECTED=<seq> TURN=<打回对象> STATUS=handoff
@@ -100,8 +117,15 @@ usage() {
   confirm_required wipe：status=blocked 且没带 --force。同一行带 ROUNDS=<n> STATUS=blocked LAST="<最后一条流痕正文>"，
                    供人判断后再来一次 wipe --force
   no_log           rebuild：relay/{token}/log/ 不存在或一条痕都没有——没有真相可复原，绝不建空条目
-  resurrect_denied join：该 token 已被 wipe（命中 tombstone）。已结束的活不能靠重新 join 悄悄复活，
-                   请换新 token，或人工删掉 relay.json 里那条 tombstone
+  rebuild_damaged  rebuild：首条流痕（条目事实 owner/verifier/maxRounds 的唯一载体）读不出，
+                   且没给 --owner/--max-rounds。凭空兜底等于把闸 3 抬回默认 12 并把 owner 发给
+                   跑 rebuild 的人，所以宁可拒；请核对日志后显式补齐
+  lock_taken       wipe：relay/{token}/.lock 的主人还活着且不是本次调用（评审 I-4）。投影已摘、
+                   tombstone 已落，但**不删目录**——rm -rf 会连那位竞争者的锁一起抹掉，它还以为
+                   自己持锁。等它收尾后重跑 wipe 即走残留清理（NOTE=residue_cleaned）
+  resurrect_denied join / rebuild：该 token 已被 wipe（命中 tombstone）。已结束的活不能靠重新 join
+                   悄悄复活；rebuild 撞上"案底 + 日志区还在"的崩溃残骸时同样拒绝复活，请改跑 wipe，
+                   或换新 token / 人工删掉 relay.json 里那条 tombstone
 
 示例:
   relay.sh /path/to/blackboard report claude join
@@ -188,7 +212,16 @@ _dir_mtime() {
 release_lock() {
   if [ "$LOCK_HELD" = "1" ]; then
     LOCK_HELD=0
-    rmdir "$LOCK_DIR" 2>/dev/null || true
+    # 只放自己那一把（评审 I-4）：锁被 10s 过期抢占后，.lock/owner 里已是别人的 pid，
+    # 无条件 rmdir 会把那位竞争者合法建立的锁删掉——它还以为自己持锁，于是双写投影。
+    # 没有 owner 标记（写失败/老数据/别人手建的空锁目录）时无法证伪，按"是我们自己的"处理。
+    local owner=""
+    if [ -f "$LOCK_DIR/owner" ]; then
+      owner="$(cat "$LOCK_DIR/owner" 2>/dev/null || true)"
+    fi
+    if [ -z "$owner" ] || [ "$owner" = "$$" ]; then
+      rm -rf "$LOCK_DIR" 2>/dev/null || true
+    fi
   fi
 }
 
@@ -202,6 +235,10 @@ acquire_lock() {
     # 锁超时」（Task 2 复审实测 rc=1、数十秒）。父目录不存在不是"锁被占"，不能等下去。
     mkdir -p "$TOKEN_DIR" 2>/dev/null || true
     if mkdir "$LOCK_DIR" 2>/dev/null; then
+      # 锁身份标记（评审 I-4）：node 侧的 wipe 要靠它分辨"这个 .lock 是调用我的那个 relay.sh 的"
+      # 还是竞争者刚建的——wipe 收尾要 rm -rf 整个 relay/{token}/，删掉别人的锁就等于让那位
+      # 失去保护。写失败不致命（release_lock 与 node 侧都把"没有标记"当作自己的锁）。
+      printf '%s\n' "$$" >"$LOCK_DIR/owner" 2>/dev/null || true
       LOCK_HELD=1
       return 0
     fi

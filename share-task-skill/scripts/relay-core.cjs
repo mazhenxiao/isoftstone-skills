@@ -6,6 +6,10 @@
 //     投影 relay.json 在同一次锁内读→改→tmp/mv 写回，且投影 seq 恒等于日志最大 seq
 //   - §九 锁用 mkdir（POSIX 原子，macOS 无 flock）自旋重试，锁目录 mtime 超 10s 视为死锁抢占；
 //     本文件 appendLog 开头断言锁目录存在，漏登记 needs_lock 的动词会响亮失败而非静默无锁写
+//   - 两把锁（评审 C-1）：token 锁只管同一个 token，投影 relay.json 却是全局单文件 → 本文件在
+//     readProjection 处另取全局锁 relay/.lock，保护"读→改→写回"整段，进程退出（含 SIGINT/TERM）
+//     时释放。取锁顺序恒为 token → global，绝不反向（无死锁）；有界等待 15s + 死主人/10s 过期抢占
+//     （无活锁）；只读动词 check/status/log 两把锁都不取，waiter 的 5s 轮询不受影响
 //   - §四 隔离：只写 relay.json 与 relay/，永不碰 index.json 与 topics/
 //   - 输出单行 KEY=VALUE 供 AI / waiter.sh 解析；参数错误不产生流痕，也不改投影
 //   - §九 守卫类拒绝走 stdout 首行 ERR=<code> + 退出码 1，且日志与投影零新增（唯一例外：闸 3/4 命中
@@ -39,6 +43,11 @@ const projectionFile = P.join(blackboard, "relay.json");
 const tokenDir = P.join(blackboard, "relay", token);
 const logDir = P.join(tokenDir, "log");
 const lockDir = P.join(tokenDir, ".lock"); // bash 侧 acquire_lock 的同一路径
+// C-1：relay.json 是一份**全局**文件，而 .lock 是按 token 的 → 两个 token 的读-改-写会互相覆盖。
+// 第二把锁 relay/.lock 保护"投影读→改→写回"整段，由本文件在 readProjection 处取、进程退出时放。
+const projLockDir = P.join(blackboard, "relay", ".lock");
+const PROJ_LOCK_WAIT_MS = 15000;  // 等全局锁的上限：正常持锁只有几十毫秒（node 启动到写盘）
+const PROJ_LOCK_STALE_MS = 10000; // 与 bash 侧 token 锁同口径：超 10s 未更新视为持锁者已崩
 const DEFAULT_MAX_ROUNDS = 12;
 const TOMBSTONE_KEEP = 20; // §十 tombstone 滚动上限：只留最近 20 次擦除，够追凶又不让 relay.json 长胖
 // §六 status 枚举里的终态集合：进入后拒绝一切写日志请求（闸 5"终态不可回退"）
@@ -82,8 +91,106 @@ function rejectWith(code, entry, count) {
   process.exitCode = 1;
 }
 
+// ---- C-1：全局投影锁 relay/.lock ----
+// 为什么要有它：锁按 token 建（relay/{token}/.lock），投影却是整份 relay.json 的读-改-写。
+// 评审实测 15/40 轮出现"WIPED= 报了、条目连同 tombstones 一起被别的 token 的陈旧快照盖回来"
+// ——约束 3 与防复活同时被击穿。token 锁只管"同一个 token 的写者排队"，管不到跨 token 的丢更新。
+//
+// 取锁顺序固定为 token（bash 侧 acquire_lock）→ global（本函数），**绝不反向**：
+//   - node 只在已经持有 token 锁之后才申请全局锁（relay.sh 先拿 token 锁再起 node）；
+//   - 全局锁持有期间，本进程永不再申请任何 token 锁（node 侧根本没有建 token 锁的代码）；
+//   - 于是等待图只有一条边 token→global，不存在环 → 不会死锁。
+// 也不会 livelock / 无限等：自旋有界（PROJ_LOCK_WAIT_MS），超时走 die 响亮报错；
+// 持锁者已死（pid 判活）或锁超过 10s 未更新则抢占，和 bash 侧 token 锁同一条规则。
+// 会不会拖慢 waiter 的 5s 轮询：不会。waiter 走的是 check，check 用 readProjectionForRead，
+// **不取任何锁**（guard.test.sh 有"别人持锁时 check 照样出判据"的钉子）；只有写类动词才排队，
+// 而一次写就是"读一份小 JSON + 写一份小 JSON"的量级。
+let projLockHeld = false;
+
+function projLockPid() {
+  try {
+    return parseInt(String(fs.readFileSync(P.join(projLockDir, "pid"), "utf8")).replace(/[^0-9]/g, ""), 10) || 0;
+  } catch (e) {
+    return 0; // 刚 mkdir 完还没写 pid，或锁被手工损坏：判不了主人，只能等它过期
+  }
+}
+
+function projLockAgeMs() {
+  try {
+    return Date.now() - fs.statSync(projLockDir).mtimeMs;
+  } catch (e) {
+    return PROJ_LOCK_STALE_MS; // 目录在两次读取之间消失：按过期处理，下一轮 mkdir 自然重试
+  }
+}
+
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === "EPERM"; // EPERM = 进程在（只是不属于本用户）；ESRCH = 不在
+  }
+}
+
+function releaseProjLock() {
+  if (!projLockHeld) return;
+  projLockHeld = false;
+  // 只删自己那一把：明确被别人抢占过（pid 不是我们）就不碰；pid 读不出来时按" ours "处理，
+  // 否则一次 pid 文件写失败就会让这把锁挂满 10s，把后续所有写者都拖进超时。
+  const owner = projLockPid();
+  if (owner && owner !== process.pid) return;
+  try {
+    fs.rmSync(projLockDir, { recursive: true, force: true });
+  } catch (e) { /* 删不掉也只影响下一次调用的等待时间：10s 后会被当死锁抢占 */ }
+}
+
+function acquireProjLock() {
+  if (projLockHeld) return;
+  const deadline = Date.now() + PROJ_LOCK_WAIT_MS;
+  for (let spins = 0; ; spins += 1) {
+    try {
+      fs.mkdirSync(P.join(blackboard, "relay"), { recursive: true });
+      fs.mkdirSync(projLockDir); // POSIX 原子；已存在 → EEXIST，绝不覆盖
+      try {
+        fs.writeFileSync(P.join(projLockDir, "pid"), String(process.pid) + "\n");
+      } catch (e) { /* pid 写不进去也不影响互斥本体：目录本身就是锁 */ }
+      projLockHeld = true;
+      return;
+    } catch (e) {
+      if (e.code !== "EEXIST") die("创建全局投影锁失败: " + e.message, 1);
+    }
+    const owner = projLockPid();
+    if (owner && !pidAlive(owner)) {
+      try { fs.rmSync(projLockDir, { recursive: true, force: true }); } catch (ignored) {}
+      continue; // 持锁进程已崩：抢占，不留孤儿锁（约束 2）
+    }
+    if (projLockAgeMs() >= PROJ_LOCK_STALE_MS) {
+      try { fs.rmSync(projLockDir, { recursive: true, force: true }); } catch (ignored) {}
+      continue;
+    }
+    if (Date.now() >= deadline) {
+      die("等待全局投影锁超时（" + Math.round(PROJ_LOCK_WAIT_MS / 1000) + "s，持锁进程可能卡死）: " +
+        projLockDir + (owner ? "（当前主人 pid=" + owner + "）" : ""), 1);
+    }
+    sleepMs(spins < 50 ? 20 : 100); // 前 1s 细等（正常排队只有几十毫秒），之后退避，避免刷屏式 readdir
+  }
+}
+
+// 信号路径必须自己放锁：node 对 SIGTERM/SIGINT 的默认处置是"直接终止"，不会跑 exit 钩子，
+// 那样会在黑板上留一把最多要等 10s 才被抢的孤儿全局锁（约束 2 的残留形状）。
+process.on("exit", releaseProjLock);
+process.on("SIGINT", function () {
+  releaseProjLock();
+  process.exit(130);
+});
+process.on("SIGTERM", function () {
+  releaseProjLock();
+  process.exit(143);
+});
+
 // ---- 投影 relay.json：读→改→tmp/mv（§五 日志为准，投影坏了可 rebuild 复原）----
 function readProjection() {
+  acquireProjLock(); // C1-SEAM：全局投影锁的唯一取锁点（token 锁已由 relay.sh 拿到）
   let raw;
   try {
     raw = fs.readFileSync(projectionFile, "utf8");
@@ -96,10 +203,15 @@ function readProjection() {
     proj = JSON.parse(raw);
   } catch (e) {
     // 不能"按空投影继续"：relay.json 是全局单文件，用空投影覆盖会静默丢掉其他 token 的条目。
-    die("relay.json 已损坏，拒绝按空投影覆盖（先跑 rebuild 子命令从日志复原投影）: " + e.message, 1);
+    // 文案必须给出此刻做得到的动作（评审 I-5）：rebuild 本身也要读这份文件，
+    // 只说"先跑 rebuild"是唯一做不到的那一步，人照着做只会一直撞墙。
+    die("relay.json 已损坏，拒绝按空投影覆盖（其他 token 的条目会静默丢失）。恢复三步：" +
+      "① mv relay.json relay.json.broken 留住证据 ② 对每个还在跑的 token 跑 <platform> rebuild" +
+      "（从 relay/<token>/log 复原该 token 的条目）③ 与 relay.json.broken 逐条核对后再删。原始错误: " + e.message, 1);
   }
   if (!proj || typeof proj !== "object" || Array.isArray(proj)) {
-    die("relay.json 形状不对（不是对象），拒绝按空投影覆盖（先跑 rebuild 子命令复原）: " + raw.replace(/\s+/g, " ").slice(0, 60), 1);
+    die("relay.json 形状不对（不是对象），拒绝按空投影覆盖（恢复三步同上：先 mv relay.json relay.json.broken，" +
+      "再逐 token 跑 rebuild，最后与原文件核对）: " + raw.replace(/\s+/g, " ").slice(0, 60), 1);
   }
   if (!proj.relays || typeof proj.relays !== "object") proj.relays = {};
   if (!Array.isArray(proj.tombstones)) proj.tombstones = [];
@@ -160,6 +272,38 @@ function guardWrite(entry, requireTurn, allowTerminal) {
   return true;
 }
 
+// 同步短睡（零依赖）：Atomics.wait 在 node 主线程可用，比 busy loop 省 CPU，比起 sleep 子进程省进程。
+// 不可用时退回有界忙等——这个函数只在"等锁/等哨兵"两处出现，绝不影响正确性。
+function sleepMs(ms) {
+  try {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    return;
+  } catch (e) {
+    const until = Date.now() + ms;
+    while (Date.now() < until) { /* 兜底：极老 node */ }
+  }
+}
+
+// —— 仅测试可用的交错注入点（Task 7 评审 C-1 / 控制器裁定 2）——
+// 设 `RELAY_TEST_PAUSE_BEFORE_WRITE=<哨兵文件>` 时，动词会停在"投影已读完、尚未写回"的位置：
+// 先落一个 `<哨兵>.started`（告诉测试我已停在临界区里），再等 `<哨兵>` 出现才写回（有界 20s，
+// 绝不因为测试忘了放行而永远挂住黑板）。
+// 为什么需要它：C-1 的丢更新只在两个 token 的读-改-写**交叠**时发生，真实窗口是毫秒级，
+// 靠 40 轮 race 只能得到"大概绿"。有了这个注入点，测试能把交错钉成 100% 复现的红与 100% 确定的绿。
+// 它只"停住"、不"跳过"任何锁或任何校验：生产路径上这个环境变量永远不存在，函数第一次 existsSync 就返回。
+function pauseBeforeProjectionWrite() {
+  const sentinel = process.env.RELAY_TEST_PAUSE_BEFORE_WRITE;
+  if (!sentinel) return;
+  try {
+    let spins = 0;
+    fs.writeFileSync(sentinel + ".started", String(process.pid) + "\n");
+    while (!fs.existsSync(sentinel) && spins < 400) {
+      sleepMs(50);
+      spins += 1;
+    }
+  } catch (e) { /* 注入点自身出错不得影响生产写路径 */ }
+}
+
 // 投影里"我自己"那条参与记录：缺失时按 join 同款形状兜底（写侧守卫已确认调用方是参与方或持柄方）
 function ensureSelf(entry) {
   if (!entry.participants || typeof entry.participants !== "object") entry.participants = {};
@@ -182,6 +326,35 @@ function waiterPidFile(platformName) {
 
 // 探 pid 的真实身份：waiter（该杀）/ stranger（pid 已回收给别人的进程，不能杀）/ dead（进程不在）
 // / null（连 ps 都没有，判不了）。判不了就不动手：误杀别人的代价（丢工作）远大于多起一次 ps 子进程。
+function escapeRe(s) {
+  return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+// 黑板的两种拼法都要认：macOS 上 /var/… 是 /private/var/… 的软链，调用方传哪一种都可能（realpath 兜底）
+let bbSpellings = null;
+function blackboardSpellings() {
+  if (bbSpellings) return bbSpellings;
+  bbSpellings = [blackboard];
+  try {
+    const real = fs.realpathSync(blackboard);
+    if (real && real !== blackboard) bbSpellings.push(real);
+  } catch (e) { /* 黑板被删过：只剩原始拼法，判不出就不杀 */ }
+  return bbSpellings;
+}
+
+// 评审 I-1：只匹配 /\bwaiter\.sh\b/ 会把"长得像"我们 waiter 的进程一起杀掉 ——
+// `vim scripts/waiter.sh`、`tail -f …/waiter.sh` 中招，把 T1 的 pid 文件指向 T2 的活 waiter 时
+// wipe T1 会顺手杀了 T2 的 waiter。pid 文件的唯一写者是 waiter 本人，而 waiter 的启动契约是
+// `…/waiter.sh <blackboard> <token> <platform> …`（两个相邻的独立实参），三要素齐了才算我们的人。
+function looksLikeOurWaiter(cmd) {
+  const line = String(cmd).replace(/\s+$/, "");
+  if (!/(^|\s)\S*waiter\.sh(\s|$)/.test(line)) return false; // 脚本名（可带路径，不接受 .../waiter.sh.bak）
+  const alt = blackboardSpellings().map(escapeRe).join("|");
+  // 黑板与 token 必须**相邻**出现（末尾多一个 / 也算），这样路径里带空格的黑板同样能匹配：
+  // FT3 那种"bb 出现在别的路径中段"（<bb>/died-editor）在这里就过不了
+  return new RegExp("(^|\\s)(" + alt + ")/?\\s+" + escapeRe(token) + "(\\s|$)").test(line);
+}
+
 function classifyProc(pid) {
   let out;
   try {
@@ -193,7 +366,7 @@ function classifyProc(pid) {
   }
   const cmd = String(out || "");
   if (!cmd.trim()) return "dead";
-  return /\bwaiter\.sh\b/.test(cmd) ? "waiter" : "stranger";
+  return looksLikeOurWaiter(cmd) ? "waiter" : "stranger";
 }
 
 // 返回 "" 没有 pid 文件 / "gone" 无需杀（顺手清掉陈旧文件）/ "killed" 已发 SIGTERM / "skip" 不敢杀 / "denied" 杀不动
@@ -216,9 +389,10 @@ function killWaiter(pidFile, via) {
   }
   if (kind === "dead") { unlink(); return "gone"; }
   if (kind === "stranger") {
-    // 文件里的 pid 已属于无关进程 → 我们那个 waiter 早死了，文件是陈旧的：清掉它（留着会让
-    // waiter.sh 的闸 6 误判"同平台已有实例"而拒起新 waiter），但一定要吵出来。
-    process.stderr.write("WARN=skip_kill pid=" + pid + " 不是 waiter.sh（pid 已回收），未杀进程、已清 pid 文件\n");
+    // 文件里的 pid 不属于"本黑板 + 本 token"的 waiter：要么我们的 waiter 早死了（pid 被回收给
+    // 别人的进程），要么这文件是手工/串号写歪的。两种都不能杀，但一定要吵出来。
+    process.stderr.write("WARN=skip_kill pid=" + pid + " 不是本 token 的 waiter（命令行里找不到 waiter.sh + 黑板 + token=" +
+      token + " 三要素，可能已 pid 回收），未杀进程、已清 pid 文件\n");
     unlink();
     return "skip";
   }
@@ -333,6 +507,8 @@ function writeProjection(proj) {
   // 写投影同样必须持锁（§九）。ack 是"只写投影、不写流痕"的动词，appendLog 的断言拦不到它，
   // needs_lock 一旦漏登记，这里响亮失败而不是静默撕掉持锁者刚写进去的参与者。
   if (!fs.existsSync(lockDir)) die("内部错误：未持锁即写投影（该动词未登记进 needs_lock？）", 1);
+  if (!projLockHeld) die("内部错误：未持全局投影锁即写投影（绕过了 readProjection 的取锁点？）", 1); // C1-SEAM
+  pauseBeforeProjectionWrite(); // 仅测试注入点（C-1 交错），未设环境变量时第一次 existsSync 即返回
   const tmp = P.join(blackboard, ".relay.json." + process.pid + "." + Date.now() + ".tmp");
   try {
     fs.writeFileSync(tmp, JSON.stringify(proj, null, 2) + "\n");
@@ -346,16 +522,19 @@ function writeProjection(proj) {
 }
 
 // ---- 流痕 append-only：先按日志实际最大 seq 探号，再用 wx 独占创建（§五 并发写必须解决）----
-// soft 为真时是读侧口径：日志区存在但读不出（被改成文件、权限异常）返回 -1 而不是 die，
-// 由 check 折成 REASON=missing + WARN。写侧永远走 die——无声降级会把流痕丢在空气里。
-function maxLogSeq(soft) {
+// 日志区探测的底层口径（I-7 要求把"不存在"和"读不出"分开）：
+//   state=ok        目录读得出，max = 现有痕号最大值（空目录也是 0）
+//   state=missing   ENOENT：目录还没建（未发起/已 wipe 是常态）或被人整体删掉（现场不可信）
+//   state=unreadable 其它错误（被改成普通文件 → ENOTDIR、权限异常）：里面有东西，只是读不出
+// soft 为真时是读侧口径：unreadable 返回 -1 而不是 die，由 check 折成 REASON=missing + WARN；
+// 写侧永远走 die——无声降级会把流痕丢在空气里。missing 对两侧都是 0（写侧随后会 mkdir）。
+function scanLogDir() {
   let names;
   try {
     names = fs.readdirSync(logDir);
   } catch (e) {
-    if (e.code === "ENOENT") return 0; // 还没有日志区：正常的空现场
-    if (soft) return -1;
-    die("读取日志区失败: " + e.message, 1);
+    if (e.code === "ENOENT") return { max: 0, state: "missing" };
+    return { max: 0, state: "unreadable", err: e };
   }
   let max = 0;
   for (const name of names) {
@@ -365,18 +544,33 @@ function maxLogSeq(soft) {
       if (n > max) max = n;
     }
   }
-  return max;
+  return { max: max, state: "ok" };
+}
+
+function maxLogSeq(soft) {
+  const probe = scanLogDir();
+  if (probe.state === "unreadable") {
+    if (soft) return -1;
+    die("读取日志区失败: " + probe.err.message, 1);
+  }
+  return probe.max;
 }
 
 // 尾部流痕扫描（check 用）：MAX_SEQ 与尾记录只能来自日志（§五 日志为准），投影坏了也照得见。
-// 日志区不存在 → 全 0/空；日志区读不出 → unreadable（check 据此折成 missing）；尾文件读不出或
-// JSON 坏了 → kind/to 留空（区间扫描会跳过它，不遮蔽更早的留言），绝不因为现场脏就抛栈——
-// check 是 waiter 的输入，必须永远给得出一个形状。
+// 日志区不存在 → missing；日志区读不出 → unreadable；尾文件读不出或 JSON 坏了 → kind/to 留空
+// （区间扫描会跳过它，不遮蔽更早的留言），绝不因为现场脏就抛栈——check 是 waiter 的输入，
+// 必须永远给得出一个形状。
 function tailFromLog() {
-  const probe = maxLogSeq(true);
-  const tail = { max: probe > 0 ? probe : 0, kind: "", to: "", unreadable: probe < 0 };
-  if (probe <= 0) return tail;
-  const rec = readRecord(probe);
+  const probe = scanLogDir();
+  const tail = {
+    max: probe.state === "ok" ? probe.max : 0,
+    kind: "",
+    to: "",
+    unreadable: probe.state === "unreadable",
+    missing: probe.state === "missing"
+  };
+  if (probe.state !== "ok" || probe.max <= 0) return tail;
+  const rec = readRecord(probe.max);
   if (rec) {
     if (typeof rec.kind === "string") tail.kind = rec.kind;
     if (typeof rec.to === "string") tail.to = rec.to;
@@ -674,6 +868,14 @@ function doCheck() {
       // 终态仍优先：投影说得出"已经结束了"，比日志读不出更能让 waiter 干净退出。
       view.REASON = "missing";
       process.stderr.write("WARN=log_unreadable 日志区读不出，check 按缺失降级（复原请跑 rebuild）\n");
+    } else if (tail.missing) {
+      // 评审 I-7：日志区整体消失（rm -rf relay/{token}/log）而投影条目还活着 —— 这是"现场不可信"，
+      // 不是"无事可做"。原先这里回 no_new（rc 0、看着完全健康），waiter 却对同一现场给码 5：
+      // 两套判据在同一现场吵架，约束 2 要的"无任务时自删定时任务"就永远不发生。
+      // 只在条目存在时吵：未发起 / 已 wipe 的现场 has=false，走不到这条（常态必须安静）。
+      view.REASON = "missing";
+      process.stderr.write("WARN=log_missing 投影里有 " + token + " 的条目但日志区读不到（relay/" + token +
+        "/log 不存在？），check 按缺失降级（waiter 据此退出并自删 job；复原请跑 rebuild）\n");
     } else if (!own(ACTIONABLE_STATUS, entry.status)) {
       view.REASON = "no_new"; // running / idle / 脏 status：不是终态，但也不该动手
     } else if (entry.turn !== platform) {
@@ -952,6 +1154,24 @@ function tombstoneOf(proj, tk) {
   return null;
 }
 
+// 锁身份核对（评审 I-4）：relay.sh 拿到 token 锁后会把 shell pid 写进 .lock/owner。
+// wipe 的收尾是 `rm -rf relay/{token}/`，它会连**竞争者刚建立的** .lock 一起删掉（插桩实测
+// 4 次 FOREIGN-LOCK-DELETE sub=wipe），那个进程还以为自己持锁 → 双写投影。owner 是活着的别人时，
+// removeTokenDir 必须停手；owner 读不出来（老版本/手工建的锁没有这个文件）时按"是我们自己的"处理，
+// 否则任何绕过 relay.sh 的调用都会卡在删不掉目录上。
+function foreignLockHolder() {
+  let raw;
+  try {
+    raw = String(fs.readFileSync(P.join(lockDir, "owner"), "utf8")).trim();
+  } catch (e) {
+    return 0;
+  }
+  const pid = parseInt(raw.replace(/[^0-9]/g, ""), 10) || 0;
+  if (!pid) return 0;
+  if (pid === process.pid || String(pid) === String(process.ppid)) return 0; // 调用方就是 relay.sh
+  return pidAlive(pid) ? pid : 0; // 进程已不在：陈旧标记，不拦
+}
+
 // 删 relay/{token}/ 整目录（含 .lock 与 .waiter-*.pid），删掉的每一项记进清单供人核对。
 // 为什么必须排在 writeProjection 之后：写投影要靠 .lock 存在来断言"我确实持锁"（§九 的并发守卫），
 // 先删锁会让那次写响亮失败；反过来（先写后删）最坏只是留下一个没有条目的孤儿日志区，
@@ -1007,9 +1227,23 @@ function removeTaskPeriphery(deleted) {
   }
   for (const name of queue) {
     if (name === token || name.indexOf(token + ".") === 0) {
+      const full = P.join(topicsDir, name);
+      // 评审 I-8：普通链路的投递队列是**目录**（topics/{token}.{platform}/{queue,done,failed}），
+      // 原来的 fs.unlinkSync 对目录必 EPERM —— "--all 擦干净"（约束 3）在这条路上是假的。
+      // rmSync(recursive) 仍是逐个名字精确删（只吃 readdirSync 里匹配 token/token. 的那几项），
+      // 不放开成通配：report 的 --all 碰不到 report-v2.claude，同前缀不误伤。
+      let isDir = false;
+      let kids = [];
       try {
-        fs.unlinkSync(P.join(topicsDir, name));
-        deleted.push("topics/" + name);
+        isDir = fs.lstatSync(full).isDirectory();
+        if (isDir) kids = fs.readdirSync(full);
+      } catch (e) {
+        isDir = false; // 读不出（已被别人删掉？）交给下面的删除去报真实错误
+      }
+      try {
+        fs.rmSync(full, { recursive: true, force: true });
+        deleted.push("topics/" + name + (isDir ? "/" : ""));
+        for (const k of kids) deleted.push("topics/" + name + "/" + k);
       } catch (e) {
         process.stderr.write("WARN=wipe_topic_queue 删除 topics/" + name + " 失败: " + e.message + "（请人工清理）\n");
       }
@@ -1037,12 +1271,26 @@ function doWipe() {
     // 所以 wipe 期间 tokenDir 必然存在，拿它判"残留"会永远为真（把 no_entry 变成擦一个空壳）。
     if (tombstoneOf(proj, token) && fs.existsSync(logDir)) {
       killAllWaiters("wipe");
+      if (foreignLockHolder()) return refuseForeignLock();
       removeTokenDir(deleted);
       if (all) removeTaskPeriphery(deleted);
       process.stdout.write("WIPED=" + token + " DELETED=" + deleted.join(" ") + " NOTE=residue_cleaned\n");
       return;
     }
     rejectWith("no_entry");
+    return;
+  }
+  // 身份闸门（评审 I-6）：擦黑板是破坏性动作，没参与过的一方不能抹掉别人的接力现场。
+  // 资格 = owner ∪ verifier ∪ 已登记参与方。前两者单列是因为手工损坏的投影可能把 participants
+  // 弄空——那时只认参与表就等于让约束 3（终态必擦黑板）再也走不通。--force 不是身份通行证，
+  // 它只豁免"blocked 也要二次确认"。残骸分支（上面）不设身份闸门：那已经没有条目可判身份，
+  // 拦住了反而没人能收尾（约束 2）。
+  const ps = entry.participants && typeof entry.participants === "object" ? entry.participants : {};
+  if (entry.owner !== platform && entry.verifier !== platform && !own(ps, platform)) {
+    process.stderr.write("wipe 拒绝：平台 " + platform + " 既不是 token " + token + " 的 owner/verifier，" +
+      "也不在参与表里（owner=" + (entry.owner || "-") + " verifier=" + (entry.verifier || "-") +
+      " 参与方=" + (Object.keys(ps).join(",") || "（空表）") + "）。擦黑板请由参与方动手\n");
+    rejectWith("no_such_participant:" + platform, entry, Object.keys(ps).length);
     return;
   }
   // 终态守卫排在 --force 之前：能强制的只是"blocked 也要擦"，不是"running 也能擦"。
@@ -1080,9 +1328,21 @@ function doWipe() {
   }
   deleted.push("relay.json#relays." + token);
   writeProjection(proj);
+  if (foreignLockHolder()) return refuseForeignLock(); // I-4：不删别人正持有的锁
   removeTokenDir(deleted);
   if (all) removeTaskPeriphery(deleted);
   process.stdout.write("WIPED=" + token + " DELETED=" + deleted.join(" ") + "\n");
+}
+
+// 锁身份核对失败时的统一出口（I-4）。为什么不是"整次 wipe 事前拒绝"：写投影靠全局锁（C-1 修复）
+// 已经安全，先摘条目能把"别人还以为这个任务活着"这一步做掉；只有**删目录**这件会连带删掉别人锁
+// 的事必须停手。此刻现场正好是"条目已摘 + 日志区还在"的崩溃残骸形状，主人散场后重跑 wipe 会走
+// residue_cleaned 分支收尾（wipe.test.sh 钉的就是这条链）。
+function refuseForeignLock() {
+  process.stderr.write("wipe 停在删目录之前：relay/" + token + "/.lock 的主人还活着且不是本次调用，" +
+    "rm -rf 会连它的锁一起抹掉（那位的写入就此失去保护）。条目已摘、tombstone 已落，" +
+    "请等那一位收尾后重跑 wipe（会走残留清理），或人工核对 .lock/owner 后 rm -rf " + tokenDir + "\n");
+  rejectWith("lock_taken");
 }
 
 // ---- rebuild：日志是唯一真相，投影可以从零复原（§五）----
@@ -1115,7 +1375,13 @@ function replayInto(entry, rec) {
   if (rec.kind === "msg" || rec.kind === "reject") {
     if (typeof rec.to === "string" && rec.to) {
       entry.turn = rec.to;
-      registerParticipant(entry, rec.to, stamp); // 脏日志里出现过、却没 join 过的平台也要在视图里看得见
+      if (!own(entry.participants, rec.to)) {
+        // 评审 T-4：脏日志里出现过、却从没 join 过的平台。登记它是取证（turn 指着它时 status/check
+        // 才看得见"该谁动"），但参与方数会因此虚高 —— 必须吵，否则 rebuild 的 PARTICIPANTS 没法信。
+        registerParticipant(entry, rec.to, stamp);
+        process.stderr.write("WARN=rebuild_ghost_participant " + rec.to + " 在 #" + seq + " 里被交柄却没有 join 痕，" +
+          "已按 peer 登记（水位 0，不算已读）\n");
+      }
     }
     if (typeof rec.round === "number") entry.round = rec.round; // msg 的 round 是交柄之后的值（doPost 先涨再落痕）
     if (rec.to_status) entry.status = rec.to_status;
@@ -1136,7 +1402,27 @@ function replayInto(entry, rec) {
 }
 
 function doRebuild() {
-  if (rest.length) die("rebuild 不接受参数：rebuild（从 relay/" + token + "/log 重放复原本 token 的投影）: " + rest.join(" "), 2);
+  // 条目事实（owner/verifier/maxRounds/turn）只由首建条目的那条 join 携带（§五）。读不出它时
+  // 必须由人工显式补齐（评审 I-2）：凭空兜默认 = 把 --max-rounds 2 抬回 12（闸 3 失效 = 允许
+  // 死循环），并把 owner/verifier 发给此刻跑 rebuild 的这个平台。
+  const opt = { owner: "", verifier: "", maxRounds: 0 };
+  for (let i = 0; i < rest.length; i++) {
+    const flag = rest[i];
+    if (flag === "--owner" || flag === "--verifier") {
+      i += 1;
+      const v = rest[i] || "";
+      if (!v) die(flag + " 需要平台标识", 2);
+      opt[flag === "--owner" ? "owner" : "verifier"] = v;
+    } else if (flag === "--max-rounds") {
+      i += 1;
+      const v = rest[i] || "";
+      if (!/^[1-9][0-9]{0,8}$/.test(v)) die("--max-rounds 需要正整数，收到: [" + v + "]", 2);
+      opt.maxRounds = parseInt(v, 10);
+    } else {
+      die("rebuild 不接受参数: " + flag +
+        "（可选 --owner <p> / --verifier <p> / --max-rounds <n>，仅在首条流痕读不出时用来补齐条目事实）", 2);
+    }
+  }
   const probe = maxLogSeq(true);
   if (probe <= 0) {
     // 没有日志就没有真相可复原。绝不"顺手建个空条目"：那会让 status/check 看到一个不存在的任务。
@@ -1144,36 +1430,74 @@ function doRebuild() {
     return;
   }
   const proj = readProjection();
+  // I-3：有案底却还能读到日志，只能是"wipe 写完投影、还没删掉目录"的崩溃残骸。这种现场的正确
+  // 动作是**继续擦**（wipe 的 residue_cleaned 分支），不是把条目复原回去——复原完下一次 post
+  // 就会让一个已经结束的活重新跑起来，§十 的 tombstone 白写。
+  const grave = tombstoneOf(proj, token);
+  if (grave) {
+    process.stderr.write("rebuild 拒绝：relay.json 里已有 token " + token + " 于 " + (grave.wipedAt || "-") +
+      " 被 " + (grave.wipedBy || "-") + " wipe 的案底，而 relay/" + token + "/log 还在 —— 这是 wipe 没收尾干净的残骸。" +
+      "请跑 <platform> wipe 把它擦掉（要重开这个活就换新 token，或人工删掉 relay.json 里那条 tombstone）\n");
+    rejectWith("resurrect_denied");
+    return;
+  }
   const first = readRecord(1);
+  const facts = { owner: "", verifier: "", turn: "", maxRounds: 0 };
+  if (first && first.kind === "join") {
+    if (typeof first.actor === "string" && first.actor) facts.owner = first.actor;
+    if (typeof first.verifier === "string" && first.verifier) facts.verifier = first.verifier;
+    if (typeof first.turn === "string" && first.turn) facts.turn = first.turn;
+    if (typeof first.maxRounds === "number" && first.maxRounds > 0) facts.maxRounds = first.maxRounds;
+  }
+  const invented = [];
+  if (!facts.owner) invented.push("--owner");
+  if (!facts.maxRounds) invented.push("--max-rounds");
+  if (invented.length) {
+    if (!opt.owner || !opt.maxRounds) {
+      process.stderr.write("rebuild 拒绝：首条流痕 relay/" + token + "/log/000000001.json 读不出（或不含条目事实），" +
+        "而条目事实只有它带。凭空兜底会把 owner/verifier 判给此刻跑 rebuild 的平台、把 maxRounds 抬回默认 " +
+        DEFAULT_MAX_ROUNDS + "（闸 3 就此失效 = 允许死循环），所以不猜。" +
+        "请核对日志后显式补齐：rebuild " + invented.join(" ") + "（--verifier 缺省 = owner）\n");
+      rejectWith("rebuild_damaged");
+      return;
+    }
+    if (!facts.owner) facts.owner = opt.owner;
+    if (!facts.maxRounds) facts.maxRounds = opt.maxRounds;
+    if (!facts.verifier && opt.verifier) facts.verifier = opt.verifier;
+    if (!facts.turn) facts.turn = facts.owner; // 首条读不出时连初任持柄方都无从得知，按 §十五 发起方兜底
+    process.stderr.write("WARN=rebuild_facts_from_args 条目事实来自命令行人工输入（日志首条读不出）：" +
+      "owner=" + facts.owner + " verifier=" + facts.verifier + " maxRounds=" + facts.maxRounds + "\n");
+  } else if (opt.owner || opt.verifier || opt.maxRounds) {
+    process.stderr.write("WARN: 首条流痕读得出条目事实，--owner/--verifier/--max-rounds 以日志为准，本次忽略\n");
+  }
   const entry = {
     status: "running",
-    owner: (first && typeof first.actor === "string" && first.actor) || platform,
-    verifier: "",
-    turn: "",
+    owner: facts.owner,
+    verifier: facts.verifier || facts.owner, // §十五 发起方默认兼任终验方
+    turn: facts.turn,
     seq: 0,
     round: 0,
-    maxRounds: DEFAULT_MAX_ROUNDS,
+    maxRounds: facts.maxRounds,
     createdAt: (first && first.at) || at,
     updatedAt: at,
     participants: {}
   };
-  // 只有首建条目的那条 join 带这 3 个额外键（§五），不带就退回默认值：verifier = owner（§十五）
-  if (first) {
-    if (typeof first.verifier === "string" && first.verifier) entry.verifier = first.verifier;
-    if (typeof first.turn === "string" && first.turn) entry.turn = first.turn;
-    if (typeof first.maxRounds === "number") entry.maxRounds = first.maxRounds;
-  }
-  if (!entry.verifier) entry.verifier = entry.owner;
   let last = first;
+  let damaged = 0;
   for (let seq = 1; seq <= probe; seq++) {
     const rec = readRecord(seq);
     if (!rec) {
-      process.stderr.write("WARN=rebuild_dirty_record #" + seq + " 读不出（JSON 坏了/文件被删），已跳过，其余照常复原\n");
+      // 保守计一轮（评审 I-2 尾条 msg 损坏少算一轮）：损坏痕最可能是那条会改 round 的交柄痕，
+      // 少算等于抬高闸 3；多算的代价只是提前撞上限、把现场交给人看。
+      damaged += 1;
+      process.stderr.write("WARN=rebuild_unreadable #" + seq + " 读不出（JSON 坏了/文件被删），" +
+        "按一次交柄保守计轮（round +1），其余照常复原\n");
       continue;
     }
     last = rec;
     replayInto(entry, rec);
   }
+  if (damaged) entry.round += damaged;
   entry.seq = probe; // 不变式：投影 seq 恒等于日志最大 seq
   if (typeof last === "object" && last && typeof last.at === "string") entry.updatedAt = last.at;
   proj.relays[token] = entry;

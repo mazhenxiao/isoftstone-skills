@@ -194,10 +194,15 @@ assert_no_file "缺 turn 时 join 不留锁" "$BB/relay/report/.lock"
 probe_dir="$(mktemp -d "${TMPDIR:-/tmp}/relay-oexcl.XXXXXX")" || { echo "FATAL: mktemp -d 失败" >&2; exit 1; }
 probe_core="$probe_dir/core.cjs"
 sed -e '/existsSync(lockDir)/d' \
+    -e '/C1-SEAM/d' \
     -e 's|let seq = maxLogSeq() + 1;|let seq = maxLogSeq() + 1; { const t0 = Date.now(); while (Date.now() - t0 < 50) {} }|' \
     -e 's|if (e.code === "EEXIST") continue;|if (e.code === "EEXIST") { console.error("OEXCL_RETRY"); continue; }|' \
     "$ROOT/scripts/relay-core.cjs" >"$probe_core"
 assert_eq "探针副本已去掉未持锁断言（否则两个写者会串行化）" "$(grep -c 'existsSync(lockDir)' "$probe_core")" "0"
+# C-1 修复引入了第二把锁（relay/.lock，全局投影锁）。探针要测的是"无锁写者撞号"，所以这把锁
+# 也必须摘掉（生产里它由 readProjection 拿、进程退出时放）；摘没摘干净由下面这条钉住。
+assert_eq "探针副本已去掉全局投影锁（不摘就会在 relay/.lock 上排队，取号窗口又撞不开）" "$(grep -c 'C1-SEAM' "$probe_core")" "0"
+assert_contains "生产 core 保留未持全局锁即写投影的断言（C-1 的自愈网，不是测试专用开关）" "$(cat "$ROOT/scripts/relay-core.cjs")" "未持全局投影锁即写投影"
 assert_contains "探针副本已插入 EEXIST 标记（否则测不到分支）" "$(cat "$probe_core")" "OEXCL_RETRY"
 assert_contains "探针副本已加宽探号→写号窗口（真实窗口只有纳秒级，不加宽基本撞不上）" "$(cat "$probe_core")" "while (Date.now() - t0 < 50)"
 assert_contains "探针副本未改动取号 flag" "$(cat "$probe_core")" 'flag: "wx"'
@@ -460,5 +465,96 @@ relay qoder post "接口就绪" --submit >/dev/null
 out="$(relay claude reject "kw 未 encode")"
 assert_contains "3 方缺省打回给 submit 方" "$out" "REJECTED=8 TURN=qoder"
 assert_eq "旧的同收件人留言没把它骗走" "$(_kind "$BB/relay/report/log/000000008.json")" "reject"
+
+# ============================================================================
+# T-1（Task 7 评审）：不变式「投影 seq == 日志最大 seq」（§五）此前一次都没被测过
+# 变异 `entry.seq = 0`（或拿掉某个动词的刷新）在既有断言下全部存活：check 的 MAX_SEQ 来自日志、
+# post/approve 的回报来自 appendLog 的返回值，投影里那个 seq 没有任何一条断言看过。它一旦说谎，
+# ack 的"只前进不回退"、status 视图与 rebuild 的对账就都建立在假进度上。
+# ============================================================================
+_seq_pair() { # 投影 seq 与日志 max 一起判：相等 → ok，否则报出两边的值
+  node -e '
+    const fs = require("fs"), P = require("path");
+    let j = {};
+    try { j = JSON.parse(fs.readFileSync(P.join(process.argv[1], "relay.json"), "utf8")).relays.report || {}; } catch (e) {}
+    let max = 0;
+    try {
+      max = fs.readdirSync(P.join(process.argv[1], "relay/report/log")).reduce(function (m, n) {
+        const k = /^(\d{9})\.json$/.exec(n);
+        return (k && +k[1] > m) ? +k[1] : m;
+      }, 0);
+    } catch (e) {}
+    // 空现场（条目还不存在）两侧都按 0 算：判据本身要能被"零状态"验证，
+    // 否则 `j.seq` 是 undefined，这条断言就成了永远为真的摆设。
+    const proj = typeof j.seq === "number" ? j.seq : 0;
+    process.stdout.write(proj === max ? "ok" : "proj=" + proj + "/log=" + max);
+  ' "$BB"
+}
+setup_bb
+assert_eq "空现场两侧都是 0（判据本身可用）" "$(_seq_pair)" "ok"
+relay claude join >/dev/null
+assert_eq "join 后投影 seq 跟上日志（T-1 变异在此变红）" "$(_seq_pair)" "ok"
+relay oc join >/dev/null
+assert_eq "第二个 join 后仍相等" "$(_seq_pair)" "ok"
+relay claude post "x" >/dev/null
+assert_eq "post 后仍相等" "$(_seq_pair)" "ok"
+relay oc ack >/dev/null
+assert_eq "ack 不写痕，seq 仍等于日志 max" "$(_seq_pair)" "ok"
+relay oc phase working >/dev/null
+assert_eq "phase 写痕也要刷新 seq" "$(_seq_pair)" "ok"
+relay oc post "y" --submit >/dev/null
+assert_eq "submit 后仍相等" "$(_seq_pair)" "ok"
+relay claude reject "z" >/dev/null
+assert_eq "reject 后仍相等" "$(_seq_pair)" "ok"
+relay oc post "y2" --submit >/dev/null
+relay claude approve >/dev/null
+assert_eq "approve 后仍相等" "$(_seq_pair)" "ok"
+# 两条特殊的写路径：闸命中（blockAndReject）与急停（doStop）都补写了痕，同样不得漏刷新
+setup_bb; relay claude join --max-rounds 1 >/dev/null; relay oc join >/dev/null
+relay claude post "唯一一轮" >/dev/null
+# 第 2 跳就是越界：round+1 > maxRounds，走 blockAndReject（补写 kind=blocked 痕）而不是静默拦下
+assert_contains "第二跳交柄撞闸 3 转 blocked" "$(relay oc post "交验" --submit)" "ERR=max_rounds"
+assert_eq "blockAndReject 也保持 seq 相等" "$(_seq_pair)" "ok"
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "等对方" >/dev/null
+relay oc stop "超时" >/dev/null
+assert_eq "doStop 后仍相等" "$(_seq_pair)" "ok"
+printf '{"version":1,"relays":{},"tombstones":[]}\n' > "$BB/relay.json"
+relay claude rebuild >/dev/null
+assert_eq "rebuild 复原出来的 seq 就是日志 max（对账口径）" "$(_seq_pair)" "ok"
+
+# ============================================================================
+# I-7（Task 7 评审，与 Task 6 的 waiter 对齐）：日志区整体消失时 check 不许说"无事可做"
+# 现场：`rm -rf relay/report/log` —— 投影还在说 handoff/turn=oc，作为真相的日志区却没了。
+# waiter 在同一现场给码 5，check 却回 PENDING=0 REASON=no_new（rc 0，看着完全健康），
+# 于是"无任务时自删定时任务"（约束 2）永远不会发生。口径：与 log_unreadable 同级降级，
+# 另打一行 WARN=log_missing；终态仍优先（waiter 要靠码 3 干净退出）；条目不存在时保持安静。
+# ============================================================================
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+rm -rf "$BB/relay/report/log"
+out="$(relay oc check 2>"$BB/i7.err")"; i7_rc=$?
+assert_eq "日志区消失时 check 仍退 0（降级不是拒绝）" "$i7_rc" "0"
+assert_contains "日志区消失 → REASON=missing（不再谎报 no_new）" "$out" "PENDING=0 REASON=missing"
+assert_contains "日志区消失 → WARN=log_missing" "$(cat "$BB/i7.err")" "WARN=log_missing"
+assert_contains "日志区消失时 MAX_SEQ 归零（不谎报进度）" "$out" "MAX_SEQ=0"
+assert_eq "日志区消失时 10 键仍齐全" "$(printf '%s\n' "$out" | tr ' ' '\n' | grep -c '=')" "10"
+assert_eq "日志区消失只写一行 WARN" "$(wc -l <"$BB/i7.err" | tr -d ' ')" "1"
+# 终态优先：条目说"已经结束了"比日志区没了更能让 waiter 干净退出（码 3 → 自删 job + wipe）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null; relay oc post "做完了" --submit >/dev/null; relay claude approve >/dev/null
+rm -rf "$BB/relay/report/log"
+assert_contains "终态优先于日志区缺失" "$(relay oc check 2>"$BB/i7b.err")" "PENDING=0 REASON=terminal"
+assert_eq "终态那条路径不额外吵" "$(wc -l <"$BB/i7b.err" | tr -d ' ')" "0"
+# 条目本来就不存在（未发起 / 已 wipe）是 waiter 的常态轮询现场，必须继续安静
+bash "$RELAY" "$BB" ghost oc check >"$BB/i7c.out" 2>"$BB/i7c.err"; gh_rc=$?
+assert_eq "无条目时 check 仍退 0" "$gh_rc" "0"
+assert_contains "无条目 → missing（口径不变）" "$(cat "$BB/i7c.out")" "REASON=missing"
+assert_eq "无条目时不打 log_missing（常态不许吵）" "$(wc -c <"$BB/i7c.err" | tr -d ' ')" "0"
+# 非持柄方也不能因为日志区没了就动手：missing 排在水位判定之前，答案只会是"判不了"
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+rm -rf "$BB/relay/report/log"
+assert_contains "非持柄方在同一天场里也得到 missing" "$(relay claude check 2>/dev/null)" "REASON=missing"
 
 done_testing
