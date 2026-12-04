@@ -83,8 +83,13 @@ description: "生成会话摘要并写入共享黑板。当用户提到'share-ta
 11. 写入摘要文件到 `{blackboard}/{token}/{platform}/{timestamp}.md`
 12. 删除该 token/platform 下的旧日志文件：
     ```bash
-    # 保留最新的，删除其余
-    cd {blackboard}/{token}/{platform}/ && ls -t *.md | tail -n +2 | xargs rm -f
+    # 保留最新的，删除其余。cd 必须带引号（路径可含空格/中文）；
+    # 删除走 find -print0 | xargs -0，文件名含空格或以 - 开头都不会被按词切分误删。
+    cd "{blackboard}/{token}/{platform}/" || exit 1
+    newest="$(ls -td ./*.md 2>/dev/null | head -n 1 || true)"
+    if [ -n "$newest" ] && [ -f "$newest" ]; then
+      find . -maxdepth 1 -name '*.md' ! -path "$newest" -print0 | xargs -0 rm -f --
+    fi
     ```
 13. 更新 index.json：
     - `tasks.{token}.{platform}.status` → `"set"`

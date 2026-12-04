@@ -67,10 +67,25 @@ OUTPUT="$(node -e '
     }
     const recipients = platforms.filter((p) => p !== source);
 
+    // topic 目录名 = token + "." + recipient，两个都可能是对端写进 index.json / 用户输入的字符串；
+    // pathLib.join 会折叠 ".."，于是 "/../../x" 这类值能把消息建到黑板之外（injection-audit B-P1-2）。
+    // 只放行单段安全名：非法 recipient 跳过并告警（不影响其余收件人），非法 token 整批不投。
+    const SAFE_NAME = /^[A-Za-z0-9._-]+$/;
+    if (!SAFE_NAME.test(token)) {
+        console.error("ERROR: token 含路径非法字符，本次未投递: " + JSON.stringify(token));
+        process.exit(1);
+    }
+
     const SUBS = ["queue", "done", "failed"];
     const pad = (n) => String(n).padStart(9, "0");
+    let skipped = 0;
 
     for (const recipient of recipients) {
+        if (!SAFE_NAME.test(recipient)) {
+            skipped += 1;
+            console.error("WARN: 收件人名含路径非法字符，跳过: " + JSON.stringify(recipient));
+            continue;
+        }
         const topic = token + "." + recipient;
         const topicDir = pathLib.join(blackboard, "topics", topic);
 
@@ -109,6 +124,9 @@ OUTPUT="$(node -e '
         fs.renameSync(tmp, pathLib.join(queueDir, pad(id) + ".json"));
 
         console.log("已投递 → topics/" + topic + "/queue/" + pad(id) + ".json");
+    }
+    if (skipped > 0) {
+        console.error("共跳过 " + skipped + " 个非法收件人名（未投递）");
     }
 ' "$BLACKBOARD" "$TOKEN" "$SOURCE" "$SUMMARY_FILE" "$TIMESTAMP")"
 

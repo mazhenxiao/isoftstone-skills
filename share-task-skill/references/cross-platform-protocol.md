@@ -199,7 +199,9 @@ produce.sh 行为：
 补充：
 
 - 复用上次 token+platform（update 语义）时，Step 2 后可删除同目录旧摘要、仅保留最新：
-  `(cd "${BLACKBOARD}/${TOKEN}/${PLATFORM}" && ls -t *.md | tail -n +2 | xargs rm -f)`
+  `(cd "${BLACKBOARD}/${TOKEN}/${PLATFORM}" || exit 1; newest="$(ls -td ./*.md 2>/dev/null | head -n 1 || true)"; if [ -n "$newest" ] && [ -f "$newest" ]; then find . -maxdepth 1 -name '*.md' ! -path "$newest" -print0 | xargs -0 rm -f --; fi)`
+  —— `cd` 必须带引号（路径可含空格/中文），删除一律走 `find -print0 | xargs -0`：旧写法 `ls -t *.md | tail -n +2 | xargs rm -f`
+  会把 `A B.md` 按词切成 `A.md`+`B.md` 误删（名字以 `-` 开头时连 `ls` 都会当选项报错、整条静默失效）。
 - 对端（claude）由 hooks 自动消费，无需任何额外操作
 
 ## 五、端到端时序示例

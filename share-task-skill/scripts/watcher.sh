@@ -66,7 +66,9 @@ load_last() {
 # 原子写 state（tmp + mv）
 save_state() {
     local tmp
-    tmp="${BLACKBOARD}/.watcher-state.tmp.$$"
+    # mktemp 独占创建、名字带随机后缀：原来的 .watcher-state.tmp.$$ 只有 pid 空间，
+    # 同目录写权限方可预先占位或放符号链接，把 state 内容写进任意文件（injection-audit B-P2-3）
+    tmp="$(mktemp "${BLACKBOARD}/.watcher-state.XXXXXX")" || return 1
     printf '%s\n' "$1" > "$tmp"
     mv -f "$tmp" "$STATE_FILE"
 }
@@ -99,8 +101,12 @@ notify() {
         local title body
         title="share-task 新消息"
         body="平台 ${PLATFORM}：${TOTAL} 条待消费（${DETAIL}）"
-        body="${body//\"/\\\"}"
-        osascript -e "display notification \"${body}\" with title \"${title}\""
+        # 通知文案整段走 argv，不再把数据拼进 AppleScript 源码：原来只转义了 " 没转义 \，
+        # topic 目录名里的 `\"` 会提前闭合字符串字面量，让对端可控文本落进 AppleScript 编译器
+        # （injection-audit B-P1-3，实测语法错 + watcher 被 set -e 打断）。文案内容一字不变。
+        osascript -e 'on run argv' \
+                  -e 'display notification (item 1 of argv) with title (item 2 of argv)' \
+                  -e 'end run' "$body" "$title"
     fi
     echo "[$(date '+%H:%M:%S')] 通知: ${TOTAL} 条待消费（${DETAIL}）"
 }

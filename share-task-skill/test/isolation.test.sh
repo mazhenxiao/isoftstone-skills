@@ -138,12 +138,49 @@ assert_eq "脏路径 wipe 后只剩 relay.json（含 dotfile）" "$(_shape "$BB"
 #   1) 先按 §四.1 认定这是**污染** → 改实现，常数不动；
 #   2) 只有设计文档已明确放行（§十一 清单被修订、需求方确认过）才算正当改动。此时换基线值的那次提交里
 #      必须留三样：变更 commit 号、旧值→新值对照、一句话理由。缺任一条就当作 (1) 处理。
-BASE_MD5_CONSUME=3b44fe9f097caf2bcad04b1ccb0ef919
-BASE_MD5_PRODUCE=388f7cabbdd4430c80b45d50b9a09a73
-BASE_MD5_SYNC_INDEX=64340d3d20bb0ee02b20ade938c68bee
-BASE_MD5_WATCHER=48c0fb403f275c57b8b6898931638c3d
+# 豁免记录 3（授权出处 = injection-audit.md B-P1-1/B-P2-4 + 需求方 2026-12-04 指令，见
+#   wave4-pinned-scripts-brief.md 待修 1/2；红→绿证据见 wave4-pinned-scripts-report.md）：
+#   变更：① scan_earliest 的 node 出口对八个字段统一 `replace(/[\t\r\n]+/g,"")`，字段值里的 tab 不再
+#           让下面那条 `IFS=$'\t' read` 整体位移一位（实测：timestamp 里塞 `\t../victim.md` 就能把
+#           越界路径顶进 SUMMARY_FILE，合法 summaryFile 反而被挤掉）。
+#         ② 读摘要前加拒绝式 case：summaryFile 为空/绝对路径/以点开头/含任何 `..` 段一律不读，
+#           落进既有"摘要不可用 → 归档 failed/"分支；合法相对名改为 `cd "$BLACKBOARD"` 后按相对路径读。
+#           实测修复前 `../victim_secret.md` 的哨兵内容被原样打印进注入块。
+#       消息格式、目录布局、退出码、注入块文案零改动。
+#   旧值 → 新值：3b44fe9f097caf2bcad04b1ccb0ef919 → 69828f84b6aca6110a3b23b3e9b8a5ee
+BASE_MD5_CONSUME=69828f84b6aca6110a3b23b3e9b8a5ee
+# 豁免记录 4（授权出处 = injection-audit.md B-P1-2 + 需求方 2026-12-04 指令，待修 3）：
+#   变更：node 投递块里对 token 与每个 recipient 各加一次 `^[A-Za-z0-9._-]+$` 校验 —— 非法 recipient
+#         跳过并向 stderr 告警计数（合法收件人照常投递，不静默吃掉），非法 token 整批拒投 exit 1。
+#         实测修复前 index.json 里一个 `/../../../escape_target` 键就能在**黑板之外**建出
+#         queue/*.json（pathLib.join 折叠 `..`）= 任意目录写原语。消息 JSON 结构未变。
+#   旧值 → 新值：388f7cabbdd4430c80b45d50b9a09a73 → 4fcdf8bc7fff4836c3aec8bb7b35c361
+BASE_MD5_PRODUCE=4fcdf8bc7fff4836c3aec8bb7b35c361
+# 豁免记录 5（授权出处 = injection-audit.md B-P2-1/B-P2-2 + 需求方 2026-12-04 指令，待修 6/7）：
+#   变更：`.index.tmp.$$` → `mktemp "${BLACKBOARD}/.index.XXXXXX"`（mkdir 之后创建）；`mv` 后的
+#         `$?` 清理分支改成 `if ! mv …`（文件头是 set -euo pipefail，原分支永远进不去 = 死代码，
+#         实测 mv 失败只留 .index.tmp.* 垃圾、没有 ERROR 行）。实测修复前按 pid 预测临时名放符号链接
+#         可把 index.json 内容写进黑板外任意文件，换 mktemp 后劫持失败。对外契约仍是"原子写 index.json"。
+#   旧值 → 新值：64340d3d20bb0ee02b20ade938c68bee → d50c270ca148837f15ed61555ae4039b
+#   注：本文件 :181 的钉死循环里 sync-index.sh 一直在集内（brief 说"不在钉死集"与代码不符，故一并换基线）。
+BASE_MD5_SYNC_INDEX=d50c270ca148837f15ed61555ae4039b
+# 豁免记录 6（授权出处 = injection-audit.md B-P1-3/B-P2-3 + 需求方 2026-12-04 指令，待修 4/5）：
+#   变更：① notify() 的 osascript 从"把 body/title 拼进 -e 源码"改成 `on run argv` + argv 传数据
+#         （原来只转义 " 不转义 \，topic 目录名里的 `\"` 提前闭合字符串字面量 → 对端文本落进
+#          AppleScript 编译器，实测 -2740 语法错且 watcher 被 set -e 打断 = 通知功能被远端打挂）。
+#          标题/正文文案一字未改（`share-task 新消息` / `平台 X：N 条待消费（…）`）。
+#         ② `.watcher-state.tmp.$$` → mktemp（同 B-P2-1，实测按 pid 预测可劫持 state 写入）。
+#   旧值 → 新值：48c0fb403f275c57b8b6898931638c3d → a1c91678bc204692d30375257938fe00
+BASE_MD5_WATCHER=a1c91678bc204692d30375257938fe00
 BASE_MD5_SKILL_START=ddce72cbb50a07b85d2d620271bc8807
-BASE_MD5_SKILL_SET=f5d65b9c3f34f89b2647cbd87e2a6a62
+# 豁免记录 7（授权出处 = injection-audit.md B-P2-5/A-P1-3 + 需求方 2026-12-04 指令，待修 8）：
+#   变更：update 模式"删旧日志只留最新"的文档模板 —— `cd {blackboard}/{token}/{platform}/` 加引号，
+#         `ls -t *.md | tail -n +2 | xargs rm -f` 换成 `ls -td ./*.md` 取最新 + `find . -maxdepth 1
+#         -name '*.md' ! -path "$newest" -print0 | xargs -0 rm -f --`。实测旧模板：目录里一个
+#         `x.md y.md` 会把最新一条 `x.md` 一起误删；名字以 `-` 开头时 `ls` 直接把 `-rf.md` 当选项报错、
+#         整条清理静默失效（旧日志永不清）。保留策略（最新一条留下、其余删）不变，bash 3.2 实测通过。
+#   旧值 → 新值：f5d65b9c3f34f89b2647cbd87e2a6a62 → d7d6b95db83060471653619243fdcfad
+BASE_MD5_SKILL_SET=d7d6b95db83060471653619243fdcfad
 BASE_MD5_SKILL_GET=f9ebd9dce2e7530f690b1a57e5b9be81
 BASE_MD5_SKILL_CONSUME=21e38b0859b34ad2daa28a35ae6ee2bb
 # 豁免记录 1（§四.1 对 install.sh 内容的第一次放行，授权出处 = §十一 P0-6 + 需求方 2026-12-04 指示）：
@@ -232,6 +269,28 @@ if HOME="$bad_home" bash "$bad_dir/install.sh" hooks >/dev/null 2>&1; then bad_r
 if [ "$bad_rc" -gt 0 ]; then bad_rejected=yes; else bad_rejected=no; fi
 assert_eq "hooks: PLUGIN_ROOT 含单引号 → 拒绝安装（非 0 退码）" "$bad_rejected" "yes"
 assert_no_file "hooks: 拒绝时连 ~/.claude 都不创建" "$bad_home/.claude"
+# 波 4 注入加固的**性质**钉子（同样独立于 md5，换基线时不许跟着松）：
+# 这七条钉的是"数据不再被当路径/代码解释"这个形状本身，写法被重构掉就会红。
+# 注：produce.sh 的消息 tmp 用 ".tmp." + pid + "." + Date.now()（落在已受约束的 queueDir 内），
+#     不在这条钉子范围内，范围只覆盖黑板根目录下的可预测临时名。
+assert_contains "consume.sh 读摘要前有 summaryFile 越界闸门" \
+  "$(grep -c '^\s*\"\" | /\* | \.\* | \.\. | \.\./\* | \*/\.\. | \*/\.\./\*' "$ROOT/scripts/consume.sh" || true)" "1"
+assert_contains "consume.sh 的 node 出口把 tab/换行从字段里抹掉（防位移）" \
+  "$(grep -cF 'replace(/[\t\r\n]+/g, "")' "$ROOT/scripts/consume.sh" || true)" "1"
+assert_contains "produce.sh 对 token/recipient 做单段安全名校验" \
+  "$(grep -cF '/^[A-Za-z0-9._-]+$/' "$ROOT/scripts/produce.sh" || true)" "1"
+assert_eq "watcher.sh 不把变量拼进 osascript 源码（数据只走 argv）" \
+  "$(grep -cE 'osascript -e "' "$ROOT/scripts/watcher.sh" || true)" "0"
+assert_contains "watcher.sh notify 走 on run argv" \
+  "$(grep -c "on run argv" "$ROOT/scripts/watcher.sh" || true)" "1"
+assert_contains "sync-index.sh 临时名走 mktemp 独占创建" \
+  "$(grep -cF 'mktemp "${BLACKBOARD}/.index.XXXXXX"' "$ROOT/scripts/sync-index.sh" || true)" "1"
+assert_contains "watcher.sh 临时名走 mktemp 独占创建" \
+  "$(grep -cF 'mktemp "${BLACKBOARD}/.watcher-state.XXXXXX"' "$ROOT/scripts/watcher.sh" || true)" "1"
+assert_eq "四个既有脚本的代码位不含 .tmp.\$\$ 可预测临时名（注释里提旧写法不算）" \
+  "$({ grep -h '\.tmp\.\$\$' "$ROOT"/scripts/{consume,produce,sync-index,watcher}.sh 2>/dev/null | grep -vc '^[[:space:]]*#'; } | tr -d '[:space:]')" "0"
+assert_contains "sync-index.sh 的 mv 失败分支用 if ! cmd（set -e 下可达）" \
+  "$(grep -c 'if ! mv -f' "$ROOT/scripts/sync-index.sh" || true)" "1"
 # 快照断言（**不是** §四 的永久定律，只是本 task 落地当天的形状）：scripts/ 下除既有 4 个脚本外，
 # 只多了 relay 的 3 个新文件；用 ls -A 是为了连 dotfile（备份/临时文件）一起抓住。
 # 将来正当新增脚本时，在这串常量里补上文件名即可 —— 换这行不违反 §四.1，也不涉及基线值豁免流程。

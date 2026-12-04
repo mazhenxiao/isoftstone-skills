@@ -229,8 +229,12 @@ scan_earliest() {
             }
         }
         if (best) {
+            // 输出是 tab 分隔的单行，所以字段值里的 tab/CR/LF 必须先剔掉：
+            // 否则对端在任意一个字段（timestamp/summaryFile/topic 名…）里塞一个 \t，
+            // 下面 read 的字段就会整体位移一位（injection-audit B-P2-4，B-P1-1 的前置放大器）。
+            const flat = (v) => String(v).replace(/[\t\r\n]+/g, "");
             console.log([best.file, best.topic, best.id, best.token, best.source,
-                best.timestamp, best.summaryFile, best.staleDays].join("\t"));
+                best.timestamp, best.summaryFile, best.staleDays].map(flat).join("\t"));
         }
     ' "$@"
 }
@@ -253,11 +257,20 @@ while [[ "$consume_count" -lt "$LIMIT" ]]; do
     mkdir -p "${TOPICS_DIR}/${TOPIC}/done" "${TOPICS_DIR}/${TOPIC}/failed"
 
     # 读摘要；缺失/不可读 → 抢占式归档 failed/，输出说明（不中断 drain 其余消息）
+    # summaryFile 是对端写进消息 JSON 的任意字符串：绝对路径或任何 "../" 穿越形状一律不读，
+    # 直接落进下面的"摘要不可用"分支归档 failed/（injection-audit B-P1-1 越界读）。
+    # 合法相对名也在黑板目录内取（cd + 相对名），路径不越过黑板根。
     SUMMARY_CONTENT=""
     SUMMARY_OK=0
-    if [[ -f "$SUMMARY_PATH" ]] && SUMMARY_CONTENT="$(cat "$SUMMARY_PATH")"; then
-        SUMMARY_OK=1
-    fi
+    case "$SUMMARY_FILE" in
+        "" | /* | .* | .. | ../* | */.. | */../*)
+            ;;
+        *)
+            if [[ -f "$SUMMARY_PATH" ]] && SUMMARY_CONTENT="$(cd "$BLACKBOARD" 2>/dev/null && cat "$SUMMARY_FILE")"; then
+                SUMMARY_OK=1
+            fi
+            ;;
+    esac
 
     if [[ "$SUMMARY_OK" -eq 0 ]]; then
         # mv 原子性：并发时唯一赢家归档成功，输家静默跳过
