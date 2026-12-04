@@ -227,4 +227,156 @@ assert_eq "post ∥ join seq 连续无重复（未被 rename 式覆盖）" "$(no
 assert_eq "post ∥ join 撞号后日志区无空文件" "$(node -e 'const fs=require("fs"),d=process.argv[1];console.log(fs.readdirSync(d).filter(f=>fs.statSync(d+"/"+f).size===0).length)' "$BB/relay/report/log")" "0"
 rm -rf "$probe_dir"
 assert_no_file "探针临时目录已清理" "$probe_dir"
+# ---- Task 4: approve / reject / phase / stop 与 status / log 视图 ----
+# 守卫顺序在此定型（§九 公共写入口）：条目存在 → 非终态 → 持柄 → 动词专属。
+# 终态豁免清单只有两条：ack 与 phase exited（读到码 3 后要推水位、标 exited）。
+_part() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.participants;const p=j[process.argv[2]]||{};console.log([p.phase,p.waiterPid,p.lastSeenSeq].join("|"))' "$BB/relay.json" "$1"; }
+_set_pid() { node -e 'const fs=require("fs"),f=process.argv[1],j=JSON.parse(fs.readFileSync(f,"utf8"));j.relays.report.participants[process.argv[2]].waiterPid=Number(process.argv[3]);fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$BB/relay.json" "$1" "$2"; }
+# approve：§六 verifying 的两个出口之一，round 不涨（时序图里只有交柄计轮次）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "先交柄" >/dev/null
+relay oc post "做完了" --submit >/dev/null # seq4 → verifying, turn=claude
+out="$(relay claude approve)"; assert_contains "终验通过" "$out" "STATUS=approved"
+assert_contains "approve 回报 seq" "$out" "APPROVED=5"
+assert_eq "approve 记录 = 统一 9 键" "$(_log_keys "$BB/relay/report/log/000000005.json")" "actor,at,from,kind,round,seq,text,to,to_status"
+assert_eq "approve 记录取值（to/text 空、round 不涨）" "$(_log_vals "$BB/relay/report/log/000000005.json")" "||verifying|approved|2|||"
+assert_eq "approve 后投影跟住日志" "$(node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report;console.log([j.status,j.turn,j.seq,j.round].join("|"))' "$BB/relay.json")" "approved|claude|5|2"
+assert_no_file "approve 释放锁" "$BB/relay/report/.lock"
+assert_contains "终态后拒 post" "$(relay oc post "复活")" "ERR=terminal"
+assert_contains "终态后拒 approve" "$(relay claude approve)" "ERR=terminal"
+assert_contains "终态后拒 reject" "$(relay claude reject "x")" "ERR=terminal"
+assert_contains "终态后拒 phase working" "$(relay oc phase working)" "ERR=terminal"
+assert_contains "终态下 phase exited 仍放行（豁免 1）" "$(relay oc phase exited)" "PHASE=exited"
+assert_contains "终态下 ack 仍放行（豁免 2）" "$(relay oc ack)" "ACKED=6"
+assert_eq "两条豁免合计只多一条痕（exited 写痕、ack 不写）" "$(_log_count)" "6"
+# approve 的前置条件：非持柄 → not_your_turn；持柄但没进终验 → not_verifying
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+out="$(relay oc approve 2>"$BB/ap.err")"
+assert_contains "非持柄方 approve 被拒" "$out" "ERR=not_your_turn"
+assert_eq "approve 被拒不写 stderr" "$(wc -c <"$BB/ap.err" | tr -d ' ')" "0"
+assert_eq "approve 被拒零新增" "$(_log_count)" "2"
+assert_contains "持柄但未进终验 → not_verifying" "$(relay claude approve)" "ERR=not_verifying"
+assert_eq "not_verifying 同样零新增" "$(_log_count)" "2"
+# reject：打回 + 交柄，缺省收件人 = 上一次 submit 的人；verifying 态只有两个出口
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "先交柄" >/dev/null
+relay oc post "做完了" --submit >/dev/null # seq4 → verifying, turn=claude
+out="$(relay claude post "绕过终验" --to oc 2>"$BB/vr.err")"; rc=$?
+assert_contains "verifying 下 post 被拒" "$out" "ERR=verifying_use_reject"
+assert_eq "verifying 下 post 退出码 1" "$rc" "1"
+assert_eq "verifying 下 post 零流痕" "$(_log_count)" "4"
+assert_eq "verifying 下 post 不改 status" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.status)' "$BB/relay.json")" "verifying"
+assert_eq "verifying 下 post 不写 stderr" "$(wc -c <"$BB/vr.err" | tr -d ' ')" "0"
+assert_contains "reject --to 非参与方被拒" "$(relay claude reject "乱投" --to nobody)" "ERR=no_such_participant:nobody"
+assert_eq "reject 被拒不多写痕" "$(_log_count)" "4"
+out="$(relay claude reject "kw 未 encode")"
+assert_contains "reject 回报 seq" "$out" "REJECTED=5"
+assert_contains "reject 交柄回打回方" "$out" "TURN=oc"
+assert_contains "reject 回到 handoff" "$out" "STATUS=handoff"
+assert_eq "reject 记录取值（kind=reject 带正文）" "$(_log_vals "$BB/relay/report/log/000000005.json")" "oc|kw 未 encode|verifying|handoff|2|||"
+assert_contains "reject 后被打回方该动手" "$(relay oc check)" "PENDING=1 REASON=new_msg"
+assert_contains "reject 后终验方自己不动手" "$(relay claude check)" "PENDING=0 REASON=not_my_turn"
+assert_eq "reject 不涨轮次" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.round)' "$BB/relay.json")" "2"
+# 单人接力不是 v1 目标：1 方时 --submit 给专门码，且必须排在 self_delivery 之前才可达
+setup_bb; relay claude join >/dev/null
+before="$(cat "$BB/relay.json")"
+out="$(relay claude post "只有我一个" --submit)"; rc=$?
+assert_contains "单方 submit 报 solo_relay" "$out" "ERR=solo_relay"
+assert_eq "solo_relay 退出码 1" "$rc" "1"
+assert_eq "solo_relay 零流痕" "$(_log_count)" "1"
+assert_eq "solo_relay 不改投影" "$(cat "$BB/relay.json")" "$before"
+# phase：只改自己的 phase，不动 turn/status/round，也不许推进水位
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+out="$(relay oc phase working)"; assert_contains "phase 回报新阶段" "$out" "PHASE=working"
+assert_contains "phase 痕 seq 进位" "$out" "SEQ=3"
+assert_eq "phase 记录取值（to=自己、text=阶段名、不改 status）" "$(_log_vals "$BB/relay/report/log/000000003.json")" "oc|working|running|running|0|||"
+assert_contains "phase 写入投影" "$(_part oc)" "working|"
+assert_contains "phase 不动别人的水位" "$(relay claude check)" "MY_SEQ=1"
+assert_eq "phase 不涨轮次" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.round)' "$BB/relay.json")" "0"
+assert_contains "未 join 的平台不能 phase" "$(relay qoder phase working)" "ERR=no_such_participant:qoder"
+assert_eq "phase 被拒零新增" "$(_log_count)" "3"
+out="$(relay oc phase nope 2>"$BB/ph.err")"; rc=$?
+assert_eq "非法阶段值退出码 2" "$rc" "2"
+assert_contains "非法阶段值报错点名枚举" "$(cat "$BB/ph.err")" "idle|working|waiting|done|exited"
+assert_eq "非法阶段值零新增" "$(_log_count)" "3"
+# 关键：phase 写痕但**绝不隐含 ack**——否则自己这条痕把水位顶过去，未读的留言就此遮蔽（Task 3 的死链同型）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+relay oc phase working >/dev/null
+assert_contains "phase 隐含 ack 会遮蔽留言（禁止）" "$(relay oc check)" "PENDING=1 REASON=new_msg"
+assert_contains "phase 后水位仍是 join 时的旧值" "$(relay oc check)" "MY_SEQ=2"
+# stop：杀自己的 waiter + 一条 timeout 痕转 blocked（§九 超时出口，裁定不补 blocked 痕）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "等对方" >/dev/null # turn=oc，claude 不再持柄
+sleep 30 &
+fake_pid=$!
+_set_pid oc "$fake_pid"
+out="$(relay oc stop "对端无响应")"
+assert_contains "急停转 blocked" "$out" "STATUS=blocked"
+assert_contains "stop 回报平台" "$out" "STOPPED=oc"
+assert_eq "stop 只写一条痕（kind=timeout）" "$(_log_vals "$BB/relay/report/log/000000004.json")" "oc|对端无响应|handoff|blocked|1|||"
+assert_eq "stop 真的杀掉了 waiterPid" "$(kill -0 "$fake_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+wait "$fake_pid" 2>/dev/null
+assert_contains "blocked 后拒 post" "$(relay claude post "x")" "ERR=terminal"
+assert_contains "blocked 后拒 phase working" "$(relay claude phase working)" "ERR=terminal"
+assert_contains "blocked 后 phase exited 仍放行" "$(relay claude phase exited)" "PHASE=exited"
+assert_contains "已终态时 stop 也被拒" "$(relay oc stop "再停一次")" "ERR=terminal"
+assert_eq "stop 被拒不再写痕" "$(_log_count)" "5"
+# stop 是各方自杀式出口，不要求持柄（等不到对端的那位恰恰没有柄），正文可省
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "等对方" >/dev/null # turn=oc
+out="$(relay claude stop)"; assert_contains "非持柄方也能 stop" "$out" "STOPPED=claude"
+assert_eq "缺省正文时痕 text 为空" "$(_log_vals "$BB/relay/report/log/000000004.json")" "claude||handoff|blocked|1|||"
+assert_contains "stop 后对方看得到终态" "$(relay oc check)" "REASON=terminal"
+assert_contains "stop 后 check 里状态也是 blocked" "$(relay oc check)" "STATUS=blocked"
+# status 视图（§七 样例）：只读、多行、持柄方那行带 ★
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "需 GET /api/list?kw=" >/dev/null
+relay oc phase working >/dev/null
+view="$(relay claude status)"
+assert_contains "视图首行点名任务" "$view" "自动任务 report"
+assert_contains "视图含参与计数" "$view" "参与 2 方"
+assert_contains "视图含状态" "$view" "状态 handoff"
+assert_contains "视图含轮次" "$view" "轮次 1/12"
+assert_contains "视图标持柄方" "$view" "★"
+assert_eq "★ 只标在持柄方那行" "$(printf '%s\n' "$view" | grep -c "★")" "1"
+assert_contains "视图列出 owner 行" "$view" "claude  owner"
+assert_contains "视图列出 peer 行" "$view" "oc      peer"
+assert_contains "视图带各方水位" "$view" "已读到 #2"
+assert_contains "视图末行是最后流痕" "$view" "最后流痕  #4 oc → oc | phase | working"
+assert_eq "视图共 4 行（首行 + 两方 + 最后流痕）" "$(printf '%s\n' "$view" | wc -l | tr -d ' ')" "4"
+before="$(cat "$BB/relay.json")"
+relay claude status >/dev/null 2>"$BB/st.err"
+assert_eq "status 不改投影" "$(cat "$BB/relay.json")" "$before"
+assert_eq "status 不写 stderr" "$(wc -c <"$BB/st.err" | tr -d ' ')" "0"
+assert_no_file "status 不建锁" "$BB/relay/report/.lock"
+# 无条目 / 多方 / 无终验方 的视图形状（读侧只降级不报错）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null; relay qoder join >/dev/null
+assert_contains "三方视图计数如实" "$(relay claude status)" "参与 3 方"
+setup_bb
+out="$(relay claude status 2>"$BB/st2.err")"; rc=$?
+assert_eq "无条目时 status 退出码 0" "$rc" "0"
+assert_contains "无条目时如实说明" "$out" "无条目"
+assert_no_file "无条目时 status 不建 relay 目录" "$BB/relay"
+assert_no_file "无条目时 status 不建投影" "$BB/relay.json"
+assert_eq "无条目时 status 不写 stderr" "$(wc -c <"$BB/st2.err" | tr -d ' ')" "0"
+# log 视图：倒序 + 缺省上限 + --all
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "需 GET /api/list?kw=" >/dev/null
+relay oc phase working >/dev/null
+lg="$(relay claude log)"
+assert_contains "log 头部报总数" "$lg" "共 4 条"
+assert_eq "log 倒序首条是最新" "$(printf '%s\n' "$lg" | sed -n '2p')" "4 oc → oc | phase | working"
+assert_eq "log 末条是最旧的 join" "$(printf '%s\n' "$lg" | tail -1 | sed 's/[[:space:]]*$//')" "1 claude → claude | join |"
+assert_eq "log 2 只出两条正文" "$(relay claude log 2 | tail -n +2 | wc -l | tr -d ' ')" "2"
+assert_contains "log 2 的头部说明上限" "$(relay claude log 2)" "显示 2 条"
+assert_eq "log --all 出全部四条" "$(relay claude log --all | tail -n +2 | wc -l | tr -d ' ')" "4"
+out="$(relay claude log 0 2>"$BB/lg.err")"; rc=$?
+assert_eq "log 0 参数错误退出码 2" "$rc" "2"
+assert_contains "log 0 报错点名参数" "$(cat "$BB/lg.err")" "log 条数需正整数"
+assert_eq "log 0 不打印视图" "$(wc -l <"$BB/lg.err" | tr -d ' ')" "1"
+setup_bb
+out="$(relay claude log)"; assert_contains "无日志时 log 也出头部" "$out" "共 0 条"
+assert_eq "无日志时 log 退出码 0" "$(relay claude log >/dev/null; echo $?)" "0"
+assert_no_file "log 不建 relay 目录" "$BB/relay"
 done_testing

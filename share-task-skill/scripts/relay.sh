@@ -30,7 +30,7 @@ usage() {
   blackboard  黑板根目录（绝对路径，需已存在）
   token       任务口令（如 report）
   platform    本平台标识（claude / oc / qodercli …），即调用方自己
-  subcommand  动作；当前支持 join / post / submit / check / ack
+  subcommand  动作；支持 join / post / submit / check / ack / approve / reject / phase / stop / status / log
   args        join: [--verifier <platform>] [--max-rounds <n>]
               post:  <正文> [--to <platform>] [--submit]；正文以 -- 开头时写成 post -- "<正文>"
               submit: <正文>（= post --submit 的别名；收件人恒为 verifier，给 --to 只会 WARN 后忽略，
@@ -39,6 +39,13 @@ usage() {
                      Task 5 的 waiter 复用它，不得另写一份判据
               ack:   无参数。把 participants.<platform>.lastSeenSeq 推到日志当前 maxSeq；
                      不写流痕（§五 8 种 kind 里没有 ack），但它是投影的读-改-写 → 与 join/post 同锁
+              approve: 无参数。终验通过 → status=approved（终态）
+              reject:  <理由> [--to <platform>]。终验打回 → status=handoff、turn=<打回对象>；
+                       缺省打回给"最近一次把柄交给我的人"（倒扫日志得出，投影里没有这个字段）
+              phase:   <idle|working|waiting|done|exited>。只改自己的阶段；写一条痕但**不推水位**
+              stop:    [理由]。杀自己的 waiterPid + 一条 kind=timeout 痕把任务转 blocked
+              status:  无参数。§七 多行状态视图，纯只读（不加锁、不建目录、不写盘）
+              log:     [N|--all]。倒序流痕视图，缺省 20 条，纯只读
 
 成功输出（单行 KEY=VALUE）:
   join   JOINED=<platform> SEQ=<n> PARTICIPANTS=<count> TURN=<持柄方> STATUS=<status>
@@ -54,13 +61,25 @@ usage() {
          条目不存在或投影读不出/损坏 → PENDING=0 REASON=missing 且退出码仍为 0：读侧只降级、
          永不重建投影；损坏（非缺失）时另往 stderr 打一行 WARN=projection_unreadable。
          日志区整体读不出同样折成 missing + WARN=log_unreadable，但终态优先（waiter 靠 terminal 退出）
-  ack    ACKED=<seq> 推进后的水位（只前进不回退）；终态下仍允许（读到码 3 后要推水位再标 exited）
+  ack     ACKED=<seq> 推进后的水位（只前进不回退）；终态下仍允许（读到码 3 后要推水位再标 exited）
+  approve APPROVED=<seq> STATUS=approved
+  reject  REJECTED=<seq> TURN=<打回对象> STATUS=handoff
+  phase   PHASE=<阶段> SEQ=<痕号>（exited 记 kind=exit，其余记 kind=phase）
+  stop    STOPPED=<platform> STATUS=blocked
+  status  多行（非 KEY=VALUE）：首行"自动任务 <token>  |  参与 N 方  |  状态 X  |  轮次 r/max"，
+          中间每方一行"  <platform>  <role>  <phase>[ ★] 已读到 #<n>"（★ 标当前持柄方），
+          末行"最后流痕  #<seq> <actor> → <to> | <kind> | <text>"；无条目时单行"…  |  无条目…"且退出码 0
+  log     首行"流痕 <token>  共 <N> 条  显示 <M> 条"，其后倒序每行"<seq> <actor> → <to> | <kind> | <text>"
 被拒时首行 ERR=<code>（退出码 1，日志与投影零新增；按守卫顺序排列）:
   no_entry 条目不存在            terminal 已 approved/blocked（闸 5）
   not_your_turn 调用方不持柄（闸 1 写侧，含投影缺 turn 的 fail-closed）
   self_delivery 收件人 = 自己（含 --submit 且 verifier 就是自己；永不交柄给自己）
   no_peer  除自己外没有参与方（叫对方先 join）    to_required 参与方 ≥3 必须显式 --to
-  no_such_participant:<p> 收件人不是参与方（ack 复用此码表示"你还没 join"，它不会静默建参与者）
+  no_such_participant:<p> 收件人不是参与方（ack/phase/stop 复用此码表示"你还没 join"，它不会静默建参与者）
+  verifying_use_reject status=verifying 下 post：终验阶段只有 approve/reject 两个出口
+  not_verifier  调用方不是终验方         not_verifying 还没进 verifying（没人 submit）
+  no_recipient  投影里找不到打回对象（手工损坏才会出现，reject 不猜收件人）
+  solo_relay    参与方 <2 就 --submit：单人接力是 v1 非目标，请 --stop 收尾
 
 示例:
   relay.sh /path/to/blackboard report claude join
@@ -195,7 +214,7 @@ trap 'release_lock; exit 143' TERM
 # 新增写入动词时务必在此登记。
 needs_lock() {
   case "$1" in
-    join | post | submit | ack) return 0 ;;
+    join | post | submit | ack | approve | reject | phase | stop) return 0 ;;
     *) return 1 ;;
   esac
 }

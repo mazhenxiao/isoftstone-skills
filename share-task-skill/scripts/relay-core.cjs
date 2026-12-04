@@ -132,6 +132,51 @@ function readProjectionForRead() {
   return { proj: proj, degraded: false };
 }
 
+// §九 守卫顺序的公共入口（Task 4 定型：后续 task 只往里加闸，不得调换顺序）：
+//   条目存在 → 非终态（allowTerminal 豁免）→ 持柄（requireTurn）→ 动词专属校验（verifier/round/指纹）
+// 任一不过时已经写好 ERR= 行，调用方直接 return，所以拒绝路径必然零流痕、零投影改动。
+function guardWrite(entry, requireTurn, allowTerminal) {
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    rejectWith("no_entry"); // 连 TURN/STATUS 都无从回显
+    return false;
+  }
+  if (!allowTerminal && own(TERMINAL_STATUS, entry.status)) {
+    rejectWith("terminal", entry); // 闸 5：擦完又被写回来 = 约束 3 被反向击穿
+    return false;
+  }
+  // 第三道闸必须用原始 turn 判定，且排在 normalizeEntry 之前（§十三 item 6 的手工损坏投影正是
+  // "丢了 turn 的条目"这种输入）。缺 turn 一律 fail-closed：没人持柄 = 谁都不能写。
+  // normalizeEntry 现已不给 turn 兜底（join 侧同样关掉了这个重铸口），但这条校验的位置不能动：
+  // 一旦挪到兜底之后，将来任何人再往兜底里加回 turn 默认值，这道闸就会对所有平台失效。
+  if (requireTurn && entry.turn !== platform) {
+    rejectWith("not_your_turn", entry); // 闸 1 写侧：非持柄方留言会把 turn 覆盖掉，正在干活那位的留言就丢了
+    return false;
+  }
+  return true;
+}
+
+// 投影里"我自己"那条参与记录：缺失时按 join 同款形状兜底（写侧守卫已确认调用方是参与方或持柄方）
+function ensureSelf(entry) {
+  if (!entry.participants || typeof entry.participants !== "object") entry.participants = {};
+  let me = entry.participants[platform];
+  if (!me || typeof me !== "object") {
+    me = { role: entry.owner === platform ? "owner" : "peer", joinedAt: at, waiterPid: null };
+    entry.participants[platform] = me;
+  }
+  return me;
+}
+
+// 单条流痕的软读（status/log/区间扫描共用）：读不出或形状不对一律返回 null，不抛。
+function readRecord(seq) {
+  let rec;
+  try {
+    rec = JSON.parse(fs.readFileSync(P.join(logDir, pad9(seq) + ".json"), "utf8"));
+  } catch (e) {
+    return null;
+  }
+  return rec && typeof rec === "object" && !Array.isArray(rec) ? rec : null;
+}
+
 function writeProjection(proj) {
   // 写投影同样必须持锁（§九）。ack 是"只写投影、不写流痕"的动词，appendLog 的断言拦不到它，
   // needs_lock 一旦漏登记，这里响亮失败而不是静默撕掉持锁者刚写进去的参与者。
@@ -179,13 +224,8 @@ function tailFromLog() {
   const probe = maxLogSeq(true);
   const tail = { max: probe > 0 ? probe : 0, kind: "", to: "", unreadable: probe < 0 };
   if (probe <= 0) return tail;
-  let rec;
-  try {
-    rec = JSON.parse(fs.readFileSync(P.join(logDir, pad9(probe) + ".json"), "utf8"));
-  } catch (e) {
-    return tail;
-  }
-  if (rec && typeof rec === "object" && !Array.isArray(rec)) {
+  const rec = readRecord(probe);
+  if (rec) {
     if (typeof rec.kind === "string") tail.kind = rec.kind;
     if (typeof rec.to === "string") tail.to = rec.to;
   }
@@ -199,13 +239,8 @@ function tailFromLog() {
 // 单条记录读不出/JSON 坏了 → 跳过而不是崩：脏尾文件不得吞掉区间里未读的留言。
 function pendingInWindow(mySeq, max, who) {
   for (let seq = max; seq > mySeq; seq--) {
-    let rec;
-    try {
-      rec = JSON.parse(fs.readFileSync(P.join(logDir, pad9(seq) + ".json"), "utf8"));
-    } catch (e) {
-      continue;
-    }
-    if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+    const rec = readRecord(seq);
+    if (!rec) continue;
     if (rec.kind === "reject") return true; // reject 不要求 to==我：被打回的就是持柄方
     if (rec.kind === "msg" && rec.to === who) return true;
   }
@@ -355,25 +390,15 @@ function doPost(forceSubmit) {
   const proj = readProjection();
   let entry = proj.relays[token];
 
-  // 守卫顺序（§九，Task 4 沿用，不得调换）：条目存在 → status 非终态 → platform == turn → 动词专属
-  // 任一不过都在写日志与写投影之前 return，因此拒绝路径必然零新增
-  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
-    rejectWith("no_entry"); // 连 TURN/STATUS 都无从回显
-    return;
-  }
-  if (own(TERMINAL_STATUS, entry.status)) {
-    rejectWith("terminal", entry); // 闸 5：擦完又被写回来 = 约束 3 被反向击穿
-    return;
-  }
-  // 第三道闸必须用原始 turn 判定，且排在 normalizeEntry 之前（§十三 item 6 的手工损坏投影正是
-  // "丢了 turn 的条目"这种输入）。缺 turn 一律 fail-closed：没人持柄 = 谁都不能写。
-  // normalizeEntry 现已不给 turn 兜底（join 侧同样关掉了这个重铸口），但这条校验的位置不能动：
-  // 一旦挪到兜底之后，将来任何人再往兜底里加回 turn 默认值，这道闸就会对所有平台失效。
-  if (entry.turn !== platform) {
-    rejectWith("not_your_turn", entry); // 闸 1 写侧：非持柄方留言会把 turn 覆盖掉，正在干活那位的留言就丢了
-    return;
-  }
+  // 守卫顺序见 guardWrite（§九 公共入口）：条目存在 → 非终态 → 持柄 → 动词专属
+  if (!guardWrite(entry, true)) return;
   normalizeEntry(entry); // 守卫都过了，其余残缺字段才按 join 同款兜底
+  // verifying 态没有 post 这条路（§六 只给 approve/reject 两个出口）。不做"隐式把 msg 记成
+  // reject"的转写：一个动词两种语义会同时分裂 §五 的 kind 表和 Task 5 的 ping-pong 指纹输入。
+  if (entry.status === "verifying") {
+    rejectWith("verifying_use_reject", entry);
+    return;
+  }
 
   let to;
   if (submit) {
@@ -402,6 +427,10 @@ function doPost(forceSubmit) {
   // 闸 1 在本文件里是无例外不变式：任何路径都不把柄交给自己，含 --submit 落到 verifier==自己。
   // §十五 发起方默认兼任终验方，放行它等于允许"自问自答 + 隐含 ack"：turn 仍是自己、水位又追平
   // maxSeq，§六 判据永不命中，只能等超时计数攒满才收敛。终验方已持柄时该 approve/reject，不该 submit。
+  if (submit && Object.keys(entry.participants).length < 2) {
+    rejectWith("solo_relay", entry, Object.keys(entry.participants).length); // 单人接力是 v1 非目标
+    return;
+  }
   if (to === platform) {
     rejectWith("self_delivery", entry);
     return;
@@ -429,11 +458,7 @@ function doPost(forceSubmit) {
 
   entry.status = toStatus;
   entry.turn = to;
-  let me = entry.participants[platform];
-  if (!me || typeof me !== "object") {
-    me = { role: entry.owner === platform ? "owner" : "peer", joinedAt: at, waiterPid: null };
-    entry.participants[platform] = me; // 残缺投影兜底：turn 指着我却没登记，也不能因此崩在半路
-  }
+  const me = ensureSelf(entry); // 残缺投影兜底：turn 指着我却没登记，也不能因此崩在半路
   me.phase = "waiting"; // 交了柄就是等对方，不再是我在干活
   me.lastSeenSeq = seq; // §六：--post 隐含一次 ack，否则同一留言被反复开工（接力版死循环最常见形态）
   me.updatedAt = at;
@@ -553,6 +578,230 @@ function doAck() {
   process.stdout.write("ACKED=" + me.lastSeenSeq + "\n");
 }
 
+// ---- approve / reject：§六 verifying 的两个出口（只允许终验方在持柄时使用）----
+// 两条都不涨 round：§六 时序图里轮次按"一次交柄"计，approve 是收尾、reject 只是把柄还给
+// 上一次 submit 的一方，都不算新的一轮（reject 后对方再 submit 才 +1）。
+function doApprove() {
+  if (rest.length) die("approve 不接受参数：approve（终验通过）: " + rest.join(" "), 2);
+  const proj = readProjection();
+  const entry = proj.relays[token];
+  if (!guardWrite(entry, true)) return;
+  if (entry.verifier !== platform) {
+    rejectWith("not_verifier", entry);
+    return;
+  }
+  if (entry.status !== "verifying") {
+    rejectWith("not_verifying", entry); // 还没人 submit，验什么
+    return;
+  }
+  const seq = appendLog({
+    seq: 0, at: at, actor: platform, kind: "approve", to: "", // §五：approve 的 to 是空串
+    round: entry.round, from: entry.status, to_status: "approved", text: ""
+  });
+  entry.status = "approved";
+  entry.seq = maxLogSeq();
+  entry.updatedAt = at;
+  const me = ensureSelf(entry);
+  me.lastSeenSeq = seq; // 与 post 同口径：自己刚写的痕算已读，不遮蔽别人更早的留言
+  me.updatedAt = at;
+  writeProjection(proj);
+  process.stdout.write("APPROVED=" + seq + " STATUS=approved\n");
+}
+
+// 打回对象缺省 = 最近一次把柄交给我的人（倒扫日志，日志才是真相，投影里没有这个字段）
+function lastSubmitter(max) {
+  for (let seq = max; seq >= 1; seq--) {
+    const rec = readRecord(seq);
+    if (rec && rec.kind === "msg" && rec.to === platform) return rec.actor || "";
+  }
+  return "";
+}
+
+function doReject() {
+  let toArg = "";
+  let text = null;
+  for (let i = 0; i < rest.length; i++) {
+    const flag = rest[i];
+    if (flag === "--to") {
+      i += 1;
+      toArg = rest[i] || "";
+      if (!toArg) die("--to 需要平台标识", 2);
+    } else if (flag === "--") {
+      if (text !== null) die("reject 只接受一条理由，重复指定了 --", 2);
+      i += 1;
+      if (i >= rest.length || !rest[i]) die("-- 之后需要非空理由正文", 2);
+      text = rest[i];
+      i = rest.length;
+    } else if (text === null && flag.indexOf("--") !== 0) {
+      text = flag;
+    } else {
+      die("reject 不接受参数: " + flag + "（理由请作为第一个位置参数）", 2);
+    }
+  }
+  if (text === null) die("reject 需要打回理由：reject \"…\" [--to <platform>]", 2);
+  const proj = readProjection();
+  const entry = proj.relays[token];
+  if (!guardWrite(entry, true)) return;
+  if (entry.verifier !== platform) {
+    rejectWith("not_verifier", entry);
+    return;
+  }
+  if (entry.status !== "verifying") {
+    rejectWith("not_verifying", entry);
+    return;
+  }
+  const to = toArg || lastSubmitter(maxLogSeq());
+  if (!to) {
+    rejectWith("no_recipient", entry); // 只有手工损坏/从未 submit 的投影能到这里：宁可拒，不猜收件人
+    return;
+  }
+  if (to === platform) {
+    rejectWith("self_delivery", entry); // 打给自己 = 终验方原地踏步，§六 没有这条边
+    return;
+  }
+  if (!own(entry.participants || {}, to)) {
+    rejectWith("no_such_participant:" + to, entry);
+    return;
+  }
+  const seq = appendLog({
+    seq: 0, at: at, actor: platform, kind: "reject", to: to,
+    round: entry.round, from: entry.status, to_status: "handoff", text: text
+  });
+  entry.status = "handoff";
+  entry.turn = to;
+  entry.seq = maxLogSeq();
+  entry.updatedAt = at;
+  const me = ensureSelf(entry);
+  me.phase = "waiting";
+  me.lastSeenSeq = seq;
+  me.updatedAt = at;
+  writeProjection(proj);
+  process.stdout.write("REJECTED=" + seq + " TURN=" + to + " STATUS=handoff\n");
+}
+
+// ---- phase：自己的阶段快照（§八 码 3 之后各方靠它标 exited，owner 据此 --confirm-exited）----
+// 关键：phase 写了痕但**绝不推进水位**。自己的痕若算"已读"，水位就被自己顶过去，
+// 别人更早发给我的留言就此被遮蔽 —— 与 Task 3 修掉的死链同型，只是触发者换成自己。
+const SELF_PHASES = { idle: 1, working: 1, waiting: 1, done: 1, exited: 1 };
+function doPhase() {
+  if (rest.length !== 1 || !own(SELF_PHASES, rest[0] || "")) {
+    die("phase 需要一个阶段值（idle|working|waiting|done|exited）: " + rest.join(" "), 2);
+  }
+  const want = rest[0];
+  const proj = readProjection();
+  const entry = proj.relays[token];
+  if (!guardWrite(entry, false, want === "exited")) return; // 终态豁免只给 exited
+  const ps = entry.participants && typeof entry.participants === "object" ? entry.participants : {};
+  if (!own(ps, platform) || !ps[platform] || typeof ps[platform] !== "object") {
+    rejectWith("no_such_participant:" + platform, entry); // 参与者只能由 join 登记，phase 不建人
+    return;
+  }
+  const seq = appendLog({
+    seq: 0, at: at, actor: platform, kind: want === "exited" ? "exit" : "phase", to: platform,
+    round: entry.round, from: entry.status, to_status: entry.status, text: want
+  });
+  ps[platform].phase = want;
+  ps[platform].updatedAt = at;
+  entry.seq = maxLogSeq();
+  entry.updatedAt = at;
+  writeProjection(proj);
+  process.stdout.write("PHASE=" + want + " SEQ=" + seq + "\n");
+}
+
+// ---- stop：§九 的超时出口。杀自己的 waiter + 一条 timeout 痕把任务转 blocked ----
+// 不要求持柄：攒满超时、需要急停的那一方恰恰是等不到对端的非持柄方。
+// 痕形裁定（台账）：单条 kind=timeout + to_status=blocked，不再补写 kind=blocked ——
+// kind=blocked 留给 §九 的闸触发（max_rounds / ping_pong），两条路径的痕不同，rebuild 靠 to_status 复原。
+function doStop() {
+  const reason = rest.join(" ");
+  const proj = readProjection();
+  const entry = proj.relays[token];
+  if (!guardWrite(entry, false)) return;
+  const ps = entry.participants && typeof entry.participants === "object" ? entry.participants : {};
+  if (!own(ps, platform) || !ps[platform] || typeof ps[platform] !== "object") {
+    rejectWith("no_such_participant:" + platform, entry);
+    return;
+  }
+  // 先杀 waiter 再落痕：反过来的话被杀方可能在这条痕落盘前又跑完一轮、把痕序搅乱
+  const pid = ps[platform].waiterPid;
+  if (typeof pid === "number" && pid > 0 && pid !== process.pid) {
+    try {
+      process.kill(pid, "SIGTERM");
+    } catch (e) {
+      // ESRCH（已经没了）/EPERM（换了主人）都不影响"标 blocked"这个结论，痕照写
+    }
+    ps[platform].waiterPid = null; // 投影如实反映：本方 waiter 已停
+  }
+  const seq = appendLog({
+    seq: 0, at: at, actor: platform, kind: "timeout", to: platform,
+    round: entry.round, from: entry.status, to_status: "blocked", text: reason
+  });
+  entry.status = "blocked";
+  entry.seq = maxLogSeq();
+  entry.updatedAt = at;
+  ps[platform].updatedAt = at;
+  writeProjection(proj);
+  process.stdout.write("STOPPED=" + platform + " STATUS=blocked\n");
+}
+
+// ---- status / log：§七 的只读视图（不加锁、不建目录、不写盘，与 check 同侧）----
+const padEnd = (v, n) => {
+  const str = String(v);
+  return str.length >= n ? str : str + " ".repeat(n - str.length);
+};
+const trimEnd = (v) => String(v).replace(/[ \t]+$/, ""); // 正文为空的痕（join）不留行尾空格
+function doStatus() {
+  if (rest.length) die("status 不接受参数：status（只读状态视图）: " + rest.join(" "), 2);
+  const read = readProjectionForRead();
+  const entry = read.proj ? read.proj.relays[token] : null;
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    process.stdout.write("自动任务 " + token + "  |  无条目（未发起或已 wipe）\n");
+    return;
+  }
+  const ps = entry.participants && typeof entry.participants === "object" ? entry.participants : {};
+  const names = Object.keys(ps);
+  const lines = ["自动任务 " + token + "  |  参与 " + names.length + " 方  |  状态 " + (entry.status || "-") +
+    "  |  轮次 " + (typeof entry.round === "number" ? entry.round : 0) +
+    "/" + (typeof entry.maxRounds === "number" ? entry.maxRounds : DEFAULT_MAX_ROUNDS)];
+  for (const name of names) {
+    const rec = ps[name] && typeof ps[name] === "object" ? ps[name] : {};
+    const label = (rec.phase || "-") + (entry.turn === name ? " ★" : ""); // ★ = 当前持柄方
+    lines.push("  " + padEnd(name, 7) + " " + padEnd(rec.role || "-", 6) + " " + padEnd(label, 8) +
+      " 已读到 #" + (typeof rec.lastSeenSeq === "number" ? rec.lastSeenSeq : 0));
+  }
+  const probe = maxLogSeq(true);
+  const tail = probe > 0 ? readRecord(probe) : null;
+  lines.push("最后流痕  " + (tail
+    ? trimEnd("#" + probe + " " + (tail.actor || "?") + " → " + (tail.to || "") + " | " + (tail.kind || "?") + " | " + (tail.text || ""))
+    : "（无）"));
+  process.stdout.write(lines.join("\n") + "\n");
+}
+
+function doLog() {
+  let limit = 20;
+  let all = false;
+  for (const arg of rest) {
+    if (arg === "--all") {
+      all = true;
+    } else if (/^[1-9][0-9]{0,6}$/.test(arg)) {
+      limit = parseInt(arg, 10);
+    } else {
+      die("log 条数需正整数（或 --all）: [" + arg + "]", 2);
+    }
+  }
+  const probe = maxLogSeq(true);
+  const total = probe > 0 ? probe : 0;
+  const shown = all || total < limit ? total : limit;
+  const lines = ["流痕 " + token + "  共 " + total + " 条  显示 " + shown + " 条"];
+  for (let seq = total; seq > total - shown; seq--) { // 倒序：最新在前（人关心的是"现在到哪了"）
+    const rec = readRecord(seq);
+    lines.push(rec
+      ? trimEnd(seq + " " + (rec.actor || "?") + " → " + (rec.to || "") + " | " + (rec.kind || "?") + " | " + (rec.text || ""))
+      : seq + " ? → ? | 损坏 |");
+  }
+  process.stdout.write(lines.join("\n") + "\n");
+}
+
 const handlers = {
   join: doJoin,
   post: doPost,
@@ -560,7 +809,13 @@ const handlers = {
     doPost(true);
   },
   check: doCheck,
-  ack: doAck
+  ack: doAck,
+  approve: doApprove,
+  reject: doReject,
+  phase: doPhase,
+  stop: doStop,
+  status: doStatus,
+  log: doLog
 };
 if (!own(handlers, sub)) {
   die("未知子命令: [" + sub + "]（当前支持: " + Object.keys(handlers).join(", ") + "）", 2);
