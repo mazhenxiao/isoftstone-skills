@@ -65,7 +65,7 @@ rm -rf {blackboard}/topics/{token}.{platform}/
 
 （v2 追加）全量清空包含 `topics/` 消息队列：所有 topic 的 queue/done/failed 一并清除（上述 find 命令已覆盖，topics/ 不存在时跳过）。
 
-（v3 追加，自动接力）全量清空同样抹掉接力命名空间（find 已覆盖，这里显式列出以免误以为要保留）：`rm -f {blackboard}/relay.json && rm -rf {blackboard}/relay/`。条目级 `clear {token}.{platform}` **不动 relay**——平台粒度 ≠ token 粒度，接力区按 token 整体存续；单个 token 的收尾走 `share-task:auto --wipe {token}`，它**只认终态条目**：`approved` 直接可擦，`blocked` 必须带 `--force`（二次确认），`running`/`handoff`/`verifying`/`idle` 一律 `ERR=not_terminal` 拒绝且 `--force` 越不过这道闸——非终态先 `share-task:auto --stop` 把条目转成 `blocked`，再 wipe。**不要用手工 `rm -rf {blackboard}/relay/{token}/` 代替 wipe**：wipe 还会杀掉该 token 下在跑的 waiter、摘条目写 tombstone、把 `.lock` 与 `.waiter-*.pid` 一次带走，裸 rm 会留下对着已消失条目空跑的 waiter 和孤儿锁/pid 文件（见 `docs/2026-12-03-auto-relay-design.md` §十）。
+（v3 追加，自动接力）全量清空同样抹掉接力命名空间（find 已覆盖，这里显式列出以免误以为要保留）：`rm -f {blackboard}/relay.json && rm -rf {blackboard}/relay/`。条目级 `clear {token}.{platform}` **不动 relay**——平台粒度 ≠ token 粒度，接力区按 token 整体存续；单个 token 的收尾走 `share-task:auto --wipe {token}`，它**只认终态条目**：`approved` 直接可擦，`blocked` 必须带 `--force`（二次确认），`running`/`handoff`/`verifying`/`idle` 一律 `ERR=not_terminal` 拒绝且 `--force` 越不过这道闸——非终态先 `share-task:auto --stop` 把条目转成 `blocked`，再 wipe。**不要用手工 `rm -rf {blackboard}/relay/{token}/` 代替 wipe**：裸删只是把日志区抹掉（`.lock`/`.waiter-*.pid` 就在该目录里，一起消失；waiter 会在一个 interval 内自己以码 5 退出），条目本身还留在 `relay.json` 里且**没有 tombstone**，实测一个迟到的 `join` 就能把它悄悄复活成 `STATUS=running`，而 `rebuild` 此时只能回 `ERR=no_log`；随后 `wipe` 又会因 `not_terminal` 拒绝，得先 `--stop` 再 `wipe --force` 才收得掉。wipe 的顺序（杀 waiter → 摘条目 + 写 tombstone → 删目录）才是 §十 的收尾（见 `docs/2026-12-03-auto-relay-design.md` §十）。
 
 ### Phase 2C: compact 模式（--compact）
 
