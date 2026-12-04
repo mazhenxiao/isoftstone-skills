@@ -276,7 +276,7 @@ waiter.sh <blackboard> <token> <platform> [--interval 5] [--timeout 540]
 
 | 码 | 含义 | AI 必须做什么 | 可否重启 waiter |
 |---|---|---|---|
-| 1 | 有该我看的流痕（判据成立） | `--ack` → 读尾部 → 干活 → `--post` → 重启 | ✅ 必须重启 |
+| 1 | 有该我看的流痕（判据成立） | `--ack` → 读区间 `(MY_SEQ, MAX_SEQ]` 内该我看的流痕（Task 9 校正：不是"尾部那一条"，判据是区间存在，见 §六）→ 干活 → `--post` → 重启 | ✅ 必须重启 |
 | 3 | 终态到达（`approved` / `blocked`） | 写 `--phase exited`，然后**停手** | ❌ 禁止 |
 | 4 | 本轮超时，无新流痕 | 记一次 timeout；连续 <3 次→重启，≥3 次→`--stop` | ⚠️ 有条件 |
 | 5 | 条目/日志区已消失 | **立刻停，不解释、不重启、不重建** | ❌ 绝对禁止 |
@@ -316,7 +316,7 @@ waiter 原本的默认 `--timeout 600` 与宿主对后台命令的 10 分钟强�
     │  auto --ack             └ ≥3 → auto --stop → status=blocked
     │  后继续挂起 ★闸1防抢跑
     └是 ↓
-   读尾部流痕 → 干活 → --phase done
+   读区间内该我看的流痕 → 干活 → --phase done
         ↓
    auto --post → round+1 → relay.sh 写前检查：
         ├ actor != turn          → ERR=not_your_turn ★闸1写侧
