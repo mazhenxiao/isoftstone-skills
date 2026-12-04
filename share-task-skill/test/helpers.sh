@@ -2,7 +2,7 @@
 # helpers.sh — share-task 零依赖测试脚手架（被 *.test.sh 用 . 引入，不单独执行）
 # 用法（测试文件唯一一行样板）：
 #   ROOT="$(cd "$(dirname "$0")/.." && pwd)"; . "$ROOT/test/helpers.sh"; setup_bb
-# 提供：setup_bb / assert_eq / assert_contains / assert_file / assert_no_file / relay / done_testing
+# 提供：setup_bb / assert_eq / assert_contains / assert_not_contains / assert_file / assert_no_file / relay / done_testing
 # 导出：ROOT（插件根）、RELAY、WAITER（两个脚本绝对路径）、BB（当前临时黑板）
 # 约束：bash 3.2 兼容；被 source 的文件，不改调用方的 set -e/-u，也不留残留临时目录
 
@@ -73,6 +73,16 @@ assert_contains() {
   *"$3"*) _pass "$1" ;;
   *) _fail "$1" "未找到子串: [$3]
        实际输出: $2" ;;
+  esac
+  return 0
+}
+
+# assert_not_contains <desc> <haystack> <needle> —— 断言"没有发生"（零副作用类断言）
+assert_not_contains() {
+  case "$2" in
+  *"$3"*) _fail "$1" "不该出现却出现了: [$3]
+       实际输出: $2" ;;
+  *) _pass "$1" ;;
   esac
   return 0
 }

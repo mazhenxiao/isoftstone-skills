@@ -30,7 +30,7 @@ usage() {
   blackboard  黑板根目录（绝对路径，需已存在）
   token       任务口令（如 report）
   platform    本平台标识（claude / oc / qodercli …），即调用方自己
-  subcommand  动作；支持 join / post / submit / check / ack / approve / reject / phase / stop / status / log
+  subcommand  动作；支持 join / post / submit / check / ack / approve / reject / phase / stop / wipe / rebuild / status / log
   args        join: [--verifier <platform>] [--max-rounds <n>]
               post:  <正文> [--to <platform>] [--submit]；正文以 -- 开头时写成 post -- "<正文>"
               submit: <正文>（= post --submit 的别名；收件人恒为 verifier，给 --to 只会 WARN 后忽略，
@@ -43,7 +43,16 @@ usage() {
               reject:  <理由> [--to <platform>]。终验打回 → status=handoff、turn=<打回对象>；
                        缺省打回给"最近一次把柄交给我的人"（倒扫日志得出，投影里没有这个字段）
               phase:   <idle|working|waiting|done|exited>。只改自己的阶段；写一条痕但**不推水位**
-              stop:    [理由]。杀自己的 waiterPid + 一条 kind=timeout 痕把任务转 blocked
+              stop:    [理由]。杀自己的 waiter（读 relay/{token}/.waiter-<platform>.pid）+
+                       一条 kind=timeout 痕把任务转 blocked
+              wipe:    [--force] [--all]。终态收尾（§十）：杀本 token 下所有在跑的 waiter →
+                       摘投影条目 + 写 tombstone → 删 relay/{token}/ 整目录（含 .lock 与 pid 文件）。
+                       只允许 approved/blocked；blocked 必须带 --force（二次确认）；--all 才连带删
+                       {token}/ 摘要区与 topics/{token}.* 队列（默认不越界，见 §十 删除边界）。
+                       不删 relay.json 本身——tombstone 要在里面拦住迟到 join 复活已擦的任务
+              rebuild: 无参数。从 relay/{token}/log/ 按 seq 升序重放，复原 relay.json 里本 token 的
+                       条目（participants/turn/round/status/verifier/maxRounds）；不写流痕、不动
+                       别人的条目。投影丢失或可疑时的复原手段（§五 日志是唯一真相）
               status:  无参数。§七 多行状态视图，纯只读（不加锁、不建目录、不写盘）
               log:     [N|--all]。倒序流痕视图，缺省 20 条，纯只读
 
@@ -66,6 +75,10 @@ usage() {
   reject  REJECTED=<seq> TURN=<打回对象> STATUS=handoff
   phase   PHASE=<阶段> SEQ=<痕号>（exited 记 kind=exit，其余记 kind=phase）
   stop    STOPPED=<platform> STATUS=blocked
+  wipe    WIPED=<token> DELETED=<空格分隔的相对路径清单>（§十 第 6 步：删了什么必须看得见）
+          清单里 relay.json#relays.<token> 表示"摘条目"；崩溃复原时另带 NOTE=residue_cleaned
+  rebuild REBUILT=<日志最大seq> PARTICIPANTS=<n> TURN=<p> STATUS=<s> ROUND=<r> OWNER=<p>
+          VERIFIER=<p> MAX_ROUNDS=<n>（重放只读日志，不写流痕）
   status  多行（非 KEY=VALUE）：首行"自动任务 <token>  |  参与 N 方  |  状态 X  |  轮次 r/max"，
           中间每方一行"  <platform>  <role>  <phase>[ ★] 已读到 #<n>"（★ 标当前持柄方），
           末行"最后流痕  #<seq> <actor> → <to> | <kind> | <text>"；无条目时单行"…  |  无条目…"且退出码 0
@@ -83,6 +96,12 @@ usage() {
   not_verifier  调用方不是终验方         not_verifying 还没进 verifying（没人 submit）
   no_recipient  投影里找不到打回对象（手工损坏才会出现，reject 不猜收件人）
   solo_relay    参与方 <2 就 --submit：单人接力是 v1 非目标，请 --stop 收尾
+  not_terminal     wipe：status 还是 running/handoff/verifying/idle（--force 也越不过这道闸，防误擦在跑的活）
+  confirm_required wipe：status=blocked 且没带 --force。同一行带 ROUNDS=<n> STATUS=blocked LAST="<最后一条流痕正文>"，
+                   供人判断后再来一次 wipe --force
+  no_log           rebuild：relay/{token}/log/ 不存在或一条痕都没有——没有真相可复原，绝不建空条目
+  resurrect_denied join：该 token 已被 wipe（命中 tombstone）。已结束的活不能靠重新 join 悄悄复活，
+                   请换新 token，或人工删掉 relay.json 里那条 tombstone
 
 示例:
   relay.sh /path/to/blackboard report claude join
@@ -217,7 +236,7 @@ trap 'release_lock; exit 143' TERM
 # 新增写入动词时务必在此登记。
 needs_lock() {
   case "$1" in
-    join | post | submit | ack | approve | reject | phase | stop) return 0 ;;
+    join | post | submit | ack | approve | reject | phase | stop | wipe | rebuild) return 0 ;;
     *) return 1 ;;
   esac
 }

@@ -230,8 +230,10 @@ assert_no_file "探针临时目录已清理" "$probe_dir"
 # ---- Task 4: approve / reject / phase / stop 与 status / log 视图 ----
 # 守卫顺序在此定型（§九 公共写入口）：条目存在 → 非终态 → 持柄 → 动词专属。
 # 终态豁免清单只有两条：ack 与 phase exited（读到码 3 后要推水位、标 exited）。
-_part() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.participants;const p=j[process.argv[2]]||{};console.log([p.phase,p.waiterPid,p.lastSeenSeq].join("|"))' "$BB/relay.json" "$1"; }
-_set_pid() { node -e 'const fs=require("fs"),f=process.argv[1],j=JSON.parse(fs.readFileSync(f,"utf8"));j.relays.report.participants[process.argv[2]].waiterPid=Number(process.argv[3]);fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$BB/relay.json" "$1" "$2"; }
+_part() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.participants;const p=j[process.argv[2]]||{};console.log([p.phase,p.lastSeenSeq].join("|"))' "$BB/relay.json" "$1"; }
+# stop/wipe 杀 waiter 只认 relay/{token}/.waiter-<p>.pid（Task 7 裁定，投影里的 waiterPid 已删）
+_pid_file() { printf '%s' "$BB/relay/report/.waiter-$1.pid"; }
+_set_pid() { mkdir -p "$BB/relay/report"; printf '%s\n' "$2" > "$(_pid_file "$1")"; }
 # approve：§六 verifying 的两个出口之一，round 不涨（时序图里只有交柄计轮次）
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
 relay claude post "先交柄" >/dev/null
@@ -308,15 +310,18 @@ assert_contains "phase 后水位仍是 join 时的旧值" "$(relay oc check)" "M
 # stop：杀自己的 waiter + 一条 timeout 痕转 blocked（§九 超时出口，裁定不补 blocked 痕）
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
 relay claude post "等对方" >/dev/null # turn=oc，claude 不再持柄
-sleep 30 &
+relay oc ack >/dev/null # 水位追平 → waiter 第一轮判 no_new 继续等，否则它自己退码 1 走了就杀不到
+"$WAITER" "$BB" report oc --interval 1 --timeout 60 >"$BB/st.out" 2>&1 &
 fake_pid=$!
-_set_pid oc "$fake_pid"
+sleep 2 # 等 waiter 写下自己的 pid 文件
 out="$(relay oc stop "对端无响应")"
 assert_contains "急停转 blocked" "$out" "STATUS=blocked"
 assert_contains "stop 回报平台" "$out" "STOPPED=oc"
 assert_eq "stop 只写一条痕（kind=timeout）" "$(_log_vals "$BB/relay/report/log/000000004.json")" "oc|对端无响应|handoff|blocked|1|||"
-assert_eq "stop 真的杀掉了 waiterPid" "$(kill -0 "$fake_pid" 2>/dev/null && echo alive || echo dead)" "dead"
+sleep 1 # SIGTERM 落在 bash 的 sleep 里，trap 要等这一跳跑完才执行
+assert_eq "stop 真的杀掉了在跑的 waiter（按 pid 文件，不是投影字段）" "$(kill -0 "$fake_pid" 2>/dev/null && echo alive || echo dead)" "dead"
 wait "$fake_pid" 2>/dev/null
+assert_no_file "waiter 被杀后自己清掉 pid 文件" "$(_pid_file oc)"
 assert_contains "blocked 后拒 post" "$(relay claude post "x")" "ERR=terminal"
 assert_contains "blocked 后拒 phase working" "$(relay claude phase working)" "ERR=terminal"
 assert_contains "blocked 后 phase exited 仍放行" "$(relay claude phase exited)" "PHASE=exited"
@@ -402,12 +407,22 @@ assert_eq "join/msg/phase/reject/approve/exit 的 kind 逐条如实" "$(_all_kin
   "1:join 2:join 3:msg 4:phase 5:msg 6:reject 7:msg 8:approve 9:exit"
 assert_eq "exit 痕专用 kind 不是 phase" "$(_kind "$BB/relay/report/log/000000009.json")" "exit"
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
-_set_pid oc 1 # pid 1 = launchd：非 root 杀不动，process.kill 抛 EPERM（不是 ESRCH）
+_set_pid oc 999999 # 机器上不可能存在的 pid：陈旧文件，该静默清掉而不是惊叫
 relay oc stop "急停" >/dev/null 2>"$BB/stop.err"
 assert_eq "stop 的 kind 是 timeout（blocked 留给闸触发）" "$(_kind "$BB/relay/report/log/000000003.json")" "timeout"
-assert_contains "EPERM 不抹 waiterPid（wipe 第 2 步还要靠它）" "$(_part oc)" "1|"
-assert_contains "EPERM 往 stderr 吵一行" "$(cat "$BB/stop.err")" "WARN=stop_kill_EPERM"
-assert_contains "EPERM 仍照常转 blocked（痕照写，结论不受影响）" "$(relay oc check)" "REASON=terminal"
+assert_no_file "陈旧 pid 文件被清掉（留着会让 waiter 的闸 6 误拒新实例）" "$(_pid_file oc)"
+assert_not_contains "pid 不在就不往 stderr 吵" "$(cat "$BB/stop.err")" "WARN"
+assert_contains "陈旧 pid 不影响结论（痕照写、照样转 blocked）" "$(relay oc check)" "REASON=terminal"
+# pid 被回收给无关进程：kill 前必须核命令行，误杀别人的代价远大于一次 ps
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+sleep 30 &
+foreign=$!
+_set_pid oc "$foreign"
+relay oc stop "急停" >/dev/null 2>"$BB/stop2.err"
+assert_eq "无关进程没被误杀" "$(kill -0 "$foreign" 2>/dev/null && echo alive || echo dead)" "alive"
+assert_contains "跳过误杀要吵出来" "$(cat "$BB/stop2.err")" "WARN=skip_kill"
+assert_no_file "跳过之后仍清掉那份脏 pid 文件" "$(_pid_file oc)"
+kill "$foreign" 2>/dev/null; wait "$foreign" 2>/dev/null
 setup_bb; relay claude join --max-rounds 1 >/dev/null; relay oc join >/dev/null
 relay claude post "r1" >/dev/null
 relay oc post "r2" >/dev/null

@@ -100,9 +100,9 @@
       "updatedAt": "2026-12-03T10:20:31+08:00",
       "participants": {
         "claude": { "role": "owner", "phase": "waiting", "lastSeenSeq": 7,
-                    "joinedAt": "…", "updatedAt": "…", "waiterPid": 40211 },
+                    "joinedAt": "…", "updatedAt": "…" },
         "oc":     { "role": "peer",  "phase": "working", "lastSeenSeq": 5,
-                    "joinedAt": "…", "updatedAt": "…", "waiterPid": 40987 }
+                    "joinedAt": "…", "updatedAt": "…" }
       }
     }
   },
@@ -112,6 +112,12 @@
   ]
 }
 ```
+
+参与者记录**不存 waiter 进程号**（Task 6/7 修订，原稿写的 `waiterPid` 已删）：waiter 被 kill -9 或崩溃时
+来不及清投影字段，于是"投影里有个 pid"既可能是假的（pid 已回收给别人的进程，wipe 照它杀就误杀），
+也可能藏着一个真活着的孤儿（wipe 看不到它，直接违反约束 2）。唯一的真相是 waiter.sh 自己用
+`trap EXIT` 维护的 `relay/{token}/.waiter-<platform>.pid`：写它的只有 waiter 本人，wipe 删整目录时连带
+清掉，投影里再存一份只会是两个会互相说谎的副本。
 
 ### log/{seq}.json（流痕，一条记录承载一次事件）
 
@@ -338,12 +344,20 @@ waiter 原本的默认 `--timeout 600` 与宿主对后台命令的 10 分钟强�
 ```
 auto --wipe {token} [--all]   （全程持 relay/{token}/.lock mkdir 锁）
   1  确认 status ∈ {approved, blocked}；非终态 → 拒绝（防误擦进行中的任务）
-  2  杀 participants.*.waiterPid                        ← 先停自己人
-  3  rm -rf relay/{token}/                              ← 整目录：log/ + .lock + .pid 一次带走
-  4  删投影条目 relays.{token}，写 tombstone             ← { token, wipedAt, wipedBy, rounds, finalStatus }
+     blocked 且未带 --force → ERR=confirm_required + ROUNDS + LAST（现场摊给人看，一条都不删）
+  2  杀 relay/{token}/.waiter-*.pid 记录的 waiter        ← 按文件名扫，不按 participants 名单：
+     名单会漏掉"起了 waiter 却没 join"的平台，那正是约束 2 最怕的残留形状
+  3  删投影条目 relays.{token}，写 tombstone             ← { token, wipedAt, wipedBy, rounds, finalStatus }
+  4  rm -rf relay/{token}/                              ← 整目录：log/ + .lock + .pid 一次带走
   5  --all 时连带删 {token}/*/ 摘要区与 topics/{token}.* 队列
-  6  锁外输出已删清单，供人核对
+  6  输出已删清单，供人核对
 ```
+
+步骤 3、4 的顺序与原稿对调（Task 7 实施裁定）：`writeProjection` 要靠 `.lock` 仍在来断言"我确实持锁"
+（§九 的并发守卫），先删锁会让那次写响亮失败。对调后最坏情况变成"条目已摘、目录还在"的孤儿日志区，
+这条路径由 wipe 的**崩溃复原**分支收尾：条目不存在 + 有 tombstone + `log/` 还在 → 补删目录并回显
+`NOTE=residue_cleaned`。三个条件缺一不可——只有"没擦过却丢了条目"的现场不能删日志（日志是唯一真相，
+那种情况该跑 `rebuild`），否则 wipe 会把一个还在跑的活悄悄销毁。
 
 **删除边界（已拍板）**：默认**只擦 relay 命名空间**，守住 §四"三套命名空间互不感知"；`--all` 才越界带走摘要区与 topics 队列，对齐"删除整个任务"的字面要求。默认不越界的理由是同一 token 可能还在跑普通 push/pull，误删别人数据比留一份摘要严重得多。
 
@@ -352,6 +366,7 @@ auto --wipe {token} [--all]   （全程持 relay/{token}/.lock mkdir 锁）
 - **删整目录而非只删 `log/`**：`relay/{token}/` 下还有 `.waiter-*.pid` 与 `.lock`，逐个删必然漏，漏了就违反约束 2（残留锁与 pid 文件）。
 - **不会"边删边有人写"**：waiter 锁内第 1 步就要求已进终态，而终态下写侧一律拒绝（闸 5），所以 racing `--post` 根本写不进来，也就不存在"被拒的 post 重新 mkdir log/"。删除在锁内完成，与任何并发 waiter 互斥。
 - **`relay.json` 不由 wipe 删除**：原稿"relays 为空即删 relay.json"会顺手把刚写的 tombstone 删掉——而 tombstone 的用途恰恰是拦住迟到 `join` 重建条目。`relay.json` 只由 `clear` 全量模式删除。
+- **tombstone 拦的是新建条目那一条路**：`join` 只在"投影里没有本 token 条目"时才查案底，命中即 `ERR=resurrect_denied`（已存在的条目说明没擦过，重复 join 本来就走幂等分支）。上限 20 条滚动淘汰最旧的，所以极端情况下老 token 若干次擦除后仍可复用——要的是"别悄悄复活"，不是"永久拉黑"。
 
 tombstone 只含元信息、不含留言正文，不算污染黑板。
 
