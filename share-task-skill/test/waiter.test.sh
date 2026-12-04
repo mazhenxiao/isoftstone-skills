@@ -149,6 +149,20 @@ assert_contains "垃圾 pid 文件的摘要行" "$W_OUT" "RELAY_EXIT=6 TOKEN=rep
 assert_eq "垃圾文件保持原样" "$(cat "$(_pid_file oc)")" "waiter?"
 assert_eq "垃圾文件现场即刻返回" "$([ "$W_SEC" -le 2 ] && echo yes || echo no)" "yes"
 rm -f "$(_pid_file oc)" # 这份是人为造的，清掉再走下面的现场
+# pid 文件在、但**读不出来**（权限位 000）：闸 6 同样按"有人在跑"处理，且 stderr 必须一个字节都不漏。
+# 这是 Minor-4 唯一可确定性复现的现场：黑板被 wipe 后的 `[ -f ]` 竞争窗口测不到，而权限位读取失败
+# 是稳定失败的 —— bash 的重定向按左到右生效，`tr … <"$PID_FILE" 2>/dev/null` 会让 shell 自己把
+# "Permission denied" 打到父 stderr（实测），只有 2>/dev/null 排在 < 之前才盖得住。root 下权限位无效 → 跳过。
+if [ "$(id -u)" != "0" ]; then
+  setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+  printf '999999\n' > "$(_pid_file oc)"; chmod 000 "$(_pid_file oc)"
+  _run_waiter report oc --interval 1 --timeout 5
+  assert_eq "pid 文件不可读→码6（判不了主人就 fail-closed）" "$W_RC" "6"
+  assert_contains "不可读现场的 REASON=already_running" "$W_OUT" "REASON=already_running"
+  assert_eq "不可读现场的 stderr 是 0 字节（不漏裸重定向报错）" \
+    "$(wc -c <"$WORK/w.err" | tr -d ' ')" "0"
+  chmod 600 "$(_pid_file oc)"; rm -f "$(_pid_file oc)"
+fi
 # 接管的写路径形状：两条写都必须走 noclobber（裸 truncate 会让两个同时接管的 waiter 都"赢"）。
 # 这个竞争窗口在 bash 里没有可靠的确定性现场，所以钉在"唯一写路径"这一结构不变量上。
 assert_eq "pid 文件只有 noclobber 两处创建点" \
@@ -194,6 +208,31 @@ assert_eq "宿主探活不等满超时" "$([ "$W_SEC" -le 2 ] && echo yes || ech
 assert_contains "宿主已死的 REASON=parent_gone" "$W_OUT" "REASON=parent_gone"
 assert_not_contains "宿主已死不得冒充 missing" "$W_OUT" "REASON=missing"
 assert_no_file "码5 出口同样清 pid 文件" "$(_pid_file oc)"
+# ---- 宿主在 waiter **跑的过程中**死掉：这才是 §九 孤儿防线的真实形状（起手式放行 → 0.5s 切片探针击杀）。
+#      只测"起手式就发现死父"的话，循环里那两处 parent_gone 的 REASON 全没人管（变异可存活）。
+sleep 30 & PARENT=$!
+_start_waiter report oc --interval 1 --timeout 30 --parent-pid "$PARENT"
+LIVE2=$BG_PID
+sleep 2
+assert_file "宿主活着时 waiter 正常在跑（pid 文件在）" "$(_pid_file oc)"
+kill "$PARENT" 2>/dev/null
+wait "$PARENT" 2>/dev/null
+t0="$(date +%s)"
+_wait_gone "$LIVE2"
+wait "$LIVE2" 2>/dev/null
+assert_eq "宿主中途死亡→waiter 自己消失" "$WAIT_GONE" "yes"
+assert_eq "中途死亡不等满 timeout（3s 内）" \
+  "$([ $(( $(date +%s) - t0 )) -le 3 ] && echo yes || echo no)" "yes"
+assert_contains "中途死亡的 REASON=parent_gone（不是 missing）" \
+  "$(cat "$WORK/bg.out")" "RELAY_EXIT=5 TOKEN=report PLATFORM=oc REASON=parent_gone"
+assert_eq "中途死亡的摘要只有一行" "$(_lines "$WORK/bg.out")" "1"
+assert_no_file "中途死亡出口同样清掉 pid 文件" "$(_pid_file oc)"
+# 轮首探针与切片探针在同一个 tick 内竞争谁先命中，测试无法稳定指定；所以钉结构：
+# 任何一处 parent_gone 探针都不许冒充 missing（改任意一处即红，加第三处探针也不会误红）。
+assert_eq "没有 parent_gone 探针冒充 missing" \
+  "$(grep -c 'if parent_gone; then finish 5 missing' "$ROOT/scripts/waiter.sh")" "0"
+assert_eq "没有 entry_gone 探针冒充 parent_gone" \
+  "$(grep -c 'if entry_gone; then finish 5 parent_gone' "$ROOT/scripts/waiter.sh")" "0"
 # ---- --confirm-exited：owner 收尾判定（§十 自动擦除的前置）----
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
 _run_waiter report claude --interval 1 --timeout 2 --confirm-exited
