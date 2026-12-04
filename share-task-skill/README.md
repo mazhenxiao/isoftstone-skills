@@ -6,19 +6,23 @@
 
 - 零服务、零第三方依赖：bash + node，文件即协议
 - 双模式：push（自动投递 + 自动消费，主推）与 pull（手动拉取，保底）
+- 接力模式：`auto` 让两端 AI 会话在同一块黑板上**交柄接力**把任务推下去，直到终验通过自动擦黑板（见 §5.5）
 - 消息带原子写入与并发保护，多会话同时消费安全
 
-## 一、两种工作模式
+## 一、工作模式
 
 | 模式 | 链路 | 用法 |
 |---|---|---|
 | **push（主推）** | A 平台 `set` → 写摘要 + 自动投递消息 → B 平台 hook/指令自动消费 → 摘要自动注入 B 的上下文 | B 端零操作 |
 | **pull（保底）** | A 平台 `set` 写摘要 → B 平台 `get` 手动读取注入 | 永远可用，不受队列状态影响 |
+| **relay（接力）** | A 平台 `auto --post` 留言并交柄 → B 平台后台等待器被唤醒 → 干活 → 交回 → 终验 → 擦黑板 | 两端各执行一次 `auto {token}.{平台}` 即参与 |
 
 **物理边界（诚实声明）**：AI 会话无法被文件事件远程唤醒。push 模式的"自动"指：
 
 - 对端会话**运行中** → 下一轮用户输入时经 hook 自动感知并消费（人无感）
 - 对端会话**未运行** → 下次会话启动时（SessionStart）自动感知并消费
+
+relay 模式绕过这条边界的方式是**后台任务退出通知**（`waiter.sh` 只在"有事发生"时退出，宿主因此唤醒会话），因此它的自动程度取决于本平台是否具备该能力——**这件事必须逐平台实测，不要照抄别人的结论**（见 `references/relay-protocol.md` §八/§九 的两档模板）。
 
 ## 二、安装
 
@@ -32,7 +36,7 @@
 /plugin install share-task@isoftstone-skills
 ```
 
-重启 Claude Code 后，`/share-task:start` 等 5 个命令可用。
+重启 Claude Code 后，`/share-task:start` 等 6 个命令可用（含接力的 `/share-task:auto`）。
 
 ### 2.2 Claude Code（启用自动消费 hooks —— push 模式的关键）
 
@@ -87,12 +91,14 @@ bash '<PLUGIN_ROOT>/scripts/consume.sh' --auto --platform oc
 
 同 OpenCode，把上面的模板贴进 QoderCLI 的全局指令文件，仅将 `--platform oc` 换成 `--platform qodercli`。
 
+> 接力模式（`auto`）的接入模板不在这里，在 `references/relay-protocol.md` §九，分**有后台通知 / 无后台通知（阻塞档）**两档；用哪一档取决于本平台实测结果（同文档 §八 的能力矩阵）。
+
 ### 2.5 依赖
 
 | 依赖 | 用途 |
 |---|---|
-| bash | 全部脚本 |
-| node | JSON 读写（produce / consume / hooks 注册，不依赖 jq） |
+| bash（**3.2 兼容**） | 全部脚本；macOS 自带的 3.2.57 即可（锁用 `mkdir`，不用 `flock`——macOS 没有） |
+| node | JSON 读写（produce / consume / relay-core / hooks 注册，不依赖 jq）；接力侧用到 `fs.rmSync`，故需 **node ≥ 14.14** |
 | macOS（可选） | 仅 watcher.sh 的系统通知用到 osascript，缺失时降级为日志行 |
 
 **平台标识约定**：`claude` / `oc` / `qodercli`（自定义平台名亦可，不含点号即可）。
@@ -163,13 +169,13 @@ oc 下次会话/任务开始时自动消费注入；之后再循环第 4 步或�
 
 ### 4.1 参数格式：点号地址
 
-四个带地址的命令统一支持 `{token}.{platform}` 写法（推荐），并兼容旧的两参数写法：
+带地址的命令（start / set / get / consume / clear / auto）统一支持 `{token}.{platform}` 写法（推荐），并兼容旧的两参数写法：
 
 | 输入 | 解析 |
 |---|---|
 | 1 个参数且含点号 | 按最后一个点拆分：token = 前段，platform = 后段（platform 不含点号） |
 | 2 个参数 | 旧格式：token = $1，platform = $2 |
-| 0 个参数 | set/get 走 lastToken/lastPlatform 免参回落；clear 进入全量清除；start 提示输入 |
+| 0 个参数 | set/get 走 lastToken/lastPlatform 免参回落；clear 进入全量清除；start 提示输入；**auto 是有意例外——免参严格只读，绝不 join** |
 
 示例：`/share-task:set report.claude` 等价于 `/share-task:set report claude`。
 
@@ -182,6 +188,7 @@ oc 下次会话/任务开始时自动消费注入；之后再循环第 4 步或�
 | `/share-task:get` | 手动拉取指定平台的最新摘要（pull 模式） | `/share-task:get report.oc` |
 | `/share-task:consume` | 手动消费推送给本平台的消息（push 补充/排查） | `/share-task:consume` |
 | `/share-task:clear` | 清除任务数据与消息队列 | `/share-task:clear report.oc` |
+| `/share-task:auto` | 自动接力：登记参与方、留言交柄、终验、擦黑板（免参 = 只读状态视图） | `/share-task:auto report.oc` |
 
 ### 4.3 各命令要点
 
@@ -194,9 +201,11 @@ oc 下次会话/任务开始时自动消费注入；之后再循环第 4 步或�
 **consume** — 消费 `topics/*.{本平台}/queue/` 中投给本平台的消息。claude 侧正常由 hooks 自动完成，此命令用于手动补消费与排查。单次上限 3 条，剩余提示"下轮自动继续"。
 
 **clear** — 三种模式：
-- `/share-task:clear report.oc`：删除该条目摘要 + index 记录 + 对应 topic 队列整目录
-- `/share-task:clear`：清空黑板全部任务（含 topics/，保留 index.json 骨架），需二次确认
+- `/share-task:clear report.oc`：删除该条目摘要 + index 记录 + 对应 topic 队列整目录（**不动 relay 区**：平台粒度 ≠ token 粒度，接力收尾走 `auto --wipe`）
+- `/share-task:clear`：清空黑板全部任务（含 topics/ 与接力区 relay.json + relay/，保留 index.json 骨架），需二次确认
 - `/share-task:clear --compact`：仅清理各 topic 的 done/、failed/ 归档，**不动 queue**
+
+**auto** — 自动接力（详见 §5.5）。带地址即"登记参与"（幂等，不夺柄）；免参是严格只读的状态视图。写动作走 `--post` / `--submit` / `--approve` / `--reject`，只读动作是 `--check` / `--log` / `--status`；收尾 `--stop`（转 blocked）与 `--wipe`（只认终态，blocked 需 `--force` 二次确认）。
 
 ## 五、工作原理
 
@@ -276,6 +285,24 @@ oc 下次会话/任务开始时自动消费注入；之后再循环第 4 步或�
 - 单轮消费上限 **3 条**（`consume.sh --all` 取消），未消费完下轮自动继续
 - produce 为 best-effort：失败仅警告不中断 set，pull 模式（get）永远保底
 
+### 5.5 接力模式（auto relay）
+
+push/pull 传的是**摘要**，接力传的是**任务的柄**：两端 AI 会话在同一块黑板上把一件事推到底，中间没有人打字。
+
+```text
+A: auto --post "需 GET /api/list?kw= 支持前缀匹配"   → 留言 + 交柄给 B，自己挂起
+B: waiter.sh 后台轮询（只读）→ 命中"该我看的流痕"退出码 1 → 宿主唤醒 B 的会话
+B: ack → 读痕 → 改接口 → --post --submit              → 交终验，柄回到 A
+A: 联调通过 → --approve → 双方 waiter 码 3 退出 → 各自 phase exited
+A: --confirm-exited 确认全员退出 → --wipe             → 擦掉 relay/{token}/ 与条目，写 tombstone
+```
+
+三个要点：
+
+- **状态是事件溯源的**：`relay/{token}/log/*.json` 是唯一真相（append-only、`O_EXCL` 取号，并发不丢痕），`relay.json` 只是可重建的投影（`auto --rebuild`）。接力只写这两个命名空间，**永不碰 `index.json` 与 `topics/`**，所以 push/pull 链路不受影响，可并行使用
+- **不会死循环**：介入判据只有一条（持柄 + 区间 `(MY_SEQ, MAX_SEQ]` 内有给自己的痕），水位只由 `ack`/`post` 推进；六道闸（单写权、条目即租约、轮次上限、ping-pong 指纹、终态不可回退、waiter 单实例）把所有异常路径收敛到 `approved` / `blocked` 两个终态
+- **唤醒靠后台任务退出码**：`waiter.sh` 用 1/3/4/5/6/2 六个码把"该干什么"交给会话，退出前必打一行 `RELAY_EXIT=…`。不具备后台通知能力的平台退化为前台阻塞调用，接力语义不变（两档模板见 `references/relay-protocol.md` §九）
+
 ## 六、运维与排查 FAQ
 
 **Q1：`set` 之后对端没收到？**
@@ -329,17 +356,24 @@ share-task-skill/
 │   ├── set/      SKILL.md
 │   ├── get/      SKILL.md
 │   ├── consume/  SKILL.md
-│   └── clear/    SKILL.md
+│   ├── clear/    SKILL.md
+│   └── auto/     SKILL.md        # 自动接力唯一入口：参数映射 + 退出码驱动的决策循环
 ├── scripts/
 │   ├── produce.sh     # 投递：index 推导收件人 → 原子写 queue
 │   ├── consume.sh     # 消费：--auto/--all/--list，stdout 即注入内容
 │   ├── watcher.sh     # 可选轮询通知
-│   └── sync-index.sh  # index.json 原子写入
+│   ├── sync-index.sh  # index.json 原子写入
+│   ├── relay.sh       # 接力 CLI 外壳：参数解析、mkdir 锁、信号与退出码
+│   ├── relay-core.cjs # 接力状态机（node）：relay.json 与 log/ 的唯一写者
+│   └── waiter.sh      # 接力唤醒器：带退出条件的只读轮询，退出码即指令
 ├── references/
 │   ├── log-template.md            # 摘要模板（set 遵循）
-│   └── cross-platform-protocol.md # oc/qodercli 完整接入协议
+│   ├── cross-platform-protocol.md # oc/qodercli 完整接入协议（push/pull）
+│   └── relay-protocol.md          # 接力数据规范 + 外平台 AGENTS.md 接入模板（两档）
 └── docs/
-    └── 2026-08-20-push-mode-v2-design.md   # v2 设计决策与取舍
+    ├── 2026-08-20-push-mode-v2-design.md   # v2 设计决策与取舍
+    ├── 2026-12-03-auto-relay-design.md     # 自动接力设计：判据、六道闸、退出码契约、wipe 边界
+    └── 2026-12-03-auto-relay-plan.md       # 实施计划（分任务）
 ```
 
 ### 7.2 脚本接口一览
@@ -350,9 +384,21 @@ produce.sh  <blackboard> <token> <source平台> <摘要相对路径>   # 投递�
 consume.sh  [--auto] [--all] [--list] [--blackboard <path>] [--platform <id>] [address]
 watcher.sh  <blackboard> <platform> [interval=5]         # 可选：轮询通知
 sync-index.sh <blackboard> <json内容>                    # index.json 原子写入（内部使用）
+relay.sh  <blackboard> <token> <platform> <verb> [args]  # 接力写侧唯一入口（auto 的动词都落在这里），退码 0/1/2
+          verb: join|post|submit|check|ack|approve|reject|phase|stop|wipe|rebuild|status|log
+relay-core.cjs <blackboard> <token> <platform> <verb> <timestamp> [args]
+                                                         # 由 relay.sh 调（node），不要直接跑
+waiter.sh <blackboard> <token> <platform> [--interval 5] [--timeout 540]
+          [--parent-pid <pid>] [--confirm-exited]        # 后台/前台等待器；只读，退出码即指令
+          # 退出摘要（任何码都会打一行）：RELAY_EXIT=… TOKEN=… PLATFORM=… REASON=… ROUND=n/max
 ```
+
+`relay.sh` 与 `waiter.sh` 的**第一个位置参数是黑板绝对路径**（它们不读 config.json，由调用方从 `skills/start/config.json` 取）；完整契约见 `references/relay-protocol.md` 或各自 `--help`。
 
 ### 7.3 深入阅读
 
 - `docs/2026-08-20-push-mode-v2-design.md` — push 模式 v2 设计：三层架构、消息不可变、与初版方案的 8 处差异及理由
 - `references/cross-platform-protocol.md` — OpenCode/QoderCLI 完整接入协议（消费指令模板 + 写入协议 bash 步骤 + 端到端时序）
+- `docs/2026-12-03-auto-relay-design.md` — 自动接力设计：物理边界与平台能力矩阵、事件溯源、介入判据、六道闸、waiter 退出码契约、wipe 删除边界
+- `references/relay-protocol.md` — 接力线协议规范 + 外平台（oc / qodercli / claude）可直接粘贴的 AGENTS.md 接入模板（有后台通知 / 阻塞档两档）
+- `skills/auto/SKILL.md` — 会话侧执行模板（分支表，本 README §5.5 的展开版）
