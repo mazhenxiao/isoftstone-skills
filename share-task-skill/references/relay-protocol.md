@@ -90,7 +90,17 @@
 | `.participants.<p>.joinedAt` / `.updatedAt` | string | `join` | 重复 join 只 bump `updatedAt`，不落痕、不重置 phase、不推水位 |
 | `tombstones[]` | array | `wipe` | `{ token, wipedAt, wipedBy, rounds, finalStatus }`，上限 20 条滚动淘汰；用来拦住迟到 `join` 复活已擦的任务（§九） |
 
-**入参名字的口径（token 与 platform 共用一套，第三方实现必须同锁）**：字符集白名单 `[A-Za-z0-9._-]`，不匹配一律拒绝 + 退码 2，**口径以 `relay.sh` 的校验为准**。白名单之外还要单独排除会撞系统名的值：`.` 开头的名字（`relay/{token}/.lock`、`.waiter-<p>.pid` 就在同一层目录里）和 `__proto__`（会破坏投影里的对象键）。这段不是洁癖而是 §4.3 读侧模板成立的前提：**白名单字符集里没有空白，所以任何 `KEY=VALUE` 输出都保证"一行一键、键值内绝不含空白"**，读侧按第一个 `=` 切一次就能拿到完整值；反过来，只要名字里允许出现空格、`[`、`$(`，`check` 那 10 个键就成了攻击者可控的自由文本，"键值 = 数字"这种假设会在算术上下文里被执行（实测见 §4.3 的算术展开注记）。同理，别把 token / platform 直接当文件名拼进 `{blackboard}/{token}/{platform}/` 而不先过这层校验。
+**入参名字的口径（token 与 platform 共用一套，第三方实现必须同锁）**：字符集白名单 `[A-Za-z0-9._-]`，不匹配一律拒绝，**口径以 `relay.sh` 的校验为准**；脏名有**两个退码档**，见本节末"两个退码档"。白名单之外还要单独排除会撞系统名的值：`.` 开头的名字（`relay/{token}/.lock`、`.waiter-<p>.pid` 就在同一层目录里）和 `__proto__`（会破坏投影里的对象键）。这段不是洁癖而是 §4.3 读侧模板成立的前提：**白名单字符集里没有空白，所以判据行保证"一行一键、键值内绝不含空白"**。判据行只有三类：① `check` 的那 10 个键（§5.1）；② 写侧 `ERR=` 拒绝行连同它附带的 `TURN=` / `STATUS=` / `ROUND=` / `PARTICIPANTS=`（§6.1）；③ waiter 摘要行里由 ① 折出来的 `REASON=` / `ROUND=`（§七；同一行的 `TOKEN=` / `PLATFORM=` 是调用方原样传进来的名字，`waiter.sh` 的入参校验比这份白名单松，实测 `PLATFORM=oc evil` 会带着空格出现在摘要里——按位置取键值而不是按空格切词）。这三类按第一个 `=` 切一次就能拿到完整值；**这条保证的范围就到这三类，不是"任何 `KEY=VALUE` 输出"**——两个有意例外见下。反过来，只要名字里允许出现空格、`[`、`$(`，`check` 那 10 个键就成了攻击者可控的自由文本，"键值 = 数字"这种假设会在算术上下文里被执行（实测见 §4.3 的算术展开注记）。同理，别把 token / platform 直接当文件名拼进 `{blackboard}/{token}/{platform}/` 而不先过这层校验。
+
+**判据行之外的两个有意例外**（形状不同、读法也不同，别按"键值内无空白"去解析）：
+
+- `wipe` 的 `DELETED=`（§五 verb 表、§十一 第 5 步）：**值本身就带空格**——空格正是这份清单的分隔符（`relay.sh:97` usage 原话"空格分隔的相对路径清单"），实测 `WIPED=t2 DELETED=relay.json#relays.t2 relay/t2/.lock relay/t2/log`。正确读法：先整行取 `DELETED=` 之后的全部正文，再按空格切成路径清单，不要逐词切 `KEY=VALUE`。每一项都由写侧 `oneLine()`（`relay-core.cjs:55-65`）单行化过，所以**这一行仍然只占一行**：实测往 `relay/report/` 放名字含 TAB / 真换行 / 反斜杠 / 双引号 / C0 的文件再 `wipe`，stdout 仍是一行——`WIPED=report DELETED=relay.json#relays.report relay/report/.lock relay/report/a\tb relay/report/c\\d\"e relay/report/f\u0001g relay/report/h\ni relay/report/log relay/report/sp ace`。`oneLine()` 的转义集（实测逐字节核过）：`\` → `\\`（先转反斜杠，所以 `\\n` 与真换行不会撞）、LF → `\n`、CR → `\r`、TAB → `\t`、其余 C0（U+0000–U+001F，含 ESC → `\u001b`）→ `\u00XX`、双引号 → `\"`；**空格、0x7F（DEL）与非 ASCII 原样保留**（实测同一行里 `sp ace` 与含裸 0x7F 的 `del…char` 都按原样出现）。要还原真实名字就按 `\` 反转义一次。
+- `status` / `log` 两个人读视图（§5.2）：多行自由文本，本来就不是 `KEY=VALUE`，不参与任何解析契约。判据行里承载黑板正文的那一位靠引号而不是白名单守形状：`ERR=confirm_required … LAST="…"` 的 `LAST=` 同样只保证"行内无真换行"，值里可以有空格与 `\n` 字面量（实测 `LAST="第一行\n第二行\t带\"引号\"和 \\ 反斜杠 空格\u001bESC\u0001NUL"`——末尾那对 `\u001b` 与 `\u0001` 就是 ESC(0x1B) 与 SOH(0x01) 两个 C0 字符的落地形状）。
+
+**两个退码档（同一件"名字脏"的事，两条出口，合并成一档就是错的）**：
+
+- **入口位 `<token>` / `<platform>`**（`relay.sh` 的位置参数）：不匹配 `[A-Za-z0-9._-]` → **退码 2**、stdout 一个键都不出、黑板零写入。实测 `relay.sh "$BB" "bad token" claude join` → `rc=2` + stderr `ERROR: token/platform 非法（只允许字母数字 . _ -）: [bad token]`，跑完 `find "$BB"` 仍是空的；`platform` 位同理，`/bin/bash` 3.2.57 与 bash 5.3.0 输出逐字一致。
+- **进单行契约的其他名字位**：`--to` / `--verifier`，以及从日志或投影里重放出来的参与方名，走 `relay-core.cjs` 的 `nm()`（`:72-80`）→ **退码 1**（不是 2）+ stderr 一行 `ERROR: <槽位名> 含空白或 =，拒绝拼进单行 KEY=VALUE 契约（名字位请只用字母数字 . _ -；黑板里出现这种值说明是老数据或被改写的投影/流痕，请核对 relay/ 后跑 rebuild）: [<原值>]`，同样 stdout 空、日志与投影零写入（实测 `post --to "oc evil"` 前后 `log/` 条数与 `relay.json` 指纹都不变）。实测四种成因同一个形状，槽位名分别是 `--to`、`--verifier`、`TURN`（手工把投影 `turn` 改成 `oc evil` 后 `check`）、`TAIL_TO`（手工把 `log/000000002.json` 的 `to` 改成 `oc evil` 后 `check`）；`[<原值>]` 里的 CR/LF/TAB 折成 `\s` 并截 40 字符，实测 `--to` 传"oc + 真换行 + PENDING=1 REASON=new_msg" → `…契约…: [oc\sPENDING=1 REASON=new_msg]`，伪造不出一条判据。**这一档故意不是 2**：同一条通道要同时覆盖"调用方传了脏值"和"黑板里本来就是老数据 / 被改写的投影"，后者按 §6.1 的业务拒绝处置（交人核对、必要时 `rebuild`），不该被当成参数错误去改命令行。分诊口径：`rc=2` → 参数错，改参数重跑；`rc=1` 且 stderr 首词 `ERROR: … 含空白或 =` → 现场脏，停手交人（与 §5.3 那条"stderr 上的 `ERROR: …` 不等于退码 2"同理）。
 
 参与者记录里**没有 waiter 进程号**（§五 修订）：唯一的 waiter 真相是 `relay/{token}/.waiter-<platform>.pid`，由 waiter 自己用 `trap EXIT` 维护。外平台实现者不要往投影里塞 pid。
 
@@ -228,7 +238,7 @@ PENDING=1 REASON=new_msg MAX_SEQ=4 MY_SEQ=2 TURN=oc STATUS=handoff TAIL_KIND=joi
   ① 取值只用**带引号**的参数切片（`${line#*KEY=}` / `${v%% *}`），永不裸展开 `$out`；
   ② 任何要进算术的值先过 `*[!0-9]*` 形状闸门，算术统一写 `10#`；
   ③ 结果喂给 `log` 前再判一次正负，`$n` 不许有机会长成 `-r` 这种被下游当 flag 的形状。
-  前提是 §二 的入参白名单：**键值内绝不含空白**，所以"一行一键"成立、`${v%% *}` 取到的就是完整值。
+  前提是 §二 的入参白名单 + `nm()` 断言：**`check` 那 10 个键的键值内绝不含空白**（保证只覆盖判据行；`wipe` 的 `DELETED=` 是有意含空格的例外，见 §二），所以"一行一键"成立、`${v%% *}` 取到的就是完整值。
 
 ### 4.4 事件溯源
 
@@ -264,7 +274,7 @@ bash '<PLUGIN_ROOT>/scripts/relay.sh' <blackboard> <token> <platform> <subcomman
 | `reject` | `REJECTED=6 TURN=oc STATUS=handoff` |
 | `phase` | `PHASE=working SEQ=5`（`exited` 记 `kind=exit`，其余记 `kind=phase`） |
 | `stop` | `STOPPED=oc STATUS=blocked` |
-| `wipe` | `WIPED=report DELETED=relay.json#relays.report relay/report/.lock relay/report/log` |
+| `wipe` | `WIPED=report DELETED=relay.json#relays.report relay/report/.lock relay/report/log`（`DELETED=` 的值**按设计含空格**：空格分隔的路径清单，读法见 §二 的例外清单） |
 | `rebuild` | `REBUILT=3 PARTICIPANTS=2 TURN=oc STATUS=handoff ROUND=1 OWNER=claude VERIFIER=claude MAX_ROUNDS=12` |
 | `status` | 多行**非** KEY=VALUE 视图（见 §5.2） |
 | `log` | 多行**非** KEY=VALUE 视图（见 §5.2） |
@@ -302,8 +312,8 @@ $ relay.sh "$BB" report claude log 3
 - `submit` 的收件人**恒为 verifier**，给 `--to` 只会 WARN 后忽略（实测：`WARN: --submit 的收件人恒为 verifier(claude)，本次忽略 --to=bob`）
 - `reject` 缺省打回给"最近一次把柄交给我的人"（倒扫日志得出，投影里没有这个字段）
 - 两方场景 `post` 可省 `--to`（自动给对方）；**≥3 方必须显式 `--to`**，否则 `ERR=to_required`（实测）
-- 参数/环境错误走 **stderr `ERROR: …` + 退码 2**，且一个文件都不写：blackboard 为空/不存在、token/platform 非法、未知子命令、verb 参数个数不对、非法 phase 值（实测 `ERROR: phase 需要一个阶段值（idle|working|waiting|done|exited）: sprinting`）、`relay-core.cjs` 缺失（退码 1）、无 node（退码 1）
-- **但 stderr 上的 `ERROR: …` 不等于退码 2**：抢锁失败也走这一通道，退码是 **1**，既不在上面这份清单里、也不是 §6.1 的 `ERR=` 码——两把锁各有一条独立出口，见 §5.4
+- 参数/环境错误走 **stderr `ERROR: …` + 退码 2**，且一个文件都不写：blackboard 为空/不存在、token/platform 非法（**仅入口那两个位置参数**）、未知子命令、verb 参数个数不对、非法 phase 值（实测 `ERROR: phase 需要一个阶段值（idle|working|waiting|done|exited）: sprinting`）、`relay-core.cjs` 缺失（退码 1）、无 node（退码 1）
+- **但 stderr 上的 `ERROR: …` 不等于退码 2**：抢锁失败也走这一通道，退码是 **1**，既不在上面这份清单里、也不是 §6.1 的 `ERR=` 码——两把锁各有一条独立出口，见 §5.4。`nm()` 挡"进单行契约的名字位脏值"同样走 stderr `ERROR: …` 而退码 **1**（实测文案见 §二 的两个退码档），别按参数错去改命令行
 
 ### 5.4 两把锁与取锁顺序（互斥契约的参数，第三方照此可实现）
 
