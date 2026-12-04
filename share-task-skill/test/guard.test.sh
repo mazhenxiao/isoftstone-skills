@@ -167,4 +167,28 @@ assert_eq "WARN 只写一行" "$(wc -l <"$BB/c2.err" | tr -d ' ')" "1"
 assert_eq "损坏时 10 键仍齐全" "$(_missing_keys "$out")" ""
 assert_contains "check 绝不重建投影（坏文件原样留着）" "$(cat "$BB/relay.json")" "broken{"
 assert_eq "check 降级路径同样不写日志" "$(_log_count)" "3"
+# ---- 介入判据必须扫区间，不能只看尾记录（Task 3 评审 Important 2）----
+# 现场：claude post 给 oc(3) 之后第三方 bob join(4) 成为尾记录。只看尾记录时 oc 的介入信号
+# 永久不成立（其余方全是 not_my_turn，只会 ack 把水位推过去），那条留言就此被遮蔽 —— 这正是
+# 设计 §二 点名的"无人继续的死链"，由判据自身制造，不需要任何损坏。
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc 的留言" >/dev/null
+relay bob join >/dev/null
+assert_contains "尾记录是别人的 join 也不遮蔽给我的留言" "$(relay oc check)" "PENDING=1 REASON=new_msg"
+assert_contains "遮蔽现场尾记录仍如实回显" "$(relay oc check)" "TAIL_KIND=join TAIL_TO=bob"
+assert_contains "遮蔽现场第三方照样不动" "$(relay bob check)" "PENDING=0 REASON=not_my_turn"
+assert_contains "遮蔽现场发起方非持柄" "$(relay claude check)" "PENDING=0 REASON=not_my_turn"
+# 0 字节尾文件（写坏一半的现场）同样不得吞掉区间里未读的留言
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc 的留言" >/dev/null
+: > "$BB/relay/report/log/000000004.json"
+assert_contains "0 字节尾文件不遮蔽留言" "$(relay oc check)" "PENDING=1 REASON=new_msg"
+relay oc ack >/dev/null
+assert_contains "ack 追平水位后才 no_new" "$(relay oc check)" "PENDING=0 REASON=no_new"
+# 区间下界是"我已读到的水位"，不是 0：已经 ack 过的旧留言不得被后来者重新点亮
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc 的留言" >/dev/null
+relay oc ack >/dev/null
+relay bob join >/dev/null
+assert_contains "已 ack 的留言不复活" "$(relay oc check)" "PENDING=0 REASON=no_new"
 done_testing

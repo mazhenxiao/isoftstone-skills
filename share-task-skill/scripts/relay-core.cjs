@@ -185,6 +185,26 @@ function tailFromLog() {
   return tail;
 }
 
+// 区间介入扫描（§六 判据的最后一环）：只看尾记录会造出"无人继续的死链"——claude post 给 oc
+// 之后任何第三方 join（或任何不构成介入的 kind）落在尾部，oc 的判据就永久不成立，而其余各方
+// 全是 not_my_turn、只会 ack 把水位推过去，那条留言就此被遮蔽。所以从 maxSeq 往回扫到水位+1，
+// 命中即停（留言通常比旧记录更靠近尾部，且多数现场区间只有几条）。
+// 单条记录读不出/JSON 坏了 → 跳过而不是崩：脏尾文件不得吞掉区间里未读的留言。
+function pendingInWindow(mySeq, max, who) {
+  for (let seq = max; seq > mySeq; seq--) {
+    let rec;
+    try {
+      rec = JSON.parse(fs.readFileSync(P.join(logDir, pad9(seq) + ".json"), "utf8"));
+    } catch (e) {
+      continue;
+    }
+    if (!rec || typeof rec !== "object" || Array.isArray(rec)) continue;
+    if (rec.kind === "reject") return true; // reject 不要求 to==我：被打回的就是持柄方
+    if (rec.kind === "msg" && rec.to === who) return true;
+  }
+  return false;
+}
+
 function appendLog(record) {
   // 写流痕必须持锁（§九）。needs_lock 漏登记某个动词时，这里响亮失败而不是静默留下无锁写入
   if (!fs.existsSync(lockDir)) die("内部错误：未持锁即写流痕（该动词未登记进 needs_lock？）", 1);
@@ -459,7 +479,7 @@ function doCheck() {
     if (typeof entry.round === "number") view.ROUND = entry.round;
     if (typeof entry.maxRounds === "number") view.MAX_ROUNDS = entry.maxRounds;
     // 短路顺序即"先报哪条不满足"（§六 本体是合取式，顺序只影响 REASON 的可读性）：
-    // 终态 → status 不在 {handoff,verifying} → 非持柄 → 无新流痕 → 尾记录不构成介入。
+    // 终态 → status 不在 {handoff,verifying} → 非持柄 → 无新流痕 → 区间内没有指名我的记录。
     // 非持柄排在水位之前：对 AI 来说"柄不在你手上"比"你没有新东西可读"更有指导性，
     // 且 brief 的 Step 1 测试正是按这个顺序钉的（发起方 post 后自查 → not_my_turn）。
     if (own(TERMINAL_STATUS, entry.status)) {
@@ -470,11 +490,11 @@ function doCheck() {
       view.REASON = "not_my_turn"; // 闸 1 读侧：只推水位不动手（水位由 ack 推进）
     } else if (tail.max <= view.MY_SEQ) {
       view.REASON = "no_new"; // 水位已追平（post 隐含 ack，或刚 ack 过）
-    } else if (tail.kind === "reject" || (tail.kind === "msg" && tail.to === platform)) {
-      view.PENDING = 1; // §六：reject 不再要求 to==我，msg 必须指名给我
+    } else if (pendingInWindow(view.MY_SEQ, tail.max, platform)) {
+      view.PENDING = 1; // §六：区间内存在 msg(→我) 或 reject，与它是第几条无关
       view.REASON = "new_msg";
     } else {
-      view.REASON = "no_new"; // 尾痕是 join/phase/timeout 这类不构成介入的 kind
+      view.REASON = "no_new"; // 区间里只有 join/phase/timeout 这类不构成介入的 kind
     }
   }
   process.stdout.write(
