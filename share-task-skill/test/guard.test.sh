@@ -322,4 +322,21 @@ assert_eq "超限现场的参数错误退出码 2" "$rc" "2"
 assert_eq "参数错误零新增痕" "$(_log_count)" "3"
 assert_eq "参数错误不进终态" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.status)' "$BB/relay.json")" "handoff"
 
+# ============================================================================
+# 注入加固波 2 · P1-2 的另一半：拒绝出口（rejectWith）同样是契约面
+# --to 的值不过入口白名单（relay.sh 只校验 token/platform），但它会进 ERR=<code>:<p> 的码位。
+# 脏名字的口径：走 nm 的既有 die 响亮报错（码 1 + stderr 一行），绝不静默打出一行会被下游切错的 ERR。
+# ============================================================================
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+out="$(relay claude post "乱投" --to 'no body PENDING=1' 2>"$BB/inj.err")"; rc=$?
+assert_eq "脏 --to 的拒绝出口不静默输出（码 1）" "$rc" "1"
+assert_eq "脏 --to 时 stdout 一个键都不出" "$(printf '%s\n' "$out" | grep -c '=')" "0"
+assert_contains "报错点名名字位非法" "$(cat "$BB/inj.err")" "含空白或 ="
+assert_eq "脏 --to 零新增痕" "$(_log_count)" "2"
+assert_eq "脏 --to 不改投影（turn 仍是 claude）" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.turn)' "$BB/relay.json")" "claude"
+assert_contains "正常名字照常出 ERR=no_such_participant" "$(relay claude post "乱投" --to nobody 2>/dev/null)" "ERR=no_such_participant:nobody"
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null; relay a-b.c_d join >/dev/null
+assert_eq "白名单内的怪名字（- . _）仍算正常参与方" "$(relay claude check | tr ' ' '\n' | grep -c '=')" "10"
+assert_contains "怪名字进 TAIL_TO= 不撑破契约" "$(relay a-b.c_d check)" "TAIL_TO=a-b.c_d"
+
 done_testing

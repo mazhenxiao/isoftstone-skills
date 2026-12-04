@@ -36,6 +36,8 @@ usage() {
   blackboard  黑板根目录（绝对路径，需已存在）
   token       任务口令（如 report）
   platform    本平台标识（claude / oc / qodercli …），即调用方自己
+              token 与 platform 都只允许字母数字和 . _ -（注入加固波 2 · P1-1：这两个名字会原样
+              进 TURN= / TAIL_TO= 等单行契约，含空格、=、*、$() 的名字在入口即退码 2，不写任何文件）
   subcommand  动作；支持 join / post / submit / check / ack / approve / reject / phase / stop / wipe / rebuild / status / log
   args        join: [--verifier <platform>] [--max-rounds <n>]
               post:  <正文> [--to <platform>] [--submit]；正文以 -- 开头时写成 post -- "<正文>"
@@ -164,15 +166,28 @@ if [[ ! -d "$BLACKBOARD" ]]; then
   echo "ERROR: 黑板目录不存在: ${BLACKBOARD} （先执行 /share-task:start）" >&2
   exit 2
 fi
+# 注入加固波 2 · P1-1：token/platform 是**对端自报**的名字（join 即可登记），它会原样进
+# TURN= / TAIL_TO= / LAST= 这类"给人和脚本逐词解析"的单行契约（审计 P0-1 的根因放大器）。
+# 旧口径只挡 4 种形状（空 / 以点开头 / __proto__ / 含 /），空格、=、*、$(…)、制表、换行全放行，
+# 于是 `TURN=oc evil` 让键位整体右移、`TURN=PENDING=1 REASON=new_msg` 直接伪造一个键。
+# 现在一处白名单收口：只允许 [A-Za-z0-9._-]（字母数字 + 点 + 下划线 + 连字符）。
+# 分支顺序即报错优先级，且既有三条拒绝一个都不缩水：
+#   ① 空 / 以点开头 / __proto__ —— 点开头会与 .lock、.waiter-*.pid 撞名，__proto__ 破坏投影对象键；
+#   ② 含 / —— 路径分隔符（先于字符集判定，报错要指名"路径"而不是泛指字符）；
+#   ③ 其余任何不在白名单里的字符 —— 含空白与 = 的名字在这里就退码 2，不产生任何文件。
+# 收紧是行为变更：waiter.sh 码 2 命名空间里 bad_name 的语义自然扩大（本文件不改 waiter.sh）。
 for seg in "$TOKEN" "$PLATFORM"; do
   case "$seg" in
     "" | "."* | "__proto__")
-      # 以点开头会与 .lock / .waiter-*.pid 撞名；__proto__ 会破坏投影里的对象键
       echo "ERROR: token/platform 非法（空 / 以点开头 / __proto__）: [${seg}]" >&2
       exit 2
       ;;
     */*)
       echo "ERROR: token/platform 不能含路径分隔符: [$seg]" >&2
+      exit 2
+      ;;
+    *[!A-Za-z0-9._-]*)
+      echo "ERROR: token/platform 非法（只允许字母数字 . _ -）: [${seg}]" >&2
       exit 2
       ;;
   esac
@@ -206,7 +221,8 @@ LOCK_HELD=0
 
 _dir_mtime() {
   # BSD stat 优先（macOS），GNU stat 兜底；都拿不到则视为 0（不抢占）
-  stat -f %m "$1" 2>/dev/null || stat -c %Y "$1" 2>/dev/null || echo 0
+  # P2-7：路径由变量拼出，统一加 --，名字以 - 开头时不会被 stat 当选项解释（纵深，成本两个字符）
+  stat -f %m -- "$1" 2>/dev/null || stat -c %Y -- "$1" 2>/dev/null || echo 0
 }
 
 release_lock() {
@@ -217,24 +233,50 @@ release_lock() {
     # 没有 owner 标记（写失败/老数据/别人手建的空锁目录）时无法证伪，按"是我们自己的"处理。
     local owner=""
     if [ -f "$LOCK_DIR/owner" ]; then
-      owner="$(cat "$LOCK_DIR/owner" 2>/dev/null || true)"
+      owner="$(cat -- "$LOCK_DIR/owner" 2>/dev/null || true)"   # P2-7：-- 分隔
     fi
     if [ -z "$owner" ] || [ "$owner" = "$$" ]; then
-      rm -rf "$LOCK_DIR" 2>/dev/null || true
+      rm -rf -- "$LOCK_DIR" 2>/dev/null || true                 # P2-7：-- 分隔
     fi
   fi
 }
 
+# 陈旧锁的持有者判定（P2-3）：.lock 的 mtime 超过 10s 只说明"很久没人更新"，不等于"没主人"。
+# d805b54 给 release 侧加了 owner 核对，抢占这一半还漏着——不问主人就 rm -rf，等于把活人的锁
+# 抹掉，那位还以为自己持锁，于是两个写者并发读-改-写同一份 relay.json（丢更新）。
+# 输出 alive / dead / unknown 三态，调用方只认 dead：
+#   owner 文件（relay.sh 拿锁后写的 shell pid）读不到时退回 pid 文件（老数据/其它实现）；
+#   读不出数字、或读出来是 0（kill -0 0 会打到整个进程组）→ unknown；
+#   kill -0 失败但 ps 查得到 → alive（EPERM = 别人的进程，还活着，不能当成死锁抢）；
+#   两者都判不出主人 → unknown：**判不出就当持锁**，继续排队直至超时交人工，绝不赌一把。
+_lock_owner_state() {
+  local raw pid
+  raw=""
+  if [ -f "$LOCK_DIR/owner" ]; then
+    raw="$(cat -- "$LOCK_DIR/owner" 2>/dev/null || true)"
+  fi
+  if [ -z "$raw" ] && [ -f "$LOCK_DIR/pid" ]; then
+    raw="$(cat -- "$LOCK_DIR/pid" 2>/dev/null || true)"
+  fi
+  pid="$(printf '%s' "$raw" | tr -cd '0-9')"
+  case "$pid" in
+    "" | "0") echo "unknown"; return 0 ;;
+  esac
+  if kill -0 -- "$pid" 2>/dev/null; then echo "alive"; return 0; fi
+  if ps -p "$pid" >/dev/null 2>&1; then echo "alive"; return 0; fi
+  echo "dead"
+}
+
 acquire_lock() {
-  local i now mtime
+  local i now mtime state
   i=0
   while true; do
     # 每轮重试前补一次父目录（mkdir -p 幂等，且绝不碰已存在的 .lock）：赢家释放锁之后会
     # rmdir 掉自己顺手建空的 relay/{token}/（拒绝路径零残留），此刻正在自旋的竞争者若只在
     # 进入前建过一次，后续 mkdir "$LOCK_DIR" 会永久 ENOENT —— 表现为一次虚假的「获取 relay
     # 锁超时」（Task 2 复审实测 rc=1、数十秒）。父目录不存在不是"锁被占"，不能等下去。
-    mkdir -p "$TOKEN_DIR" 2>/dev/null || true
-    if mkdir "$LOCK_DIR" 2>/dev/null; then
+    mkdir -p -- "$TOKEN_DIR" 2>/dev/null || true
+    if mkdir -- "$LOCK_DIR" 2>/dev/null; then
       # 锁身份标记（评审 I-4）：node 侧的 wipe 要靠它分辨"这个 .lock 是调用我的那个 relay.sh 的"
       # 还是竞争者刚建的——wipe 收尾要 rm -rf 整个 relay/{token}/，删掉别人的锁就等于让那位
       # 失去保护。写失败不致命（release_lock 与 node 侧都把"没有标记"当作自己的锁）。
@@ -245,8 +287,11 @@ acquire_lock() {
     now="$(date +%s)"
     mtime="$(_dir_mtime "$LOCK_DIR")"
     if [ "$mtime" -gt 0 ] && [ $((now - mtime)) -ge "$LOCK_STALE_SEC" ]; then
-      rm -rf "$LOCK_DIR"
-      continue
+      state="$(_lock_owner_state)"
+      if [ "$state" = "dead" ]; then
+        rm -rf -- "$LOCK_DIR"   # 只有"确认无主"才删（P2-3），并带 --（P2-7）
+        continue
+      fi
     fi
     if [ "$i" -ge "$LOCK_RETRIES" ]; then
       return 1
@@ -279,7 +324,7 @@ needs_lock() {
 }
 
 if needs_lock "$SUBCOMMAND"; then
-  mkdir -p "$TOKEN_DIR"
+  mkdir -p -- "$TOKEN_DIR"
   if ! acquire_lock; then
     echo "ERROR: 获取 relay 锁超时（对端进程可能卡死）: $LOCK_DIR" >&2
     exit 1
@@ -296,8 +341,11 @@ node "$CORE" "$BLACKBOARD" "$TOKEN" "$PLATFORM" "$SUBCOMMAND" "$TIMESTAMP" "$@" 
 
 if needs_lock "$SUBCOMMAND"; then
   release_lock
-  rmdir "$BLACKBOARD/relay/$TOKEN" 2>/dev/null || true
-  rmdir "$BLACKBOARD/relay" 2>/dev/null || true
+  # P2-7：rmdir 的参数由变量拼出，一律带 --（token 以 - 开头时不会把名字当选项吃掉，
+  # 也就不出现"该清的壳没清、反而报个看不懂的使用错误"的现场）。rmdir 而非 rm -rf：
+  # 非空即失败，绝不碰已经落盘的流痕。
+  rmdir -- "$BLACKBOARD/relay/$TOKEN" 2>/dev/null || true
+  rmdir -- "$BLACKBOARD/relay" 2>/dev/null || true
 fi
 
 exit "$rc"

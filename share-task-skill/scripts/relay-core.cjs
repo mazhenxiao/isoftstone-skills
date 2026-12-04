@@ -39,6 +39,61 @@ function die(msg, code) {
   process.exit(code);
 }
 
+// ---- 注入加固波 2 · P1-2：单行 KEY=VALUE 契约的两道写侧收口 ----
+// 背景（injection-audit A 节 P1-1/P1-2、P0-1）：这份契约的消费者是"逐词/逐行切分"的一方 ——
+// 照抄接入文档模板的第三方脚本、AI 的解析、waiter 的判据行。值里出现空白会让键位右移，出现
+// 换行会凭空多出一行判据（`PENDING=1 REASON=new_msg` 那种伪造），出现裸双引号会提前闭合 LAST=。
+// 波 3 已经在文档侧把承诺写成"任何键值内不含空白、正文一律单行化"（references/relay-protocol.md
+// §二 + §4.3、skills/auto/SKILL.md），本段就是那条承诺在**写侧**的兑现处。
+//
+// oneLine(<正文>)：把黑板里取出的正文（rec.text 等不可信数据）单行化后再进 KEY=VALUE 行 ——
+// 反斜杠先转义（否则 "真反斜杠 + n" 与 "\n" 两种输入会撞成同一个字面量、且无法还原），再把
+// \n / \r / \t 落成两字符字面量，其余 C0 控制字符（ESC 之类会被终端解释成转义序列）按 \u00XX
+// 兜住，最后转义包裹用的双引号。判据：修复后**任何**黑板正文都无法在 stdout 上造出第二个以
+// PENDING= 开头的行（relay.test.sh / wipe.test.sh 各钉了一条）。
+// 注意它只用于 KEY=VALUE 行；doStatus/doLog 的多行自由文本区不走这里（形状保持不变，见那两个函数的注释）。
+function oneLine(value) {
+  return String(value == null ? "" : value)
+    .replace(/\\/g, "\\\\")
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/\t/g, "\\t")
+    .replace(/[\u0000-\u001f]/g, function (c) {
+      return "\\u00" + ("0" + c.charCodeAt(0).toString(16)).slice(-2);
+    })
+    .replace(/"/g, '\\"');
+}
+
+// nm(<键名>, <名字位>)：纵深断言。relay.sh 的 token/platform 白名单（P1-1）只管**入口**，
+// 黑板里还躺着白名单落地之前写下的老数据、以及手工损坏/越权改写的投影与流痕。所以拼行前对
+// turn / owner / verifier / to / status / kind 这些名字位再判一次：一旦含空白或 =，走既有 die
+// 响亮报错（码 1、stdout 一个键都不出），绝不静默把会被下游切错的那行打出去。
+// 返回原值（可为空串）：TAIL_* 的空串与 "-"（无持柄方）都是既有契约取值，nm 不做兜底替换。
+function nm(slot, value) {
+  const v = value == null ? "" : String(value);
+  if (/[ \t\r\n\f\v=]/.test(v)) {
+    die(slot + " 含空白或 =，拒绝拼进单行 KEY=VALUE 契约（名字位请只用字母数字 . _ -；" +
+      "黑板里出现这种值说明是老数据或被改写的投影/流痕，请核对 relay/ 后跑 rebuild）: [" +
+      v.replace(/[\r\n\t]+/g, "\\s").slice(0, 40) + "]", 1);
+  }
+  return v;
+}
+
+// ---- 注入加固波 2 · P2-5：调用方提前关管道时的统一兜底 ----
+// 审计实测 `relay … check | head -1` 会把一整段 V8 栈打到 stderr、退出码也不是约定枚举：
+// 那些非判据文本混进了调用方（AI / 第三方脚本）读的现场，形状比"少一行输出"糟得多。
+// node 默认不接 SIGPIPE，管道被关掉时 write 变成流上的 'error' 事件，无人监听就成了未捕获异常。
+// 这里统一兜住：任何写不出去的错误（EPIPE / ERR_STREAM_DESTROYED / 写入后流已 end，
+// 也包括磁盘满之类）一律**安静退出**，退出码沿用本次调用本应给出的约定值（rejectWith / die
+// 已经把它写进 process.exitCode），不新造码、不把成功变成失败。
+function quietPipeExit() {
+  const code = typeof process.exitCode === "number" ? process.exitCode : 0;
+  process.exit(code);
+}
+["stdout", "stderr"].forEach(function (name) {
+  process[name].on("error", quietPipeExit);
+});
+
 const projectionFile = P.join(blackboard, "relay.json");
 const tokenDir = P.join(blackboard, "relay", token);
 const logDir = P.join(tokenDir, "log");
@@ -80,10 +135,12 @@ function normalizeEntry(entry) {
 // 用 process.exitCode 而非 process.exit：stdout 接到管道时 write 是异步的，exit 会截掉这一行。
 // count 只给"收件人解析不出来"的两个码带上参与方数，让 AI 分清"该叫人来 join"还是"该补 --to"。
 function rejectWith(code, entry, count) {
-  let line = "ERR=" + code;
+  // 拒绝出口也是契约面（P1-2）：ERR=<code> 的码位可能带名字（no_such_participant:<p>），
+  // TURN/STATUS 直接取自投影，而投影可能是白名单落地前的老数据或手工改写的现场。
+  let line = "ERR=" + nm("ERR", code);
   if (entry) {
-    line += " TURN=" + (entry.turn || "-") +
-      " STATUS=" + (entry.status || "-") +
+    line += " TURN=" + (nm("TURN", entry.turn) || "-") +
+      " STATUS=" + (nm("STATUS", entry.status) || "-") +
       " ROUND=" + (typeof entry.round === "number" ? entry.round : 0);
     if (typeof count === "number") line += " PARTICIPANTS=" + count;
   }
@@ -509,10 +566,30 @@ function writeProjection(proj) {
   if (!fs.existsSync(lockDir)) die("内部错误：未持锁即写投影（该动词未登记进 needs_lock？）", 1);
   if (!projLockHeld) die("内部错误：未持全局投影锁即写投影（绕过了 readProjection 的取锁点？）", 1); // C1-SEAM
   pauseBeforeProjectionWrite(); // 仅测试注入点（C-1 交错），未设环境变量时第一次 existsSync 即返回
-  const tmp = P.join(blackboard, ".relay.json." + process.pid + "." + Date.now() + ".tmp");
+  // P2-4：临时名要"不可预测 + 独占创建"。旧拼法只有 pid + 毫秒（pid 空间很小、毫秒可猜），
+  // 而"投影原子写"的前提是那个 tmp 归我：黑板共享写权限的一方（injection-audit C.2 的成立前提）
+  // 抢先把同名文件建成普通文件或指向受害者文件的软链，writeFileSync 就会顺着它写下去 ——
+  // 原子替换变成"把整份投影写进别人指定的 inode"。现在名字里加随机段，并用 wx（O_CREAT|O_EXCL：
+  // 已存在即失败，绝不跟随别人预占的 inode）；撞上就换一个名字重试，rename 的覆盖语义保持不变
+  // （这里是"整份投影原子替换"，不是流痕取号，覆盖旧 relay.json 本来就是正确用法）。
+  const body = JSON.stringify(proj, null, 2) + "\n";
+  let tmp = "";
+  for (let tries = 0; tries < 8 && !tmp; tries++) {
+    const cand = P.join(blackboard, ".relay.json." + process.pid + "." + Date.now() + "." +
+      crypto.randomBytes(6).toString("hex") + ".tmp");
+    try {
+      fs.writeFileSync(cand, body, { flag: "wx" });
+      tmp = cand;
+    } catch (e) {
+      if (e.code === "EEXIST") continue; // 名字被预占：换随机段重来，绝不写进那个 inode
+      try { fs.unlinkSync(cand); } catch (ignored) {}
+      die("写 relay.json 失败: " + e.message, 1);
+    }
+  }
+  if (!tmp) {
+    die("写 relay.json 失败: 临时文件名连续 8 次被占用（黑板根有人预占 .relay.json.*.tmp？）", 1);
+  }
   try {
-    fs.writeFileSync(tmp, JSON.stringify(proj, null, 2) + "\n");
-    // 这里是"整份投影原子替换"，不是流痕取号，因此 rename 覆盖是正确用法
     fs.renameSync(tmp, projectionFile);
   } catch (e) {
     // 路径不可写/不可读等：裸抛会打印 V8 堆栈，与其他错误走 die 中文一行的行为不一致
@@ -623,6 +700,7 @@ function doJoin() {
       i += 1;
       verifier = rest[i] || "";
       if (!verifier) die("--verifier 需要平台标识", 2);
+      nm("--verifier", verifier); // P1-2：终验方名要进 VERIFIER=/WARN= 等契约位，脏名字在解析处就拒
     } else if (flag === "--max-rounds") {
       i += 1;
       const v = rest[i] || "";
@@ -695,11 +773,11 @@ function doJoin() {
   writeProjection(proj);
 
   process.stdout.write(
-    "JOINED=" + platform +
+    "JOINED=" + nm("JOINED", platform) +
     " SEQ=" + entry.seq +
     " PARTICIPANTS=" + Object.keys(entry.participants).length +
-    " TURN=" + (entry.turn || "-") + // "-" = 条目没有持柄方（手工损坏的投影），与拒绝出口同口径
-    " STATUS=" + (entry.status || "-") + "\n"
+    " TURN=" + (nm("TURN", entry.turn) || "-") + // "-" = 条目没有持柄方（手工损坏的投影），与拒绝出口同口径
+    " STATUS=" + (nm("STATUS", entry.status) || "-") + "\n"
   );
 }
 
@@ -714,6 +792,7 @@ function doPost(forceSubmit) {
       i += 1;
       toArg = rest[i] || "";
       if (!toArg) die("--to 需要平台标识", 2);
+      nm("--to", toArg); // P1-2：收件人名要进 TURN=/ERR=<code>:<p> 的码位，脏名字在解析处就拒（不静默打出一行会被下游切错的 ERR）
     } else if (flag === "--submit") {
       submit = true;
     } else if (flag === "--") {
@@ -815,9 +894,9 @@ function doPost(forceSubmit) {
 
   process.stdout.write(
     "POSTED=" + seq +
-    " TURN=" + to +
+    " TURN=" + nm("TURN", to) +
     " ROUND=" + entry.round +
-    " STATUS=" + toStatus + "\n"
+    " STATUS=" + nm("STATUS", toStatus) + "\n"
   );
 }
 
@@ -889,15 +968,19 @@ function doCheck() {
       view.REASON = "no_new"; // 区间里只有 join/phase/timeout 这类不构成介入的 kind
     }
   }
+  // 十个键全部走 nm（P1-2）：TURN/STATUS 取自投影，TAIL_KIND/TAIL_TO 取自日志尾记录 —— 这四处
+  // 都是"名字位"，而 P1-1 的白名单只管入口，老数据与手工写坏的 relay.json/00000000N.json 里
+  // 可能出现含空白或 = 的值。判出脏值时 die（码 1、stdout 一行都不出）先于这次 write 发生，
+  // 所以宁可没有判据，也不发出一行会被下游切错、甚至凭空多出第二条 PENDING= 的假判据。
   process.stdout.write(
     "PENDING=" + view.PENDING +
-    " REASON=" + view.REASON +
+    " REASON=" + nm("REASON", view.REASON) +
     " MAX_SEQ=" + view.MAX_SEQ +
     " MY_SEQ=" + view.MY_SEQ +
-    " TURN=" + view.TURN +
-    " STATUS=" + view.STATUS +
-    " TAIL_KIND=" + view.TAIL_KIND +
-    " TAIL_TO=" + view.TAIL_TO +
+    " TURN=" + nm("TURN", view.TURN) +
+    " STATUS=" + nm("STATUS", view.STATUS) +
+    " TAIL_KIND=" + nm("TAIL_KIND", view.TAIL_KIND) +
+    " TAIL_TO=" + nm("TAIL_TO", view.TAIL_TO) +
     " ROUND=" + view.ROUND +
     " MAX_ROUNDS=" + view.MAX_ROUNDS + "\n"
   );
@@ -985,6 +1068,7 @@ function doReject() {
       i += 1;
       toArg = rest[i] || "";
       if (!toArg) die("--to 需要平台标识", 2);
+      nm("--to", toArg); // P1-2：与 post 同口径，打回对象也要进 TURN= 契约位
     } else if (flag === "--") {
       if (text !== null) die("reject 只接受一条理由，重复指定了 --", 2);
       i += 1;
@@ -1032,7 +1116,8 @@ function doReject() {
   me.lastSeenSeq = seq;
   me.updatedAt = at;
   writeProjection(proj);
-  process.stdout.write("REJECTED=" + seq + " TURN=" + to + " STATUS=handoff\n");
+  // TURN 的缺省对象来自 lastSubmitter()（倒扫日志得出），是日志里的 actor —— 同样是不可信名字位
+  process.stdout.write("REJECTED=" + seq + " TURN=" + nm("TURN", to) + " STATUS=handoff\n");
 }
 
 // ---- phase：自己的阶段快照（§八 码 3 之后各方靠它标 exited，owner 据此 --confirm-exited）----
@@ -1058,7 +1143,7 @@ function doPhase() {
   entry.seq = maxLogSeq();
   entry.updatedAt = at;
   writeProjection(proj);
-  process.stdout.write("PHASE=" + want + " SEQ=" + seq + "\n");
+  process.stdout.write("PHASE=" + nm("PHASE", want) + " SEQ=" + seq + "\n");
 }
 
 // ---- stop：§九 的超时出口。杀自己的 waiter + 一条 timeout 痕把任务转 blocked ----
@@ -1083,10 +1168,18 @@ function doStop() {
   entry.updatedAt = at;
   ps[platform].updatedAt = at;
   writeProjection(proj);
-  process.stdout.write("STOPPED=" + platform + " STATUS=blocked\n");
+  process.stdout.write("STOPPED=" + nm("STOPPED", platform) + " STATUS=blocked\n");
 }
 
 // ---- status / log：§七 的只读视图（不加锁、不建目录、不写盘，与 check 同侧）----
+// P1-2 的边界说明（有意**不改形状**，与 skills/auto/SKILL.md §1.4"两个前提"、relay-protocol.md
+// §4.3 的口径配套）：下面两个函数打的是**给人和 AI 看的多行自由文本区**，不是 KEY=VALUE 判据行。
+// 其中"最后流痕 …| <正文>"与 log 每行末尾的 <正文> 直接取自 relay/{token}/log/*.json 的 text，
+// 而 text 是**任何参与方都能写**的不可信正文（含 \n 就会在这里多出一行）。因此：
+//   ① 这一段调用方**不得按行 / 按词解析**，只能整段当字符串取用（要 grep 也只 grep 自己那一行判据）；
+//   ② 真正的判据面（check 的 10 键、confirm_required 的 LAST=、waiter 的 RELAY_EXIT= 摘要行）里
+//      绝不含未转义正文 —— 那才是写侧用 nm()/oneLine 守住的契约，两个视图的形状不许向它看齐。
+// 单行化（oneLine）在这里反而是错的：人需要看见原始多行留言才知道卡在哪一步。
 const padEnd = (v, n) => {
   const str = String(v);
   return str.length >= n ? str : str + " ".repeat(n - str.length);
@@ -1274,7 +1367,7 @@ function doWipe() {
       if (foreignLockHolder()) return refuseForeignLock();
       removeTokenDir(deleted);
       if (all) removeTaskPeriphery(deleted);
-      process.stdout.write("WIPED=" + token + " DELETED=" + deleted.join(" ") + " NOTE=residue_cleaned\n");
+      process.stdout.write("WIPED=" + nm("WIPED", token) + " DELETED=" + deleted.map(oneLine).join(" ") + " NOTE=residue_cleaned\n");
       return;
     }
     rejectWith("no_entry");
@@ -1302,12 +1395,16 @@ function doWipe() {
   if (entry.status === "blocked" && !force) {
     // §十：blocked 不自动擦，要人二次确认。确认行必须把现场摊开——轮次、状态、最后一条流痕正文
     // （多半就是卡住的原因），否则人只能看到"有个任务卡住了"，判断不了该不该删。
+    // P1-2：LAST= 是整份契约里**唯一承载黑板正文**的键（tail.text 来自 relay/{token}/log/ 里
+    // 任何人写下的留言）。以前这里借 JSON.stringify 顺带兜住了换行与引号——那是 JSON 语法的巧合，
+    // 不是契约，也没人钉着它。现在显式走 oneLine（\n / \r / \t 落成两字符字面量、控制字符按
+    // \u00XX、双引号转义），行尾不再有真换行：人照样读得懂卡住的原因，下游却再也切不出第二行。
     const probe = maxLogSeq(true);
     const tail = probe > 0 ? readRecord(probe) : null;
     process.stdout.write("ERR=confirm_required" +
       " ROUNDS=" + (typeof entry.round === "number" ? entry.round : 0) +
-      " STATUS=blocked" +
-      " LAST=" + JSON.stringify((tail && tail.text) || "") + "\n");
+      " STATUS=" + nm("STATUS", entry.status) +
+      " LAST=\"" + oneLine((tail && tail.text) || "") + "\"\n");
     process.stderr.write("blocked 需二次确认：核对上面现场后用 `wipe --force` 确认擦除\n");
     process.exitCode = 1;
     return;
@@ -1331,7 +1428,9 @@ function doWipe() {
   if (foreignLockHolder()) return refuseForeignLock(); // I-4：不删别人正持有的锁
   removeTokenDir(deleted);
   if (all) removeTaskPeriphery(deleted);
-  process.stdout.write("WIPED=" + token + " DELETED=" + deleted.join(" ") + "\n");
+  // DELETED= 的每一项都可能来自 readdirSync（黑板里别人建的文件名）——真换行会把单行契约劈成两行，
+  // 所以和 LAST= 同样过 oneLine（空格是清单本身的分隔符，保持不变）。
+  process.stdout.write("WIPED=" + nm("WIPED", token) + " DELETED=" + deleted.map(oneLine).join(" ") + "\n");
 }
 
 // 锁身份核对失败时的统一出口（I-4）。为什么不是"整次 wipe 事前拒绝"：写投影靠全局锁（C-1 修复）
@@ -1500,16 +1599,23 @@ function doRebuild() {
   if (damaged) entry.round += damaged;
   entry.seq = probe; // 不变式：投影 seq 恒等于日志最大 seq
   if (typeof last === "object" && last && typeof last.at === "string") entry.updatedAt = last.at;
+  // P1-2 的写侧纵深断言，位置**排在写盘之前**：rebuild 的名字位（owner/verifier/turn/status）全部
+  // 来自日志重放，而日志里的 actor/to 是对端自报或手工写坏的数据。脏名字一旦复原进 relay.json，
+  // 之后每一次 check/post 都会被 nm 拦下（等于把一次可修的损坏变成永久不可用），所以这里就响亮失败。
+  nm("OWNER", entry.owner);
+  nm("VERIFIER", entry.verifier);
+  nm("TURN", entry.turn);
+  nm("STATUS", entry.status);
   proj.relays[token] = entry;
   writeProjection(proj);
   process.stdout.write(
     "REBUILT=" + probe +
     " PARTICIPANTS=" + Object.keys(entry.participants).length +
-    " TURN=" + (entry.turn || "-") +
-    " STATUS=" + entry.status +
+    " TURN=" + (nm("TURN", entry.turn) || "-") +
+    " STATUS=" + nm("STATUS", entry.status) +
     " ROUND=" + entry.round +
-    " OWNER=" + entry.owner +
-    " VERIFIER=" + entry.verifier +
+    " OWNER=" + nm("OWNER", entry.owner) +
+    " VERIFIER=" + nm("VERIFIER", entry.verifier) +
     " MAX_ROUNDS=" + entry.maxRounds + "\n"
   );
 }
