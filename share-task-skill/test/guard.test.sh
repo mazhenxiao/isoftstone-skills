@@ -191,4 +191,48 @@ relay claude post "给 oc 的留言" >/dev/null
 relay oc ack >/dev/null
 relay bob join >/dev/null
 assert_contains "已 ack 的留言不复活" "$(relay oc check)" "PENDING=0 REASON=no_new"
+# ---- 日志区读不出（非 ENOENT）必须降级，不许 die（Task 3 评审 Important 1）----
+# log 目录被改成普通文件 → readdirSync 抛 ENOTDIR。写侧 die 是对的（无声降级会丢流痕），
+# 读侧 die 会让 waiter 拿到 rc=1 + 空 stdout，Task 5/9 依赖的"10 键永远都在"就此塌陷。
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+rm -rf "$BB/relay/report/log"; printf 'not-a-dir' > "$BB/relay/report/log"
+out="$(relay oc check 2>"$BB/log.err")"; log_rc=$?
+assert_eq "日志区不可读时 check 退出码 0" "$log_rc" "0"
+assert_contains "日志区不可读 → PENDING=0 REASON=missing" "$out" "PENDING=0 REASON=missing"
+assert_contains "日志区不可读 → WARN=log_unreadable" "$(cat "$BB/log.err")" "WARN=log_unreadable"
+assert_eq "日志区不可读只写一行 WARN" "$(wc -l <"$BB/log.err" | tr -d ' ')" "1"
+assert_eq "日志区不可读时 10 键仍齐全" "$(_missing_keys "$out")" ""
+assert_contains "日志区不可读时数值键归零（不谎报进度）" "$out" "MAX_SEQ=0 MY_SEQ=2"
+assert_contains "日志区不可读时投影状态照实回显" "$out" "TURN=oc STATUS=handoff"
+assert_contains "日志区不可读时轮次照实回显" "$out" "ROUND=1 MAX_ROUNDS=12"
+assert_contains "日志区不可读时不动日志区原文" "$(cat "$BB/relay/report/log")" "not-a-dir"
+# 终态优先于日志读不出：waiter 要靠 terminal 出码 3 干净退出，不能因为日志脏了就干等到超时
+_set_status approved
+assert_contains "日志脏且投影终态 → 仍报 terminal" "$(relay oc check 2>/dev/null)" "PENDING=0 REASON=terminal"
+# ---- 投影写者同样必须持锁（Task 3 评审 Important 3）----
+# ack 是纯投影写（不写流痕，所以 appendLog 的断言拦不到它）。绕过 relay.sh 直接调 core 模拟
+# "needs_lock 漏登记 ack"：未持锁的读-改-写会把持锁者刚写进去的参与者整块撕掉。
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null # 让水位确实落后，未持锁的 ack 若真写下去会留下可见差异
+before_proj="$(cat "$BB/relay.json")"
+out="$(node "$ROOT/scripts/relay-core.cjs" "$BB" report oc ack 2>"$BB/wp.err")"; wp_rc=$?
+assert_eq "未持锁写投影 → 退出码 1" "$wp_rc" "1"
+assert_contains "未持锁写投影响亮报错" "$(cat "$BB/wp.err")" "未持锁即写投影"
+assert_eq "未持锁写投影不改 relay.json" "$(cat "$BB/relay.json")" "$before_proj"
+assert_eq "未持锁写投影不留临时文件" "$(ls "$BB"/.relay.json.* 2>/dev/null | wc -l | tr -d ' ')" "0"
+# 正面：ack 必须像 post 一样排队等锁，而不是抢在持锁者中间写
+relay oc ack >/dev/null                 # 先跑通一次正常路径，排除排队失败另有原因
+relay bob join >/dev/null               # 第三方推进 maxSeq（claude 此时不持柄，post 会被拒）
+holding="$(cat "$BB/relay.json")"
+mkdir "$BB/relay/report/.lock"
+( relay oc ack >"$BB/ack.wait" 2>/dev/null ) &
+ack_pid=$!
+sleep 1
+assert_eq "别人持锁时 ack 仍在排队（没抢先写）" "$(kill -0 "$ack_pid" 2>/dev/null && echo running || echo done)" "running"
+assert_eq "排队期间投影一个字节没动" "$(cat "$BB/relay.json")" "$holding"
+rmdir "$BB/relay/report/.lock"
+wait "$ack_pid"
+assert_contains "松锁后 ack 正常完成" "$(cat "$BB/ack.wait")" "ACKED=4"
+assert_no_file "ack 用完释放锁" "$BB/relay/report/.lock"
 done_testing

@@ -133,6 +133,9 @@ function readProjectionForRead() {
 }
 
 function writeProjection(proj) {
+  // 写投影同样必须持锁（§九）。ack 是"只写投影、不写流痕"的动词，appendLog 的断言拦不到它，
+  // needs_lock 一旦漏登记，这里响亮失败而不是静默撕掉持锁者刚写进去的参与者。
+  if (!fs.existsSync(lockDir)) die("内部错误：未持锁即写投影（该动词未登记进 needs_lock？）", 1);
   const tmp = P.join(blackboard, ".relay.json." + process.pid + "." + Date.now() + ".tmp");
   try {
     fs.writeFileSync(tmp, JSON.stringify(proj, null, 2) + "\n");
@@ -146,13 +149,16 @@ function writeProjection(proj) {
 }
 
 // ---- 流痕 append-only：先按日志实际最大 seq 探号，再用 wx 独占创建（§五 并发写必须解决）----
-function maxLogSeq() {
+// soft 为真时是读侧口径：日志区存在但读不出（被改成文件、权限异常）返回 -1 而不是 die，
+// 由 check 折成 REASON=missing + WARN。写侧永远走 die——无声降级会把流痕丢在空气里。
+function maxLogSeq(soft) {
   let names;
   try {
     names = fs.readdirSync(logDir);
   } catch (e) {
-    if (e.code !== "ENOENT") die("读取日志区失败: " + e.message, 1);
-    return 0;
+    if (e.code === "ENOENT") return 0; // 还没有日志区：正常的空现场
+    if (soft) return -1;
+    die("读取日志区失败: " + e.message, 1);
   }
   let max = 0;
   for (const name of names) {
@@ -166,15 +172,16 @@ function maxLogSeq() {
 }
 
 // 尾部流痕扫描（check 用）：MAX_SEQ 与尾记录只能来自日志（§五 日志为准），投影坏了也照得见。
-// 日志区不存在 → 全 0/空；尾文件读不出或 JSON 坏了 → kind/to 留空（判据自然落到"尾记录不构成
-// 介入"），绝不因为现场脏就抛栈——check 是 waiter 的输入，必须永远给得出一个形状。
+// 日志区不存在 → 全 0/空；日志区读不出 → unreadable（check 据此折成 missing）；尾文件读不出或
+// JSON 坏了 → kind/to 留空（区间扫描会跳过它，不遮蔽更早的留言），绝不因为现场脏就抛栈——
+// check 是 waiter 的输入，必须永远给得出一个形状。
 function tailFromLog() {
-  const max = maxLogSeq();
-  const tail = { max: max, kind: "", to: "" };
-  if (!max) return tail;
+  const probe = maxLogSeq(true);
+  const tail = { max: probe > 0 ? probe : 0, kind: "", to: "", unreadable: probe < 0 };
+  if (probe <= 0) return tail;
   let rec;
   try {
-    rec = JSON.parse(fs.readFileSync(P.join(logDir, pad9(max) + ".json"), "utf8"));
+    rec = JSON.parse(fs.readFileSync(P.join(logDir, pad9(probe) + ".json"), "utf8"));
   } catch (e) {
     return tail;
   }
@@ -449,7 +456,8 @@ function doPost(forceSubmit) {
 //   PENDING=1|0 REASON=<new_msg|not_my_turn|no_new|terminal|missing> MAX_SEQ=<n> MY_SEQ=<n>
 //   TURN=<p> STATUS=<s> TAIL_KIND=<k> TAIL_TO=<p> ROUND=<n> MAX_ROUNDS=<n>
 // 取值来源分工（§五 日志为准）：MAX_SEQ / TAIL_* 扫日志目录得出，STATUS / TURN / MY_SEQ 读投影；
-// 投影读不出或损坏 → REASON=missing + 一行 WARN=projection_unreadable + rc 仍 0（降级不是拒绝）。
+// 投影读不出或损坏 → REASON=missing + 一行 WARN=projection_unreadable + rc 仍 0（降级不是拒绝）；
+// 日志区整体读不出 → 同样 missing + WARN=log_unreadable（终态仍优先于它，waiter 要靠 terminal 退出）。
 // TURN/STATUS 缺失用 "-"（沿用 rejectWith 的既有口径），TAIL_* 用空串（§五 统一 9 键里 to 的
 // 填充值本来就是空串），数值缺失用 0。
 function doCheck() {
@@ -484,6 +492,11 @@ function doCheck() {
     // 且 brief 的 Step 1 测试正是按这个顺序钉的（发起方 post 后自查 → not_my_turn）。
     if (own(TERMINAL_STATUS, entry.status)) {
       view.REASON = "terminal"; // Task 5 靠它出码 3
+    } else if (tail.unreadable) {
+      // 日志区读不出 → 水位无从判定，宁可回答"判不了"，也不让 waiter 误以为该动手或白等超时。
+      // 终态仍优先：投影说得出"已经结束了"，比日志读不出更能让 waiter 干净退出。
+      view.REASON = "missing";
+      process.stderr.write("WARN=log_unreadable 日志区读不出，check 按缺失降级（复原请跑 rebuild）\n");
     } else if (!own(ACTIONABLE_STATUS, entry.status)) {
       view.REASON = "no_new"; // running / idle / 脏 status：不是终态，但也不该动手
     } else if (entry.turn !== platform) {

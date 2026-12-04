@@ -48,10 +48,12 @@ usage() {
          TURN=<p> STATUS=<s> TAIL_KIND=<k> TAIL_TO=<p> ROUND=<n> MAX_ROUNDS=<n>
          十个键每次调用都在（缺值给 - / 空串 / 0），解析方不必分支判键；判据本体：
            PENDING=1 ⟺ status ∈ {handoff,verifying} && turn == 我 && MAX_SEQ > MY_SEQ
-                        && TAIL_KIND ∈ {msg,reject} && (TAIL_KIND == reject || TAIL_TO == 我)
+                        && 区间 (MY_SEQ, MAX_SEQ] 内存在一条 kind == reject
+                           或 (kind == msg && to == 我) 的记录（不看它是不是尾记录）
          MAX_SEQ/TAIL_* 扫日志得出（日志为准），STATUS/TURN/MY_SEQ 读投影得出。
          条目不存在或投影读不出/损坏 → PENDING=0 REASON=missing 且退出码仍为 0：读侧只降级、
-         永不重建投影；损坏（非缺失）时另往 stderr 打一行 WARN=projection_unreadable
+         永不重建投影；损坏（非缺失）时另往 stderr 打一行 WARN=projection_unreadable。
+         日志区整体读不出同样折成 missing + WARN=log_unreadable，但终态优先（waiter 靠 terminal 退出）
   ack    ACKED=<seq> 推进后的水位（只前进不回退）；终态下仍允许（读到码 3 后要推水位再标 exited）
 被拒时首行 ERR=<code>（退出码 1，日志与投影零新增；按守卫顺序排列）:
   no_entry 条目不存在            terminal 已 approved/blocked（闸 5）

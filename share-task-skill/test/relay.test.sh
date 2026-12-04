@@ -201,7 +201,8 @@ assert_eq "探针副本已去掉未持锁断言（否则两个写者会串行化
 assert_contains "探针副本已插入 EEXIST 标记（否则测不到分支）" "$(cat "$probe_core")" "OEXCL_RETRY"
 assert_contains "探针副本已加宽探号→写号窗口（真实窗口只有纳秒级，不加宽基本撞不上）" "$(cat "$probe_core")" "while (Date.now() - t0 < 50)"
 assert_contains "探针副本未改动取号 flag" "$(cat "$probe_core")" 'flag: "wx"'
-assert_eq "生产 core 仍保留未持锁断言（不给生产开后门）" "$(grep -c 'existsSync(lockDir)' "$ROOT/scripts/relay-core.cjs")" "1"
+assert_contains "生产 core 保留未持锁写流痕断言（不给生产开后门）" "$(cat "$ROOT/scripts/relay-core.cjs")" "未持锁即写流痕"
+assert_contains "生产 core 保留未持锁写投影断言" "$(cat "$ROOT/scripts/relay-core.cjs")" "未持锁即写投影"
 probe_ts="$(date +%Y-%m-%dT%H:%M:%S%z)"
 markers=0
 probe_round=0
