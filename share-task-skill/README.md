@@ -299,7 +299,7 @@ A: --confirm-exited 确认全员退出 → --wipe             → 擦掉 relay/{
 
 三个要点：
 
-- **状态是事件溯源的**：`relay/{token}/log/*.json` 是唯一真相（append-only、`O_EXCL` 取号，并发不丢痕），`relay.json` 只是可重建的投影（`auto --rebuild`）。接力只写这两个命名空间，**永不碰 `index.json` 与 `topics/`**，所以 push/pull 链路不受影响，可并行使用
+- **状态是事件溯源的**：`relay/{token}/log/*.json` 是唯一真相（append-only、`O_EXCL` 取号，并发不丢痕），`relay.json` 只是可重建的投影（`auto --rebuild`，保真边界见 `references/relay-protocol.md` §4.4——纯由 `ack` 前进的水位复原不回来）。接力只写这两个命名空间，**运行期永不写 `index.json` 与 `topics/`**，所以 push/pull 链路不受影响，可并行使用；唯一会删 `topics/` 的是 `auto --wipe --all` 这条显式收尾（只删本 token 的队列）
 - **不会死循环**：介入判据只有一条（持柄 + 区间 `(MY_SEQ, MAX_SEQ]` 内有给自己的痕），水位只由 `ack`/`post` 推进；六道闸（单写权、条目即租约、轮次上限、ping-pong 指纹、终态不可回退、waiter 单实例）把所有异常路径收敛到 `approved` / `blocked` 两个终态
 - **唤醒靠后台任务退出码**：`waiter.sh` 用 1/3/4/5/6/2 六个码把"该干什么"交给会话，退出前必打一行 `RELAY_EXIT=…`。不具备后台通知能力的平台退化为前台阻塞调用，接力语义不变（两档模板见 `references/relay-protocol.md` §九）
 

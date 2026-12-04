@@ -30,12 +30,17 @@
 ```
 {blackboard}/
 ├── relay.json                          # 投影：当前状态，可从日志重建（+ tombstones）
-└── relay/{token}/
-    ├── log/000000003.json              # 流痕：append-only，写完不可变，9 位零填充 seq
-    └── .waiter-{platform}.pid          # waiter 单实例锁（闸 6），由 waiter 自己维护
+└── relay/
+    ├── .lock/pid                       # 全局投影锁（node 侧），保护 relay.json 的读-改-写
+    └── {token}/
+        ├── log/000000003.json          # 流痕：append-only，写完不可变，9 位零填充 seq
+        ├── .lock/owner                 # token 锁（bash 侧），内容是持锁 shell 的 pid
+        └── .waiter-{platform}.pid      # waiter 单实例锁（闸 6），由 waiter 自己维护
 ```
 
-与 push/pull 的三套命名空间**互不感知**：接力**永不写 `index.json`、永不碰 `topics/`**（§四）。因此同一 token 上可以并行跑普通 `set`/`get`/`consume`，接力期间它们的行为与没有接力时一致。
+两把 `.lock` 的契约（自旋参数、抢占规则、超时出口）见 §5.4。第三方实现时**不要**把锁做成文件锁或 advisory lock——它们是 `mkdir` 目录，靠目录创建的原子性互斥。
+
+与 push/pull 的三套命名空间**互不感知**：接力**永不写 `index.json`、永不碰 `topics/`**（§四）——任何接力的**运行期**动作都不写它们，唯一会读删 `topics/` 的是 `wipe --all` 这一条显式的人工收尾（§十一 第 7 条）。因此同一 token 上可以并行跑普通 `set`/`get`/`consume`，接力期间它们的行为与没有接力时一致。
 
 ## 二、`relay.json`（投影）字段表
 
@@ -76,7 +81,7 @@
 | `.verifier` | string | 首次 `join` | 终验方，缺省 = 发起方自己；`--verifier <p>` 只在**建条目那一次**生效 |
 | `.turn` | string | `post` / `reject` | **当前持柄方**。同一时刻只有一个；`-` 表示条目没有持柄方（手工损坏的投影）= 谁都不能写 |
 | `.seq` | number | 每次写 | 不变式：**恒等于日志区最大 seq** |
-| `.round` | number | `post` | 一次交柄 +1（`reject` 不涨轮次）；与 `maxRounds` 比较即闸 3 |
+| `.round` | number | `post` / `submit` | 一次交柄 +1（`reject` / `blocked` 都不涨轮次）；与 `maxRounds` 比较即闸 3。`rebuild` 重放时它**只由 `msg` / `reject` 痕的 `round` 赋值**，所以那两类痕写错方向会直接改变闸 3 的读数（见 §3.1 `round` 行） |
 | `.maxRounds` | number | 首次 `join` | 缺省 `12`；运行期无出口改，要改只能 `--wipe` 后重开 |
 | `.createdAt` / `.updatedAt` | string | — | ISO8601 本地时区。实测格式是 `+0800`（**offset 不带冒号**，解析方别按 `+08:00` 硬编码） |
 | `.participants.<p>.role` | string | `join` | `owner`（= owner 自己）/ `peer` |
@@ -114,7 +119,7 @@
 | `actor` | 写这条痕的平台 = 调用方自己 |
 | `kind` | 见 §3.2 |
 | `to` | 收件人；不适用的填**空串**（`approve` 的 `to` 是 `""`，`join` / `phase` 的 `to` 是自己） |
-| `round` | 落痕那一刻的轮次快照（**不是**"这次是第几轮"） |
+| `round` | 落痕那一刻 `entry.round` 的值。**例外只有一个**：`kind == "msg"`（`post` / `submit`）的痕带的是**自增之后**的值——`doPost` 先 `entry.round += 1` 再 `makeRecord`（实测 seq3 `round=1`、seq4 `round=2`）。`join` / `approve` / `reject` / `blocked` / `phase` / `exit` / `timeout` 都是同值快照（`reject` 与 `blocked` 都不涨轮次，源码注释写明"这次交柄压根没发生"） |
 | `from` / `to_status` | 这次事件前后的 `status`；`join` 不改状态，故 `from == to_status` |
 | `text` | 正文；不适用时填 `""`（`join` / `approve` 无正文，实测 `log` 视图里显示为空） |
 
@@ -137,9 +142,9 @@
 
 **刻意不落痕的动词**（实测：跑完 `log --all` 条数不变）：
 
-- `ack` —— 只改投影水位，**§五 的 8 种 kind 里没有 ack**；但它是 `relay.json` 的读-改-写，所以与 `join`/`post` 抢同一把 `mkdir` 锁
-- `check` / `status` / `log` —— 纯只读，不加锁、不建目录、不写盘
-- `rebuild` —— 只读日志重放，不写流痕、不动别人的条目
+- `ack` —— 只改投影水位，**§五 的 8 种 kind 里没有 ack**；但它是 `relay.json` 的读-改-写，所以与 `join`/`post` 抢同一把 `mkdir` 锁（两把锁的清单见 §5.4）
+- `check` / `status` / `log` —— 纯只读，**两把锁都不加**、不建目录、不写盘
+- `rebuild` —— 只读日志、不写流痕；但它**要写投影**（只覆盖本 token 的条目，其余 token 原样保留），所以与 `post` 同锁，且受 §4.4 的保真边界约束
 
 `blocked` 与 `timeout` 是两个不同的 kind（实测文本：`max_rounds: 3>2` / `ping_pong: claude->oc` vs `stop` 的理由原文），`rebuild` 靠 `to_status` 复原，不要合并。
 
@@ -176,7 +181,7 @@ PENDING=1 REASON=new_msg MAX_SEQ=4 MY_SEQ=2 TURN=oc STATUS=handoff TAIL_KIND=joi
 - `approve` / `reject` 同样守柄：终验方持柄时 `oc approve` 得 `ERR=not_your_turn`（实测，先于 `not_verifier`）。守卫顺序是 **条目存在 → 非终态 → 持柄 → 动词专属**
 - `TURN=-` 一律 fail-closed（无人持柄 = 谁都不能写），不要兜底铸一个默认持柄方
 - 任何路径都不会把柄交给自己（含 `--submit` 且 `verifier` 就是自己）→ `ERR=self_delivery`（实测）
-- **`stop` 是唯一不要求持柄的写动词**：攒满超时、需要急停的那一方恰恰是等不到对端的非持柄方。实测 `claude` 持柄时 `oc stop "等不到对端"` → `STOPPED=oc STATUS=blocked` 成功；但它要求**自己已 join**，且终态排在前面（已 blocked 的条目上再 stop → `ERR=terminal`）
+- **免持柄的写动词只有 `stop` 和 `phase` 两个**：判据是 `guardWrite(entry, requireTurn, allowTerminal)` 的第二个实参——`relay-core.cjs` 里它只有 5 个调用点，`post`(740) / `approve`(942) / `reject`(1003) 传 `true`，**`phase`(1049) / `stop`(1072) 传 `false`**。之所以留这两条口子：攒满超时、需要急停的那一方恰恰是等不到对端的非持柄方；而 §十二 的收尾序列要求**各方**都写得出自己的 `phase exited`。实测 `claude` 持柄时 `oc stop "等不到对端"` → `STOPPED=oc STATUS=blocked` 成功、`oc phase working` → `PHASE=working SEQ=4` 成功。两者仍要求**自己已 join**（否则 `ERR=no_such_participant:<p>`），且终态守卫排在前面（已 blocked 的条目上再 stop → `ERR=terminal`）；`phase` 的终态豁免只给 `exited` 一个值
 
 ### 4.3 水位语义（最容易做成死循环的地方）
 
@@ -211,7 +216,16 @@ PENDING=1 REASON=new_msg MAX_SEQ=4 MY_SEQ=2 TURN=oc STATUS=handoff TAIL_KIND=joi
 
 ### 4.4 事件溯源
 
-`log/*.json` 写完不可变，是**唯一真相**；`relay.json` 只是投影。投影可疑就 `rebuild`（实测从日志完全复原 `TURN/ROUND/STATUS/PARTICIPANTS/OWNER/VERIFIER/MAX_ROUNDS`，且保留各方 `lastSeenSeq`），**绝不要手工编辑 `relay.json`**——手工改坏会让 `post` 拿 `not_your_turn`、`reject` 拿 `no_recipient`。
+`log/*.json` 写完不可变，是**唯一真相**；`relay.json` 只是投影。投影可疑就 `rebuild`，但它**不是无损操作**，边界照 `replayInto` / `doRebuild` 说清：
+
+- **重放复原得到的**：`TURN` / `STATUS` / `ROUND` / `PARTICIPANTS`（含各方 `phase`）/ `CREATEDAT` 由痕序列推出，实测与"没崩过的现场"逐字段一致（`REBUILT=3 PARTICIPANTS=2 TURN=oc STATUS=handoff ROUND=1 OWNER=claude VERIFIER=claude MAX_ROUNDS=5`——注意 `MAX_ROUNDS=5` 是原值，没被抬回默认 12）。
+- **`OWNER` / `VERIFIER` / `MAX_ROUNDS` 只由"首次建条目那条 `join` 痕"携带**（`turn` / `verifier` / `maxRounds` 三键）。那条痕（`log/000000001.json`）读不出时 rebuild **拒绝兜底**：`ERR=rebuild_damaged` + 退码 1，绝不凭空把 `maxRounds` 抬回 12（那等于拆掉闸 3）。此时必须人工补参数：`rebuild --owner <p> --max-rounds <n> [--verifier <p>]`（`--verifier` 缺省 = owner），补了才落 `WARN=rebuild_facts_from_args`；反过来首条读得出时给这三个 flag 会被忽略（`WARN: 首条流痕读得出条目事实…以日志为准`）。
+- **`lastSeenSeq`（水位）只前进于"带痕的读"**：`join` / `msg` / `reject` / `approve` / `blocked` / `timeout` 会把作者的 `lastSeenSeq` 推到那条痕的 seq，`phase` / `exit` 不推。**纯由 `ack` 前进的水位复原不回来**——`ack` 一条痕都不落（§3.2），重放器无从得知。实测：`oc ack` 后 `MY_SEQ=3 REASON=no_new`，删掉 `relay.json` 再 `rebuild` → `MY_SEQ=2 PENDING=1 REASON=new_msg`，即**水位回退一格、下一次唤醒会重复**。所以把 rebuild 当修复手段之前先记好水位，或接受一次重复唤醒（这正是 §4.3 "读痕之前不 ack" 警告的反面现场）。
+- **`relay.json` 整份读不出时 rebuild 自己也跑不动**：它第一步就要读这份文件，实测 `rc=1` + `ERROR: relay.json 已损坏，拒绝按空投影覆盖（其他 token 的条目会静默丢失）。恢复三步：① `mv relay.json relay.json.broken` 留住证据 ② 对每个还在跑的 token 逐个 `rebuild` ③ 与 `relay.json.broken` 核对后再删。
+- 该区日志还在但 tombstone 已有案底 → `ERR=resurrect_denied`（那是 wipe 没收尾干净的残骸，正确动作是再跑一次 `wipe` 走 `NOTE=residue_cleaned`，不是把条目复原回去）。
+- 重放只动本 token 的条目，其余 token 原样保留；期间它持全局投影锁（§5.4）。
+
+**绝不要手工编辑 `relay.json`**——手工改坏会让 `post` 拿 `not_your_turn`、`reject` 拿 `no_recipient`。
 
 ## 五、命令面：`relay.sh`（§七 / §八，权威 = `relay.sh --help`）
 
@@ -273,6 +287,27 @@ $ relay.sh "$BB" report claude log 3
 - `reject` 缺省打回给"最近一次把柄交给我的人"（倒扫日志得出，投影里没有这个字段）
 - 两方场景 `post` 可省 `--to`（自动给对方）；**≥3 方必须显式 `--to`**，否则 `ERR=to_required`（实测）
 - 参数/环境错误走 **stderr `ERROR: …` + 退码 2**，且一个文件都不写：blackboard 为空/不存在、token/platform 非法、未知子命令、verb 参数个数不对、非法 phase 值（实测 `ERROR: phase 需要一个阶段值（idle|working|waiting|done|exited）: sprinting`）、`relay-core.cjs` 缺失（退码 1）、无 node（退码 1）
+- **但 stderr 上的 `ERROR: …` 不等于退码 2**：抢锁失败也走这一通道，退码是 **1**，既不在上面这份清单里、也不是 §6.1 的 `ERR=` 码——两把锁各有一条独立出口，见 §5.4
+
+### 5.4 两把锁与取锁顺序（互斥契约的参数，第三方照此可实现）
+
+`relay.sh` 与 `relay-core.cjs` 各持一把 `mkdir` 锁（macOS 无 `flock`，`mkdir` 是 POSIX 原子操作）。**顺序恒为 token → global，绝不反向**：bash 先拿到 token 锁才起 node，node 持全局锁期间不再申请任何 token 锁（`relay-core.cjs` 里根本没有建 token 锁的代码）。等待图只有一条边 ⇒ 无死锁。
+
+| | **① token 锁** | **② 全局投影锁** |
+|---|---|---|
+| 路径 | `relay/{token}/.lock` | `relay/.lock` |
+| 实现处 | `relay.sh:200-257`（bash） | `relay-core.cjs:94-189`（node） |
+| 保护对象 | 同一个 token 的"写痕 + 改投影"整次调用 | `relay.json` 的**读→改→写回**整段（它是全局单文件，按 token 的锁防不住跨 token 的丢更新） |
+| 取锁点 | `needs_lock` 命中的 **10 个 verb**：`join / post / submit / ack / approve / reject / phase / stop / wipe / rebuild` | `readProjection()` 一处（`:193`），调用者正是上面那 10 个 verb 的 9 个 handler |
+| 不取锁 | `check / status / log`（纯只读，不建目录、不写盘） | 同左：读侧走 `readProjectionForRead()`，**两把锁都不碰**，所以 waiter 的轮询不会被写者排队拖住 |
+| 自旋 | 最多 `200` 次，每次 `sleep 0.1s`（名义 20s；实测含 `date`/`stat` 子进程开销约 **31s** 才判超时） | 有界等待 `15000ms`；前 50 轮每轮 `20ms`，之后退避到 `100ms` |
+| 陈旧抢占 | 锁目录 mtime 距今 **≥ 10s**（`LOCK_STALE_SEC=10`）→ `rm -rf` 后重试；`stat -f %m` 失败退 `stat -c %Y`，都拿不到则视为 0（不抢占） | 两个条件任一：`.lock/pid` 里的进程已死（`kill(pid,0)` 抛非 EPERM；EPERM = 进程在但不属于本用户），或锁目录 mtime 距今 **≥ 10000ms** |
+| 锁身份标记 | `.lock/owner` = 持锁 shell 的 `$$` | `.lock/pid` = 持锁 node 的 `process.pid` |
+| 释放 | `trap EXIT/INT/TERM` → `release_lock`，且**只删自己那一把**（`owner` 为空或等于 `$$` 才 `rm -rf`；被抢占后 owner 已是别人，不碰）；INT/TERM 放锁后显式 `exit 130/143` | `process.on("exit")` + `SIGINT`→`exit 130` + `SIGTERM`→`exit 143` 都调 `releaseProjLock`；同样只删自己的（`pid` 读不出来时按"自己的"处理，避免一次写失败把锁挂满 10s） |
+| 超时出口 | stderr `ERROR: 获取 relay 锁超时（对端进程可能卡死）: relay/{token}/.lock` + **退码 1**（实测 31s 后复现） | stderr `ERROR: 等待全局投影锁超时（15s，持锁进程可能卡死）: relay/.lock（当前主人 pid=<n>）` + **退码 1**（实测 15s 复现） |
+
+配套的两条断言也要照抄：`appendLog()` 开头检查 `relay/{token}/.lock` 是否存在，不在就 `ERROR: 内部错误：未持锁即写流痕（该动词未登记进 needs_lock？）` + 退码 1（新加写动词却漏登记 `needs_lock` 时响亮失败，而不是静默无锁写）；`wipe` 删目录前核对 `.lock/owner`，主人是活着的别人就停在删目录之前，回 `ERR=lock_taken`（§6.1）。
+
 
 ## 六、写侧 `ERR=` 与读侧 `REASON=` 是两个命名空间（§八）
 
@@ -280,7 +315,7 @@ $ relay.sh "$BB" report claude log 3
 - **读侧**：`REASON=<value>` 出现在 `check` 的 KEY=VALUE 行里（或 waiter 的退出摘要里），退出码仍是 **0**
 - 同一个"条目不存在"，写侧是 `ERR=no_entry`、读侧是 `REASON=missing`——**同一件事的两个出口，不要混进一张表查**
 
-### 6.1 写侧 `ERR=`（`relay.sh`，共 18 个码，从 `relay-core.cjs` 的出口逐个核过）
+### 6.1 写侧 `ERR=`（`relay.sh`，共 20 个码，从 `relay-core.cjs` 的出口逐个核过）
 
 | ERR | 触发条件 | 外平台该做什么 |
 |---|---|---|
@@ -290,7 +325,7 @@ $ relay.sh "$BB" report claude log 3
 | `self_delivery` | 收件人 = 自己（含 `--submit` 且 verifier 是自己） | 终验方持柄时应 `approve` / `reject`，不是再交一次柄 |
 | `to_required` | 参与方 ≥3 且没显式 `--to` | 向人确认下一棒给谁，再带 `--to` 重发同一条 |
 | `no_peer` | 除自己外没有参与方时 `post` | **叫同伴先 join**，别改发别人、别硬等 |
-| `no_such_participant:<p>` | `<p>` 不是参与方。两个语境：① `post/reject --to` = 收件人没加入；② `ack/phase/stop` 复用此码 = **你自己还没 join**（实测 `bob ack` → `ERR=no_such_participant:bob`，它不会静默建参与者） | ①叫该同伴先 join；②先带地址 join 一次再重跑 |
+| `no_such_participant:<p>` | `<p>` 不是参与方。**三个**语境：① `post/reject --to` = 收件人没加入；② `ack/phase/stop` 复用此码 = **你自己还没 join**（实测 `bob ack` → `ERR=no_such_participant:bob`，它不会静默建参与者）；③ **`wipe` 的身份闸门** = 调用方既不是 `owner`/`verifier` 也不在参与表里（实测 `bob wipe --force` 在 `running` 条目上 → `ERR=no_such_participant:bob TURN=claude STATUS=running ROUND=0 PARTICIPANTS=2` + 一行中文说明，日志/投影/tombstone **零写入**；`--force` 不是身份通行证，且这道闸排在 `not_terminal` 之前）。唯一不设身份的地方是"条目已摘 + tombstone 在 + 日志区还在"的残骸分支——那里没有条目可判身份，拦死就没人能收尾 | ①叫该同伴先 join；②先带地址 join 一次再重跑；③**交给 owner/verifier 去擦**，不要换个平台名硬试 |
 | `verifying_use_reject` | `status=verifying` 下 `post` 交柄 | 终验阶段只有 `approve` / `reject` 两个出口 |
 | `max_rounds` | 闸 3：这次交柄会让 `round > maxRounds` → 同时写 `kind=blocked` 痕转终态 | **停手交人**，把 `rounds` 与最后流痕复述给人；不要降轮次重试 |
 | `ping_pong` | 闸 4：同方向上一条 `kind=msg` 正文指纹与本次相同 → 同上转 blocked | 补新的实质信息，或承认卡住交人；**不要换个措辞骗过指纹** |
@@ -302,6 +337,26 @@ $ relay.sh "$BB" report claude log 3
 | `confirm_required` | `blocked` 上 `wipe` 没带 `--force`（同行回显 `ROUNDS=` / `STATUS=blocked` / `LAST="<最后流痕正文>"`，实测其后还有一行中文提示） | 把现场原样复述给人，**得到确认后**再 `wipe --force`；未经确认不得自行补 `--force` |
 | `no_log` | `rebuild` 时 `log/` 不存在或一条痕都没有 | 没有真相可复原，**绝不建空条目**；改走显式重开或交人 |
 | `resurrect_denied` | `join` 命中 tombstone（实测附一行 `WARN: token all 已于 … 被 claude wipe，请换新 token，或人工从 relay.json 的 tombstones 里删掉这条`） | 换新 token 重开；复用旧 token 必须由人手工删 tombstone（§九） |
+| `rebuild_damaged` | `rebuild` 时首条流痕（`log/000000001.json`，条目事实 `owner`/`verifier`/`maxRounds` 的唯一载体）读不出，且没同时给 `--owner` 与 `--max-rounds`（实测 rc 1 + 一行说明"凭空兜底会把 maxRounds 抬回默认 12（闸 3 就此失效）"；此时日志与投影零写入） | 先 `log --all` 核对现场，再显式补：`rebuild --owner <p> --max-rounds <n>`（`--verifier` 缺省 = owner）；**不要**为了跑通而随便填一个 |
+| `lock_taken` | `wipe` 走到删目录那一步时发现 `relay/{token}/.lock/owner` 是**活着的别的进程**（§5.4 的锁身份核对）。此刻投影条目已摘、tombstone 已落，但**不删目录**——`rm -rf` 会连那位竞争者的锁一起抹掉，它还以为自己持锁 | 等那一位收尾后**重跑同一条 wipe**，会走残骸清理并回显 `NOTE=residue_cleaned`；急了就人工核对 `.lock/owner` 再删 |
+
+**stderr 上还有一条独立的 `WARN` 通道**——既不是 §6.1 的 `ERR=`，也不是 §6.2 的 `REASON=`。逐条从 `relay-core.cjs` 的出口数出来；它们都只是 `process.stderr.write`，**不参与 `process.exitCode`**，所以出现时退码仍是该动词自己的正常值。下表标 ★ 的是本轮在临时黑板里实跑复现过的，其余是源码读出的（触发条件要 `ps` 缺失 / 跨用户 pid / 权限异常，本机构不出来，**未实测**）：
+
+| WARN | 出处 | 触发条件（一句话） |
+|---|---|---|
+| ★ `projection_unreadable` | `readProjectionForRead` | `check` 读到 `relay.json` 存在但解析失败/形状不对；文件**不存在**时不打（`rm relay.json` 现场实测静默） |
+| ★ `log_missing` | `doCheck:877` | 投影里有本 token 条目、但 `relay/{token}/log` **不存在**（`scanLogDir` 的 `ENOENT` 档）→ `REASON=missing`，rc 仍 0 |
+| `log_unreadable` | `doCheck:870` | 日志区**存在但读不出**（`readdirSync` 抛非 ENOENT，如被换成普通文件/权限异常）→ 同样 `REASON=missing`，rc 仍 0 |
+| `skip_kill` | `killWaiter:394` | pid 文件里的进程活着、但命令行不含"waiter.sh + 本黑板 + 本 token"三要素（多半是 pid 被回收给别人的进程）：**不杀**、只清 pid 文件并吵出来 |
+| `stop_no_ps` / `wipe_no_ps` | `killWaiter:387` | 系统里找不到 `ps`，无法核对命令行 → 放弃杀进程（前缀就是触发它的动词） |
+| `stop_kill_EPERM` / `wipe_kill_EPERM` | `killWaiter:406` | `kill` 抛 EPERM（pid 属于别的用户）：未确认停止，既不删 pid 文件也不装作没事 |
+| `wipe_summary_dir` | `removeTaskPeriphery:1216` | `--all` 删 `{blackboard}/{token}/` 摘要区失败（权限等）→ 只吵不阻断，调用方须自行兜底 |
+| `wipe_topic_queue` | `removeTaskPeriphery:1248` | `--all` 删某个 `topics/{token}.*` 队列失败 → 同上（正常路径下目录已改递归删，见 §十一 第 7 条实测） |
+| ★ `rebuild_ghost_participant` | `replayInto:1382` | 重放遇到 `msg`/`reject` 把柄交给一个**从没 join 过**的平台（脏日志）：按 peer 登记（水位 0、不算已读），`PARTICIPANTS=` 会因此虚高 |
+| ★ `rebuild_skip_record` | `replayInto:1401` | 痕的 `kind` 不在 §3.2 的 8 种之内 → 跳过该条继续重放，不中断 |
+| ★ `rebuild_unreadable` | `doRebuild:1493` | 重放途中某条痕读不出 → **保守计一轮**（`round +1`）其余照常，所以复原出来的 `ROUND` 可能偏大（宁可提前撞闸 3，不可抬高它） |
+| ★ `rebuild_facts_from_args` | `doRebuild:1468` | `rebuild_damaged` 的解除回执：`owner`/`maxRounds` 来自命令行人工输入而非日志 |
+| ★ `WARN: `（冒号式，非码） | `doJoin`/`doPost`/`doRebuild` | 三种软忽略：重复 join 带 `--verifier`/`--max-rounds`、`--submit` 带 `--to`、首条读得出却仍给 `--owner/--max-rounds` —— 一律以日志/条目为准，本次忽略 |
 
 ### 6.2 读侧 `REASON=`
 
@@ -313,20 +368,22 @@ $ relay.sh "$BB" report claude log 3
 | `not_my_turn` | `status ∈ {handoff,verifying}` 但 `TURN != 我`（**没 join 过的平台也走这一档**，实测 `bob check` → `not_my_turn`） | 4 |
 | `no_new` | `MAX_SEQ == MY_SEQ`，看过都看完 | 4 |
 | `terminal` | `status ∈ {approved, blocked}`（实测 blocked 时 `TAIL_KIND=timeout`） | 3 |
-| `missing` | 条目或日志区已消失，**或投影读不出**（实测坏 JSON 时另往 stderr 打 `WARN=projection_unreadable …（复原请跑 rebuild）`，rc 仍 0） | 5 |
+| `missing` | "判不了"的**唯一**读侧出口，四条现场都折成它，rc 恒 0：① 条目本来不存在（未发起 / 已 wipe）——**安静**，不打任何 WARN；② `relay.json` 存在但读不出 → `WARN=projection_unreadable`；③ 条目还在但 `relay/{token}/log` **不存在** → `WARN=log_missing`；④ 日志区存在但读不出（被换成普通文件等）→ `WARN=log_unreadable`。③④ 是同一件事的两级：`log_missing` 说"整体消失了"，`log_unreadable` 说"里面有东西但我读不出"。**终态优先于它们**：投影说得出口"已经结束了"就回 `terminal`，waiter 靠它干净退出 | 5 |
+
+`check` 面对"日志区消失"为什么要**降级而不是拒绝**（③④ 仍退 0、只把 `REASON` 写成 `missing`）：`check` 每 `--interval` 秒被 waiter 调一次，它是 waiter 的唯一输入。退码非 0 会让 waiter 把"现场脏了"误读成"参数/环境错了"（那是码 2 的语义，要求人改配置），而 `REASON=no_new` 又会让它白等一轮超时——两条都不收敛。降级 + 一个能判据的词，waiter 才能走码 5 立刻停手并自删 pid 文件（约束 2）。**读侧永不重建投影**：顺手重建等于把"唯一写者"的位置让给读侧，那是并发写事故，复原是 `rebuild` 与人的职责。
 
 `waiter.sh` 摘要行额外会出现这几档（`check` 给不出，是 waiter 自己判的）：
 
 | REASON | 码 | 含义 |
 |---|---|---|
-| `projection_corrupt` | 5 | `missing` 的分档：`relay.json` 坏但 `log/` 还在 = **真相还在**，跑一次 `rebuild` 就救得回（实测 waiter 靠 stderr 的 `projection_unreadable` 分档；`check` 本身仍回 `missing`） |
+| `projection_corrupt` | 5 | `missing` 的分档：`relay.json` **存在**但读不出而 `log/` 还在 = 真相还在、投影可复原（实测 waiter 靠 stderr 的 `projection_unreadable` 分档；`check` 本身仍回 `missing`）。但**不能直接跑 `rebuild`**：整份文件是垃圾时 rebuild 第一步就要读它，实测 `rc=1` `ERROR: relay.json 已损坏，拒绝按空投影覆盖`。正确次序是 `mv relay.json relay.json.broken` → 再逐 token `rebuild`（§4.4） |
 | `parent_gone` | 5 | `--parent-pid` 指向的宿主已退出（防孤儿自杀，不是任务被擦） |
 | `already_running` | 6 | 本平台已有 waiter（闸 6 单实例） |
 | `all_exited` / `waiting_peers` | 3 / 4 | 仅 `--confirm-exited` 模式：全员 `phase=exited` / 到点未齐 |
 | `killed` | 143 | 被 `stop` / `wipe` / 信号 kill |
 | `check_unavailable` | 4 | `check` 没跑出可解析的 `PENDING=` 行（脚本坏了/权限问题），按超时档处理 |
 
-**码 2 的 `REASON` 是第三套命名空间**（按出错位置点名，与上面两张表都不通用；实测值）：`empty_blackboard`（blackboard 传空）、`no_blackboard`（目录不存在）、`bad_name`（token/platform 以点开头或含 `/`）、`unknown_arg`（未知 flag）、`bad_interval` / `bad_timeout` / `bad_parent_pid`（不是正整数）、`missing_args`（位置参数不足 3 个）、`no_relay_sh`（waiter 同目录缺 `relay.sh`）。
+**码 2 的 `REASON` 是第三套命名空间**（按出错位置点名，与上面两张表都不通用；共 **11 个**值，与 `waiter.sh:49-50` 的自述清单一致）：`empty_blackboard`（blackboard 传空）、`no_blackboard`（目录不存在）、`bad_name`（token/platform 为空 / 以点开头 / `__proto__` / 含路径分隔符）、`unknown_arg`（未知 flag）、`bad_interval` / `bad_timeout` / `bad_parent_pid`（不是正整数）、`missing_args`（位置参数不足 3 个）、`no_node`（PATH 里没有 node，`waiter.sh:171`）、`no_relay_sh`（waiter 同目录缺 `relay.sh`）、`pid_write_failed`（`relay/{token}/.waiter-<platform>.pid` 写失败，`waiter.sh:221`——实测同条件下闸 6 常先给码 6 `already_running`，所以这一档很少见）。
 
 ## 七、`waiter.sh` 退出码契约（§八）
 
@@ -351,9 +408,9 @@ RELAY_EXIT=<码> TOKEN=<token> PLATFORM=<p> REASON=<check 的 REASON> ROUND=<n>/
 | 码 | 含义 | AI 必须做什么 | 可否重启 waiter |
 |---|---|---|---|
 | **1** | 有该我看的流痕（`REASON=new_msg`） | `check` 记下 `MY_SEQ`/`MAX_SEQ` → `log` 读区间 `(MY_SEQ, MAX_SEQ]` 内给自己的痕 → `ack` → 干活 → `phase done` → `post`（或 `submit`/`approve`/`reject`）→ 重启 waiter | ✅ 必须重启 |
-| **3** | 终态到达（`REASON=terminal`）；`--confirm-exited` 下 `REASON=all_exited` = 全员已退出 | `phase exited`，然后**停手**：不重启、不再写任何痕、把结论报给用户 | ❌ 禁止 |
-| **4** | 本轮 `--timeout` 到点且无新流痕（`REASON=no_new` / `not_my_turn` / `waiting_peers` / `check_unavailable`） | 自己记 timeout 计数（**脚本不持久化**）：连续 <3 次 → 重启；**连续 3 次 → `stop`** 转 `blocked` 交人 | ⚠️ 仅有界重启 |
-| **5** | 条目/日志区消失（`missing`）、宿主已退出（`parent_gone`）、投影损坏（`projection_corrupt`，可 `rebuild` 救） | **立刻停手**：不解释、不重启、不重建、不 `join`；`projection_corrupt` 是唯一可复原的一档 | ❌ **绝对禁止重启** |
+| **3** | 终态到达（`REASON=terminal`）；`--confirm-exited` 下 `REASON=all_exited` = 全员已退出 | `phase exited`，然后**停手**：不重启、不再写任何痕、把结论报给用户。**"停手"只豁免非 owner**：owner 的码 3 之后还要走 §十二 的 `--confirm-exited → wipe`，否则违反约束 3 | ❌ 禁止 |
+| **4** | 本轮 `--timeout` 到点且无新流痕（`REASON=no_new` / `not_my_turn` / `waiting_peers` / `check_unavailable`） | 自己记 timeout 计数（**脚本不持久化**）：连续 <3 次 → 重启；**连续 3 次 → `stop`** 转 `blocked` 交人。例外：`--confirm-exited` 收尾 waiter 的码 4（`waiting_peers`）**不走这一格**，它是"对端已死"的证据、直接进 wipe（§十二） | ⚠️ 仅有界重启 |
+| **5** | 条目/日志区消失（`missing`）、宿主已退出（`parent_gone`）、投影损坏（`projection_corrupt`） | **立刻停手**：不解释、不重启、不重建、不 `join`；`projection_corrupt` 是唯一**可能**复原的一档，但复原要人来（且整份 `relay.json` 是垃圾时 `rebuild` 会先拒，必须 `mv` 走再逐 token 复原，见 §4.4）——它不是 AI 的自动重试接口 | ❌ **绝对禁止重启** |
 | **6** | 同平台已有 waiter 在跑（`already_running`，闸 6） | 停手说明"本平台已有等待器"，不再起、也不 kill 那个 | ❌ 禁止 |
 | **2** | 参数或黑板配置错误（stderr `ERROR: …`，stdout 同样打摘要行，实测 `REASON=unknown_arg` / `no_blackboard`） | 报错给人，不自动恢复、不改 config、不重试 | ❌ 禁止 |
 | **143** | 被 `stop` / `wipe` / `kill -TERM` 中止（`REASON=killed`） | 处置同码 3/5：**停手，不重启**（实测 pid 文件已被自己清掉） | ❌ 禁止 |
@@ -407,9 +464,20 @@ bash '<PLUGIN_ROOT>/scripts/waiter.sh' "$BB" report <p> --parent-pid <宿主CLI�
       → 干活
       → relay.sh "$BB" report <p> phase done → relay.sh "$BB" report <p> post "…"（或 --submit）
       → 重新挂 waiter
-3   → relay.sh "$BB" report <p> phase exited，然后停手（不重启、不再写任何痕）
+3   → relay.sh "$BB" report <p> phase exited，然后停手（不重启、不再写任何痕）；**若 <p> 就是 owner，收尾没完**：见下【owner 收尾】
 4   → 我自己记 timeout 连续计数：不足 3 次重挂 waiter；满 3 次执行 stop
 5/6/2/143 → 立刻停手，把现场报给用户，禁止重挂、禁止 join 重建（码 5 不要用 check 复核，见下）
+
+【owner 收尾】（只有 PLATFORM == owner 的那一方执行；owner = 首次 join 的发起方，见 §二 `.owner`）
+relay.sh "$BB" report <p> status            # 判 owner：参与方那一行 role 列写 owner 的就是它
+bash '<PLUGIN_ROOT>/scripts/waiter.sh' "$BB" report <p> --confirm-exited --timeout 120
+3 / REASON=all_exited    → relay.sh "$BB" report <p> wipe           # 终态已确认，擦黑板（约束 3）
+4 / REASON=waiting_peers → 前后各跑一次 relay.sh "$BB" report <p> log 1，首行"共 N 条"的 N 不变
+                            → 这个超时就是"对端已死"的证据，同样执行 wipe
+                         # 注意：收尾 waiter 跑在已 approved 的条目上，此处码 4 是**正常出口**，
+                         # 不进上面"连续 3 次码 4 → stop"那一格——approved 上 stop 只会拿
+                         # ERR=terminal（实测），拿它当出口 = 终态永远没擦黑板
+非 owner 读到码 3 后 `phase exited` 即止，不起收尾 waiter、不碰 wipe。
 
 细节看 '<PLUGIN_ROOT>/references/relay-protocol.md'（判据、错误码、wipe 语义）。
 ```
@@ -432,9 +500,17 @@ bash '<PLUGIN_ROOT>/scripts/waiter.sh' "$BB" report <p> --timeout 120
 返回后读 stdout 最后一行 RELAY_EXIT=<码> … REASON=<值>，走与 A 档**完全相同**的分支表：
 1 → check 记 MY_SEQ/MAX_SEQ → log 读痕正文 → ack → 干活 → phase done → post
     → 立刻再执行一次上面这条命令
-3 → phase exited，停手，不再执行
+3 → phase exited，停手，不再执行；**若 <p> 就是 owner，收尾没完**：见下【owner 收尾】
 4 → 连续计数不足 3 次就再执行一次；满 3 次 stop 转 blocked 交人
 5/6/2/143 → 停手报用户，禁止再执行、禁止 join 重建、禁止用 check 复核码 5
+
+【owner 收尾】（只有 PLATFORM == owner 的一方；B 档里就是同一回合里再跑一条前台命令）
+relay.sh "$BB" report <p> status        # 判 owner：参与方那一行 role 列写 owner 的就是它
+bash '<PLUGIN_ROOT>/scripts/waiter.sh' "$BB" report <p> --confirm-exited --timeout 120
+3 / all_exited     → relay.sh "$BB" report <p> wipe
+4 / waiting_peers  → 两次 relay.sh "$BB" report <p> log 1 的首行"共 N 条"不变 ⇒ 对端已死的证据 → 同样 wipe
+                     # 此处码 4 是正常出口，不接"3 次 → stop"那一格（approved 上 stop 拿 ERR=terminal，实测）
+非 owner 到码 3 即止，不起收尾 waiter、不碰 wipe。
 
 "重启 waiter" 在 B 档里 = 同一回合里再跑一次这条命令，仍然是显式动作，不会自动发生。
 ```
@@ -459,12 +535,17 @@ bash '<PLUGIN_ROOT>/scripts/waiter.sh' "$BB" report <p> --timeout 120
 relay.sh "$BB" <token> <p> wipe [--force] [--all]
 ```
 
-1. **只允许终态**：`approved` / `blocked`。非终态 → `ERR=not_terminal`，`--force` 也越不过（实测）
-2. **`blocked` 要二次确认**：不带 `--force` → `ERR=confirm_required ROUNDS=0 STATUS=blocked LAST="对端 3 次超时未响应"`，一条都不删。把轮次与最后流痕复述给人、得到确认后才是 `wipe --force`
-3. 杀本 token 下**所有**在跑的 waiter（按 `relay/{token}/.waiter-*.pid` **文件名**扫，不按 participants 名单——名单会漏"起了 waiter 却没 join"的平台），所以不需要先手工 kill
-4. 摘投影条目 + 写 tombstone → 删 `relay/{token}/` 整目录（含 `log/`、`.lock`、pid 文件）。实测回显：`WIPED=all DELETED=relay.json#relays.all relay/all/.lock relay/all/log`
-5. **不删 `relay.json` 本身**——tombstone 要在里面拦住迟到 join 把已擦的任务悄悄复活。擦完后黑板上只剩 `relay.json`（实测 `find` 结果）
-6. `--all` 才越界带走 `{blackboard}/{token}/` 摘要区（实测 `DELETED` 里多出 `all/claude`）与 `topics/{token}.*` 队列；默认不越界，因为同一 token 可能还在跑普通 push/pull
+1. **只认参与方**：调用方必须是 `owner` / `verifier` / 已登记参与方之一，否则 `ERR=no_such_participant:<p>` + 一行中文说明，**零写入**（实测）。这道闸排在终态校验**之前**——陌生平台在 `running` 条目上拿到的是 `no_such_participant` 而不是 `not_terminal`。`--force` 不是身份通行证，它只豁免"`blocked` 也要二次确认"。这是模板纪律之外的**脚本级**守卫，非参与方连误擦的机会都没有
+2. **只允许终态**：`approved` / `blocked`。非终态 → `ERR=not_terminal`，`--force` 也越不过（实测）
+3. **`blocked` 要二次确认**：不带 `--force` → `ERR=confirm_required ROUNDS=0 STATUS=blocked LAST="对端 3 次超时未响应"`，一条都不删。把轮次与最后流痕复述给人、得到确认后才是 `wipe --force`
+4. 杀本 token 下**所有**在跑的 waiter（按 `relay/{token}/.waiter-*.pid` **文件名**扫，不按 participants 名单——名单会漏"起了 waiter 却没 join"的平台），所以不需要先手工 kill。杀之前先核命令行（`waiter.sh` + 黑板 + token 三要素），核不上就只清文件不动进程并打 `WARN=skip_kill`（§6.1 WARN 表）
+5. 摘投影条目 + 写 tombstone → 删 `relay/{token}/` 整目录（含 `log/`、`.lock`、pid 文件）。实测回显：`WIPED=all DELETED=relay.json#relays.all relay/all/.lock relay/all/log`。删目录前还要核 `.lock/owner`：主人是活着的别人 → 停在删目录之前回 `ERR=lock_taken`（§6.1），因为 `rm -rf` 会连那位的锁一起抹掉
+6. **不删 `relay.json` 本身**——tombstone 要在里面拦住迟到 join 把已擦的任务悄悄复活，所以 `relays` 被摘空之后文件照留（实测 `{"version":1,"relays":{},"tombstones":[ … ]}`）。擦完后 relay 侧只剩 `relay.json`，`relay/` 目录本身会被 `relay.sh` 顺手 `rmdir` 掉（实测 `find` 结果）。**全仓只有 `clear` 的全量模式会删 `relay.json`**（README §4.3「clear」三种模式、设计 §十 的裁定），`wipe` 无论带不带 `--all` 都不删
+7. `--all` 才越界带走 relay 之外的两块，边界是**按 token 精确匹配、绝不前缀匹配**（`name === token` 或 `name` 以 `token + "."` 开头）：
+   - `{blackboard}/{token}/` 摘要区整目录递归删（`fs.rmSync`，实测 `DELETED` 里多出 `report/claude`）
+   - `topics/` 下**本 token 的每一个平台队列**——`topics/{token}`、`topics/{token}.claude`、`topics/{token}.oc` … 连同各自的 `queue/` / `done/` / `failed/` 子目录一并递归删（实测这三项都出现在 `DELETED` 里，跑完 `find` 一个不剩）。这是本 token 的投递队列，随任务一起消失是对的；**别的 token 一个不少**：同前缀的 `topics/{token}-v2.claude`（不以 `token + "."` 开头）与 `topics/{别的token}.{平台}`、以及 `{blackboard}/{别的token}/` 摘要区实测全部原样保留
+   - 默认不越界，因为同一 token 可能还在跑普通 push/pull；`--all` 的语义就是"这个任务整体不要了"
+   - 这两块删除**失败只吵不阻断**（权限异常时回显仍不带该项，stderr 给 `WARN=wipe_summary_dir` / `WARN=wipe_topic_queue` + `请人工清理`，wipe 整体仍是退码 0）——调用方若要求"终态必擦干净"，`--all` 之后自己 `find` 复核一次
 
 **wiped token 不能被复活（外平台最该记住的一条）**：
 
@@ -485,7 +566,7 @@ PENDING=0 REASON=missing …            # 退出码 0（读侧只降级、永不
 
 - `approved`（自动路径，只有 owner 动手）：各方读到码 3 → 各自 `phase exited` 后停手；**owner** 起一次 `waiter.sh … --confirm-exited --timeout 120` → 码 3 `all_exited` 才 `wipe`；码 4 `waiting_peers` 且前后两次 `log 1` 的首行 `共 N 条` 不变（N 就是 `MAX_SEQ`）→ 超时是"对端已死"的证据，同样 `wipe`（§十）
 - `blocked`（人工路径）：连续 3 次码 4 → `stop`（实测 `STOPPED=claude STATUS=blocked`，日志落一条 `kind=timeout`）→ 走 §十一 的两步确认
-- 非 owner **不做清理**：不起收尾 waiter、不碰 `--wipe`
+- 非 owner **不做清理**：不起收尾 waiter、不碰 `--wipe`。这条从 `d805b54` 起**不再只是模板纪律**——`wipe` 自己有身份闸门（§十一 第 1 条），陌生平台跑 `wipe --force` 得 `ERR=no_such_participant:<p>` 且零写入（实测），误擦别人的收尾现场这条路在脚本层就断了
 
 ## 十三、一次完整接力（实测转录）
 
