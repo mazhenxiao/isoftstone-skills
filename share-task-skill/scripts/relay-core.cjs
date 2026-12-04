@@ -204,11 +204,7 @@ function repeatedFingerprint(from, to, fp) {
 // 此刻条目还是非终态；blocked 的写不经过 guardWrite，外部动词也调不到它（模块内私有）。
 // round 不涨、turn 不挪：这次交柄压根没发生，把"第几次"写进 text 供人排查即可。
 function blockAndReject(proj, entry, code, reason) {
-  const seq = appendLog({
-    seq: 0, at: at, actor: platform, kind: "blocked", to: "",
-    round: typeof entry.round === "number" ? entry.round : 0,
-    from: entry.status, to_status: "blocked", text: reason
-  });
+  const seq = appendLog(makeRecord(entry, "blocked", "", "blocked", reason));
   entry.status = "blocked";
   entry.seq = maxLogSeq();
   entry.updatedAt = at;
@@ -217,6 +213,23 @@ function blockAndReject(proj, entry, code, reason) {
   me.updatedAt = at;
   writeProjection(proj);
   rejectWith(code, entry);
+}
+
+// §五"恒 9 键"的唯一出入口。为什么必须有：JSON.stringify 会静默丢掉值为 undefined 的键，
+// 于是损坏投影（§十三 item 6 认可的测试现场）上写出的痕只剩 8 键，rebuild 重放时 round
+// 被悄悄当成 0 —— 闸 3 的上限就此被抬高，硬约束"不能死循环"是从这一行开始漏的。
+function makeRecord(entry, kind, to, toStatus, text) {
+  return {
+    seq: 0,
+    at: at,
+    actor: platform,
+    kind: kind,
+    to: to || "",
+    round: typeof entry.round === "number" ? entry.round : 0,
+    from: entry.status || "",
+    to_status: toStatus,
+    text: text == null ? "" : String(text)
+  };
 }
 
 // 单条流痕的软读（status/log/区间扫描共用）：读不出或形状不对一律返回 null，不抛。
@@ -369,17 +382,8 @@ function doJoin() {
   } else {
     // §五 统一 9 键：不适用的也要填值（join 的 to = 自己、text = ""），
     // 让 check/status/rebuild 共用一套重放器；seq 由 appendLog 用 O_EXCL 取号后回填。
-    const record = {
-      seq: 0,
-      at: at,
-      actor: platform,
-      kind: "join",
-      to: platform,
-      round: entry.round,
-      from: entry.status, // join 不改状态，故 from == to_status
-      to_status: entry.status,
-      text: ""
-    };
+    // join 不改状态，故 from == to_status
+    const record = makeRecord(entry, "join", platform, entry.status, "");
     if (isNew) {
       // 只有首次建条目的 join 记录额外带这 3 个键，否则 rebuild 重放会丢终验方与轮次上限
       record.turn = entry.turn;
@@ -504,21 +508,10 @@ function doPost(forceSubmit) {
     return;
   }
 
-  const from = entry.status; // §五 from = 变更前的 status（running → handoff / handoff → verifying）
   const toStatus = submit ? "verifying" : "handoff";
   entry.round += 1; // §十一：round 按一次交柄计 1，不按完整循环
   // §五 统一 9 键，且 msg 记录不带 turn/verifier/maxRounds（那 3 键只属于首建条目的 join）
-  const seq = appendLog({
-    seq: 0,
-    at: at,
-    actor: platform,
-    kind: "msg",
-    to: to,
-    round: entry.round,
-    from: from,
-    to_status: toStatus,
-    text: text
-  });
+  const seq = appendLog(makeRecord(entry, "msg", to, toStatus, text));
 
   entry.status = toStatus;
   entry.turn = to;
@@ -658,10 +651,8 @@ function doApprove() {
     rejectWith("not_verifying", entry); // 还没人 submit，验什么
     return;
   }
-  const seq = appendLog({
-    seq: 0, at: at, actor: platform, kind: "approve", to: "", // §五：approve 的 to 是空串
-    round: entry.round, from: entry.status, to_status: "approved", text: ""
-  });
+  // §五：approve 的 to 是空串（没有收件人，交柄已经结束）
+  const seq = appendLog(makeRecord(entry, "approve", "", "approved", ""));
   entry.status = "approved";
   entry.seq = maxLogSeq();
   entry.updatedAt = at;
@@ -673,10 +664,17 @@ function doApprove() {
 }
 
 // 打回对象缺省 = 最近一次把柄交给我的人（倒扫日志，日志才是真相，投影里没有这个字段）
+// 为什么加 to_status === "verifying"：不变式"最新一条 to==我 的 msg 就是那次 submit"依赖两条
+// 性质（submit 收件人恒为 verifier、verifying 下 post 一律被拒），两条都被本文件守着，但都不是
+// 结构必然。多一个条件就把这层耦合摘掉，成本一行。空 actor 的坏记录跳过而不是截断扫描
+// （与 readRecord 返回 null、pendingInWindow 跳过脏记录同一口径）。
 function lastSubmitter(max) {
   for (let seq = max; seq >= 1; seq--) {
     const rec = readRecord(seq);
-    if (rec && rec.kind === "msg" && rec.to === platform) return rec.actor || "";
+    if (!rec) continue;
+    if (rec.kind === "msg" && rec.to === platform && rec.to_status === "verifying" && rec.actor) {
+      return rec.actor;
+    }
   }
   return "";
 }
@@ -732,10 +730,7 @@ function doReject() {
       "max_rounds: " + (entry.round + 1) + ">" + maxRoundsOf(entry));
     return;
   }
-  const seq = appendLog({
-    seq: 0, at: at, actor: platform, kind: "reject", to: to,
-    round: entry.round, from: entry.status, to_status: "handoff", text: text
-  });
+  const seq = appendLog(makeRecord(entry, "reject", to, "handoff", text));
   entry.status = "handoff";
   entry.turn = to;
   entry.seq = maxLogSeq();
@@ -765,10 +760,7 @@ function doPhase() {
     rejectWith("no_such_participant:" + platform, entry); // 参与者只能由 join 登记，phase 不建人
     return;
   }
-  const seq = appendLog({
-    seq: 0, at: at, actor: platform, kind: want === "exited" ? "exit" : "phase", to: platform,
-    round: entry.round, from: entry.status, to_status: entry.status, text: want
-  });
+  const seq = appendLog(makeRecord(entry, want === "exited" ? "exit" : "phase", platform, entry.status, want));
   ps[platform].phase = want;
   ps[platform].updatedAt = at;
   entry.seq = maxLogSeq();
@@ -794,17 +786,22 @@ function doStop() {
   // 先杀 waiter 再落痕：反过来的话被杀方可能在这条痕落盘前又跑完一轮、把痕序搅乱
   const pid = ps[platform].waiterPid;
   if (typeof pid === "number" && pid > 0 && pid !== process.pid) {
+    var killErr = "";
     try {
       process.kill(pid, "SIGTERM");
     } catch (e) {
-      // ESRCH（已经没了）/EPERM（换了主人）都不影响"标 blocked"这个结论，痕照写
+      killErr = e.code || "UNKNOWN";
     }
-    ps[platform].waiterPid = null; // 投影如实反映：本方 waiter 已停
+    if (killErr === "" || killErr === "ESRCH") {
+      ps[platform].waiterPid = null; // 停了或本来就没有：投影如实反映
+    } else {
+      // EPERM 说明这个 pid 已经不属于当前用户（pid 被回收给别人的进程了）。它恰恰**没有**证明
+      // 我们真正的 waiter 已停，而 §十 wipe 第 2 步"杀 participants.*.waiterPid"读的就是这个字段——
+      // 抹掉它等于把孤儿 waiter 藏起来，直接撞约束 2。这里选择保留证据并吵出来。
+      process.stderr.write("WARN=stop_kill_" + killErr + " waiterPid=" + pid + " 未确认停止（请人工核对该进程）\n");
+    }
   }
-  const seq = appendLog({
-    seq: 0, at: at, actor: platform, kind: "timeout", to: platform,
-    round: entry.round, from: entry.status, to_status: "blocked", text: reason
-  });
+  const seq = appendLog(makeRecord(entry, "timeout", platform, "blocked", reason));
   entry.status = "blocked";
   entry.seq = maxLogSeq();
   entry.updatedAt = at;

@@ -379,4 +379,71 @@ setup_bb
 out="$(relay claude log)"; assert_contains "无日志时 log 也出头部" "$out" "共 0 条"
 assert_eq "无日志时 log 退出码 0" "$(relay claude log >/dev/null; echo $?)" "0"
 assert_no_file "log 不建 relay 目录" "$BB/relay"
+
+# ============================================================================
+# Task 4 评审修复（round 1）：§五 9 键契约、kind 取值、可达码覆盖、kill 错误分流
+# 起因：评审用变异测试证明"把 kind 改成 msg/blocked 后 202 条仍全绿"——kind 是跨 task 接口
+#       （闸 4 只扫 kind==msg、§八 码 3 靠 exit、闸 3/5 靠 blocked/timeout），必须有回归保护。
+# ============================================================================
+_kind() { node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).kind)' "$1"; }
+_all_kinds() { node -e 'const fs=require("fs"),P=require("path"),d=process.argv[1];console.log(fs.readdirSync(d).sort().map(function(n){return parseInt(n,10)+":"+JSON.parse(fs.readFileSync(P.join(d,n),"utf8")).kind}).join(" "))' "$BB/relay/report/log"; }
+_set_status() { node -e 'const fs=require("fs"),f=process.argv[1],j=JSON.parse(fs.readFileSync(f,"utf8"));j.relays.report.status=process.argv[2];fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$BB/relay.json" "$1"; }
+_drop_field() { node -e 'const fs=require("fs"),f=process.argv[1],j=JSON.parse(fs.readFileSync(f,"utf8"));delete j.relays.report[process.argv[2]];fs.writeFileSync(f,JSON.stringify(j,null,2)+"\n")' "$BB/relay.json" "$1"; }
+# 8 种 kind 一次钉住（评审 I-2）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+relay oc phase working >/dev/null
+relay oc post "做完了" --submit >/dev/null
+relay claude reject "不合规" >/dev/null
+relay oc post "又做完了" --submit >/dev/null
+relay claude approve >/dev/null
+relay oc phase exited >/dev/null
+assert_eq "join/msg/phase/reject/approve/exit 的 kind 逐条如实" "$(_all_kinds)" \
+  "1:join 2:join 3:msg 4:phase 5:msg 6:reject 7:msg 8:approve 9:exit"
+assert_eq "exit 痕专用 kind 不是 phase" "$(_kind "$BB/relay/report/log/000000009.json")" "exit"
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+_set_pid oc 1 # pid 1 = launchd：非 root 杀不动，process.kill 抛 EPERM（不是 ESRCH）
+relay oc stop "急停" >/dev/null 2>"$BB/stop.err"
+assert_eq "stop 的 kind 是 timeout（blocked 留给闸触发）" "$(_kind "$BB/relay/report/log/000000003.json")" "timeout"
+assert_contains "EPERM 不抹 waiterPid（wipe 第 2 步还要靠它）" "$(_part oc)" "1|"
+assert_contains "EPERM 往 stderr 吵一行" "$(cat "$BB/stop.err")" "WARN=stop_kill_EPERM"
+assert_contains "EPERM 仍照常转 blocked（痕照写，结论不受影响）" "$(relay oc check)" "REASON=terminal"
+setup_bb; relay claude join --max-rounds 1 >/dev/null; relay oc join >/dev/null
+relay claude post "r1" >/dev/null
+relay oc post "r2" >/dev/null
+assert_eq "闸命中的 kind 是 blocked" "$(_kind "$BB/relay/report/log/000000004.json")" "blocked"
+# 损坏投影（§十三 item 6 认可的手段）下痕仍必须恒 9 键：丢 round 会让 rebuild 把轮次悄悄复原成 0，
+# 进而抬高闸 3 上限——从记录契约一路链到"不能死循环"
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "给 oc" >/dev/null
+_drop_field round
+assert_contains "投影丢了 round 也能 phase" "$(relay oc phase working)" "PHASE=working"
+assert_eq "phase 痕补齐 9 键（round 兜 0，不是丢键）" "$(_log_keys "$BB/relay/report/log/000000004.json")" "actor,at,from,kind,round,seq,text,to,to_status"
+assert_eq "兜底后 round 取值为 0" "$(_log_vals "$BB/relay/report/log/000000004.json")" "oc|working|handoff|handoff|0|||"
+relay oc post "做完了" --submit >/dev/null
+assert_contains "submit 把 round 从 0 重新计起" "$(relay claude approve)" "STATUS=approved"
+assert_eq "approve 痕同样 9 键" "$(_log_keys "$BB/relay/report/log/000000006.json")" "actor,at,from,kind,round,seq,text,to,to_status"
+# brief 要求产出却零覆盖的码（评审 I-3）
+setup_bb; relay claude join --verifier oc >/dev/null; relay oc join >/dev/null
+assert_contains "持柄但非终验方 approve 被拒" "$(relay claude approve)" "ERR=not_verifier"
+assert_contains "持柄但非终验方 reject 被拒" "$(relay claude reject "x")" "ERR=not_verifier"
+assert_eq "not_verifier 排在 not_verifying 之前（顺序即优先级）" "$(relay claude approve | head -1)" "ERR=not_verifier TURN=claude STATUS=running ROUND=0"
+assert_eq "not_verifier 零新增" "$(_log_count)" "2"
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+_set_status verifying # 手工损坏：状态说在终验，日志里却没有任何 submit
+assert_contains "日志里找不到 submit 对象时不猜收件人" "$(relay claude reject "x")" "ERR=no_recipient"
+assert_eq "no_recipient 零新增" "$(_log_count)" "2"
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+assert_contains "未 join 的平台不能 stop" "$(relay qoder stop "x")" "ERR=no_such_participant:qoder"
+assert_eq "stop 被拒零新增" "$(_log_count)" "2"
+# 多方缺省打回对象：倒扫必须命中真正那次 submit，而不是同收件人的旧留言（评审 4.3）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null; relay qoder join >/dev/null
+relay claude post "开工" --to oc >/dev/null
+relay oc post "普通留言（未 submit）" --to claude >/dev/null
+relay claude post "转给你" --to qoder >/dev/null
+relay qoder post "接口就绪" --submit >/dev/null
+out="$(relay claude reject "kw 未 encode")"
+assert_contains "3 方缺省打回给 submit 方" "$out" "REJECTED=8 TURN=qoder"
+assert_eq "旧的同收件人留言没把它骗走" "$(_kind "$BB/relay/report/log/000000008.json")" "reject"
+
 done_testing
