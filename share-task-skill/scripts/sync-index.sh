@@ -12,10 +12,29 @@ INDEX_FILE="${BLACKBOARD}/index.json"
 # 确保黑板目录存在
 mkdir -p "$BLACKBOARD"
 
+# 落盘模式对齐（控制器 600 回归裁定，wave4-review-1.md N-1）：mktemp 以 0600 建文件，而 mv 是替换
+# inode，直接 mv 会把 index.json 压成 600 —— 多用户共读黑板时别人的 produce.sh（node 读 index.json
+# 推收件人）当场 EACCES，运维自设的 640 也会被下一次写入抹掉。改前 shell `>` 重定向落盘是
+# 0666 & ~umask（默认 644），所以 mv 前把临时文件模式恢复成"应有模式"：有既有目标就沿用它的模式，
+# 没有目标就按 umask 推。**不许硬编码 644**（那等于覆盖运维自设权限）。stat 双兜底口径同 _md5。
+_target_mode() {
+    local mode
+    mode="$(stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null || true)"
+    case "$mode" in
+        '' | *[!0-7]*) printf '%o' "$(( 0666 & ~(8#$(umask)) ))" ;;
+        *) printf '%s' "$mode" ;;
+    esac
+}
+
 # 写入临时文件（mktemp 独占创建 + 随机后缀：原来的 .index.tmp.$$ 只有 pid 空间，
 # 可被同目录写权限方抢先占位/换符号链接 → index.json 内容写进任意文件，injection-audit B-P2-1）
 TMP_FILE="$(mktemp "${BLACKBOARD}/.index.XXXXXX")"
 printf '%s' "$JSON_CONTENT" > "$TMP_FILE"
+
+# 模式对齐失败不许把脚本带崩（包一层 if !），但必须出声：静默退化成 600 比报错更难查
+if ! chmod "$(_target_mode "$INDEX_FILE")" "$TMP_FILE"; then
+    echo "WARN: 恢复 index.json 文件模式失败，可能落成 600: ${INDEX_FILE}" >&2
+fi
 
 # 原子替换；失败必须清理临时文件并报错。
 # 原来写成 `mv` 后判断 `$?`：文件头是 set -euo pipefail，mv 非 0 时脚本已在这一行终止，

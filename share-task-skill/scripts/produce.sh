@@ -5,6 +5,7 @@
 # 说明：
 #   - 收件人 = index.json 中 tasks.{token} 的平台 keys − source（注册即订阅）
 #   - 无对端注册 → 仅提示不投递（stderr），退出码仍为 0
+#   - 有对端注册但收件人名全部非法 → 同样不投递（stderr），但换一条不会误导的说明（N-2）
 #   - 消息文件写入后不可变；ID 为 9 位零填充，防覆盖取号（跨 queue/done/failed 取 maxId）
 #   - JSON 读写用 node -e（与 install.sh 先例一致），不依赖 jq
 
@@ -81,7 +82,10 @@ OUTPUT="$(node -e '
     let skipped = 0;
 
     for (const recipient of recipients) {
-        if (!SAFE_NAME.test(recipient)) {
+        // 白名单之外再挡一刀（references/relay-protocol.md §二 已明文要求，此前代码与文档不一致）：
+        // recipient 既进 pathLib.join 也进消息对象键 —— __proto__ 是 node 原型污染的经典入口，
+        // "." 开头的名字会撞黑板自己的 dotfile/隐藏名。走与非法名字同一条 WARN/计数通道，不新增文案种类。
+        if (!SAFE_NAME.test(recipient) || recipient === "__proto__" || /^\./.test(recipient)) {
             skipped += 1;
             console.error("WARN: 收件人名含路径非法字符，跳过: " + JSON.stringify(recipient));
             continue;
@@ -128,10 +132,18 @@ OUTPUT="$(node -e '
     if (skipped > 0) {
         console.error("共跳过 " + skipped + " 个非法收件人名（未投递）");
     }
+    // N-2：候选收件人**全**被名字校验拒掉 ≠ "没有对端注册"（对端其实注册了，只是名字非法），
+    // 沿用"无对端平台注册"会把人引向"让对方先 start"。退出码仍是 0、stdout 仍不含"已投递"行，
+    // 只把这一支的诊断换成可区分的文案（NOTICE 前缀是给下面 bash 分流用的，不会落进 stdout）。
+    if (recipients.length > 0 && skipped === recipients.length) {
+        console.log("NOTICE 对端已注册但收件人名全部非法（见上方 WARN），本次未投递");
+    }
 ' "$BLACKBOARD" "$TOKEN" "$SOURCE" "$SUMMARY_FILE" "$TIMESTAMP")"
 
 # 输出：每个 recipient 一行；recipients 为空 → stderr 提示（退出码 0，pull 模式保底）
-if [[ -n "$OUTPUT" ]]; then
+if [[ "$OUTPUT" == NOTICE\ * ]]; then
+    printf '%s\n' "${OUTPUT#NOTICE }" >&2
+elif [[ -n "$OUTPUT" ]]; then
     printf '%s\n' "$OUTPUT"
 else
     echo "无对端平台注册，仅写入摘要未投递（对端可先执行 start 注册）" >&2

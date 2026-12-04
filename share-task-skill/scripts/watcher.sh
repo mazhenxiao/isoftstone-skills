@@ -64,12 +64,28 @@ load_last() {
 }
 
 # 原子写 state（tmp + mv）
+# mktemp + mv 会把 state 文件模式压成 600（mv 替换 inode），而黑板按共享读设计：
+# mv 前把临时文件模式对齐"应有模式" —— 有既有目标沿用它的模式，没有就按 umask 推 0666 & ~umask
+# （控制器 600 回归裁定，wave4-review-1.md N-1；与 sync-index.sh 同一口径，不许硬编码 644）。
+_target_mode() {
+    local mode
+    mode="$(stat -f '%Lp' "$1" 2>/dev/null || stat -c '%a' "$1" 2>/dev/null || true)"
+    case "$mode" in
+        '' | *[!0-7]*) printf '%o' "$(( 0666 & ~(8#$(umask)) ))" ;;
+        *) printf '%s' "$mode" ;;
+    esac
+}
+
 save_state() {
     local tmp
     # mktemp 独占创建、名字带随机后缀：原来的 .watcher-state.tmp.$$ 只有 pid 空间，
     # 同目录写权限方可预先占位或放符号链接，把 state 内容写进任意文件（injection-audit B-P2-3）
     tmp="$(mktemp "${BLACKBOARD}/.watcher-state.XXXXXX")" || return 1
     printf '%s\n' "$1" > "$tmp"
+    # 模式对齐失败不许带崩常驻进程，但必须出声（静默退化成 600 比报错难查）
+    if ! chmod "$(_target_mode "$STATE_FILE")" "$tmp"; then
+        echo "WARN: 恢复 watcher state 文件模式失败，可能落成 600: ${STATE_FILE}" >&2
+    fi
     mv -f "$tmp" "$STATE_FILE"
 }
 
