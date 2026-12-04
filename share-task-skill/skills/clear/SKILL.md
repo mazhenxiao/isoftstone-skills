@@ -5,7 +5,7 @@ description: "清除共享黑板上的指定任务或全部任务。当用户提
 
 # share-task:clear — 清除任务
 
-清除黑板上的指定条目或全部任务数据，并同步清理对应的消息队列（topics/）；`--compact` 模式仅压缩队列归档。
+清除黑板上的指定条目或全部任务数据，并同步清理对应的消息队列（topics/）；全量模式另清接力区（relay.json + relay/）；`--compact` 模式仅压缩队列归档。
 
 ## 参数格式
 
@@ -64,6 +64,8 @@ rm -rf {blackboard}/topics/{token}.{platform}/
 3. 输出确认：`黑板已清空，配置已保留`
 
 （v2 追加）全量清空包含 `topics/` 消息队列：所有 topic 的 queue/done/failed 一并清除（上述 find 命令已覆盖，topics/ 不存在时跳过）。
+
+（v3 追加，自动接力）全量清空同样抹掉接力命名空间（find 已覆盖，这里显式列出以免误以为要保留）：`rm -f {blackboard}/relay.json && rm -rf {blackboard}/relay/`。条目级 `clear {token}.{platform}` **不动 relay**——平台粒度 ≠ token 粒度，接力区按 token 整体存续，收尾请用 `share-task:auto --wipe`（§十一）。
 
 ### Phase 2C: compact 模式（--compact）
 
