@@ -75,7 +75,7 @@
 | 字段 | 类型 | 写入者 | 说明 |
 |---|---|---|---|
 | `version` | number | `relay-core.cjs` | 恒 `1` |
-| `relays.{token}` | object | 首次 `join` | 键 = 任务口令；**token 不能含 `/`、不能以点开头、不能是 `__proto__`**（会撞 `relay/{token}/.lock` 等系统名，入参一律退码 2） |
+| `relays.{token}` | object | 首次 `join` | 键 = 任务口令；**token / platform 走同一套白名单：只允许 `[A-Za-z0-9._-]`，不匹配即拒绝并退码 2**（口径以 `relay.sh` 的校验为准） |
 | `.status` | enum | 各写动词 | `idle \| running \| handoff \| verifying \| approved \| blocked`；后两者是**终态**，不可回退（闸 5） |
 | `.owner` | string | 首次 `join` | = 发起方（谁先 join 谁是 owner）；只有 owner 负责收尾擦黑板 |
 | `.verifier` | string | 首次 `join` | 终验方，缺省 = 发起方自己；`--verifier <p>` 只在**建条目那一次**生效 |
@@ -89,6 +89,8 @@
 | `.participants.<p>.lastSeenSeq` | number | `ack` / `post` / `approve` / `reject` / `join` | **本平台的水位**，只前进不回退；介入判据的右端点 |
 | `.participants.<p>.joinedAt` / `.updatedAt` | string | `join` | 重复 join 只 bump `updatedAt`，不落痕、不重置 phase、不推水位 |
 | `tombstones[]` | array | `wipe` | `{ token, wipedAt, wipedBy, rounds, finalStatus }`，上限 20 条滚动淘汰；用来拦住迟到 `join` 复活已擦的任务（§九） |
+
+**入参名字的口径（token 与 platform 共用一套，第三方实现必须同锁）**：字符集白名单 `[A-Za-z0-9._-]`，不匹配一律拒绝 + 退码 2，**口径以 `relay.sh` 的校验为准**。白名单之外还要单独排除会撞系统名的值：`.` 开头的名字（`relay/{token}/.lock`、`.waiter-<p>.pid` 就在同一层目录里）和 `__proto__`（会破坏投影里的对象键）。这段不是洁癖而是 §4.3 读侧模板成立的前提：**白名单字符集里没有空白，所以任何 `KEY=VALUE` 输出都保证"一行一键、键值内绝不含空白"**，读侧按第一个 `=` 切一次就能拿到完整值；反过来，只要名字里允许出现空格、`[`、`$(`，`check` 那 10 个键就成了攻击者可控的自由文本，"键值 = 数字"这种假设会在算术上下文里被执行（实测见 §4.3 的算术展开注记）。同理，别把 token / platform 直接当文件名拼进 `{blackboard}/{token}/{platform}/` 而不先过这层校验。
 
 参与者记录里**没有 waiter 进程号**（§五 修订）：唯一的 waiter 真相是 `relay/{token}/.waiter-<platform>.pid`，由 waiter 自己用 `trap EXIT` 维护。外平台实现者不要往投影里塞 pid。
 
@@ -204,15 +206,29 @@ PENDING=1 REASON=new_msg MAX_SEQ=4 MY_SEQ=2 TURN=oc STATUS=handoff TAIL_KIND=joi
   ```bash
   out=$(bash "$R" "$BB" report oc check)          # $R = scripts/relay.sh
   my=0; max=0
-  for kv in $out; do
-    case $kv in
-      MY_SEQ=*)  my=${kv#MY_SEQ=} ;;
-      MAX_SEQ=*) max=${kv#MAX_SEQ=} ;;
-    esac
-  done
-  bash "$R" "$BB" report oc log $(( max - my ))
-  # MY_SEQ=4 MAX_SEQ=5 现场 → 流痕 report  共 5 条  显示 1 条 / 5 claude → oc | msg | msg-C
+  while IFS= read -r line; do                     # 逐行读 + 带引号参数切片，绝不 for kv in $out
+    case "$line" in *MY_SEQ=*)  v="${line#*MY_SEQ=}";  my="${v%% *}"  ;; esac
+    case "$line" in *MAX_SEQ=*) v="${line#*MAX_SEQ=}"; max="${v%% *}" ;; esac
+  done <<<"$out"
+  case "$my"  in ""|*[!0-9]*) my=0 ;; esac        # 形状闸门：非纯数字一律归零
+  case "$max" in ""|*[!0-9]*) max=0 ;; esac
+  n=$((10#$max - 10#$my))                         # 10# 前缀：绝不让 08/09 撞八进制
+  [ "$n" -gt 0 ] || n=0                           # 再守一次：喂给 log 的 N 恒为非负整数
+  bash "$R" "$BB" report oc log "$n"
+  # MY_SEQ=4 MAX_SEQ=5 现场（上面这段新代码实测）→ 流痕 report  共 5 条  显示 1 条 / 5 claude → oc | msg | msg-C
   ```
+
+  **这段的形状是安全边界，不是风格问题**（照抄旧写法 = 把执行权交给一条远端留言）。旧模板是
+  `for kv in $out` + `bash … log $(( max - my ))`：未引号的 `$out` 先做词法切分，`my` 于是可能拿到
+  参与方名的碎片；bash 3.2 在算术上下文里**再展开一次**，`a[$(…)]` 的数组下标会执行其中的命令替换。
+  实测（`/bin/bash` 3.2.57，基线 `5de80cf` 的 `relay.sh` 只挡"空 / 以点开头 / `__proto__` / 含 `/`"）：
+  参与方名取 `x MY_SEQ=a[$(touch${IFS}PWN_DOC)]`，`join` 之后 `oc check` 的 `TAIL_TO=` 原样带出它，
+  旧模板一跑 **`PWN_DOC` 哨兵文件真的在当前目录落地**（且 `log` 收到的是 `3` 而不是正确值 `1`）；
+  换成本节这段新模板跑同一载荷：哨兵不落地，`n` 仍是正确的 `1`。三条不变式请一并抄走——
+  ① 取值只用**带引号**的参数切片（`${line#*KEY=}` / `${v%% *}`），永不裸展开 `$out`；
+  ② 任何要进算术的值先过 `*[!0-9]*` 形状闸门，算术统一写 `10#`；
+  ③ 结果喂给 `log` 前再判一次正负，`$n` 不许有机会长成 `-r` 这种被下游当 flag 的形状。
+  前提是 §二 的入参白名单：**键值内绝不含空白**，所以"一行一键"成立、`${v%% *}` 取到的就是完整值。
 
 ### 4.4 事件溯源
 
@@ -483,7 +499,7 @@ bash '<PLUGIN_ROOT>/scripts/waiter.sh' "$BB" report <p> --confirm-exited --timeo
 ```
 
 - 假设的能力：后台命令**退出会主动通知会话**，且通知里带得到退出码；能拿到宿主 CLI 的进程号（拿不到就省略 `--parent-pid`，waiter 仍受 `--timeout 540` 兜底自灭）。
-- 取宿主 pid 的写法（实测 bash 3.2 可用）：`PARENT=$(ps -o ppid= -p $$ | tr -d ' ')`。
+- 取宿主 pid 的写法（实测 bash 3.2 纯内建可用）：`PARENT="$PPID"`——`$PPID` 就是当前 shell 的父进程，**必须在宿主进程自己的作用域里直接取**。别再写 `$(ps -o ppid= -p $$ | tr -d ' ')`：顶层两种取法实测等价，但 `ps` 多一次 fork 和一个 PATH 依赖，而"在 `$( … )` 里再套一层 shell"这个形状一旦被 `sh -c` / 命令替换包一层，`$$` 与 `$PPID` 取到的就是那层临时 shell（用完即弃），`--parent-pid` 于是指向一个几秒后消失的 pid，§七 的 `parent_gone`（码 5）会提前退；指向长期存在的无关 pid 时则会空转到 `--timeout` 才自灭。
 - 通知里若拿不到 stdout，就 `cat` 该后台命令的输出文件——只读那一行 `RELAY_EXIT=` 即可决策，不要重跑 `check` 猜现场。
 - **码 5 是终局，不是"待复核"**：同一现场 `check` 可能给你相反的答案（实测条目日志区被删后 waiter 码 5 `missing`，而 `oc check` 是 `REASON=no_new`）。看到码 5 就停手。
 

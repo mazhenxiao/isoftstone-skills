@@ -29,11 +29,12 @@ description: "清除共享黑板上的指定任务或全部任务。当用户提
 ### Phase 1: 校验与读取
 
 1. 读取 `{plugin-dir}/config.json` 获取黑板路径
+   - **取不到（config 缺失 / 字段为空 / 目录不存在）就停手并报告，不许拼空路径继续**：`{blackboard}` 为空时，下面的 `rm -rf "{blackboard}/{token}/{platform}/"` 会塌成 `rm -rf "/{platform}/"` 这类顶层删除
 2. 读取 `{blackboard}/index.json`
 
 ### Phase 2A: 清除指定条目（有 token + platform）
 
-1. 执行 `rm -rf {blackboard}/{token}/{platform}/`
+1. 执行 `rm -rf "{blackboard}/{token}/{platform}/"`（**整段加引号**：三个占位符拼出来的路径可能含空格，未引号时一次 `rm -rf` 会收到多个参数、连带删到不该删的顶层目录；`{blackboard}` 为空还会塌成 `rm -rf "/{platform}/"`——见 Phase 1 的停手条款）
 2. 从 index.json 中移除 `tasks.{token}.{platform}` 条目
 3. 如果 `tasks.{token}` 下已无子条目：
    - 删除 `{blackboard}/{token}/` 目录
@@ -44,7 +45,7 @@ description: "清除共享黑板上的指定任务或全部任务。当用户提
 （v2 追加）同步删除该条目的消息队列整目录（不存在则跳过，幂等）：
 
 ```bash
-rm -rf {blackboard}/topics/{token}.{platform}/
+rm -rf "{blackboard}/topics/{token}.{platform}/"
 ```
 
 ### Phase 2B: 清除全部（无参数）
@@ -72,7 +73,7 @@ rm -rf {blackboard}/topics/{token}.{platform}/
 1. 遍历 `{blackboard}/topics/` 下所有 topic 目录
 2. 删除各 topic 的 `done/` 与 `failed/` 归档目录（produce.sh / consume.sh 会按需重建）：
    ```bash
-   find {blackboard}/topics -mindepth 2 -maxdepth 2 -type d \( -name done -o -name failed \) -exec rm -rf {} +
+   find "{blackboard}/topics" -mindepth 2 -maxdepth 2 -type d \( -name done -o -name failed \) -exec rm -rf {} +
    ```
 3. **保留全部 `queue/`（待消费消息不动）**；不涉及摘要区（`{token}/{platform}/`）与 index.json
 4. 输出确认：`消息队列已压缩 — done/failed 归档已清理，queue 保留`
