@@ -1,26 +1,53 @@
 #!/usr/bin/env bash
 # isolation.test.sh — Task 8：接力命名空间与既有链路互不感知（§四），且不改坏任何既有文件
 #                    — 本文件是"约束守卫"，长期驻留：将来谁在 relay 里顺手写了 index.json，这里就红
-# (a) 接力全程不产生 index.json / topics/    (b) 同 token 的 push 消息数不受接力影响（双向）
-# (c) 中文 + 空格路径的黑板跑得通            (d) 四个既有脚本相对 branch-base 一个字节都没变
+# (a) 接力全程不产生 index.json / topics/，且黑板根（含 dotfile）不留接力之外的东西
+# (b) 同 token 的 push 链路双向互不感知：接力不吞队列，普通链路消费后仍能拿到摘要正文
+# (c) 中文 + 空格路径的黑板跑得通            (d) 既有文件相对 branch-base 一个字节、一个权限位都没变
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; . "$ROOT/test/helpers.sh"; setup_bb
 PRODUCE="$ROOT/scripts/produce.sh"
 CONSUME="$ROOT/scripts/consume.sh"
+
+# 本文件私有的形状/数量工具（helpers.sh 全项目共用且约定只增不改，判据就留在守卫文件里）
+# _count <dir> —— 目录条目数，含 dotfile（与 ls -A 同口径）；目录不存在时返回 0
+_count() { ls -A "$1" 2>/dev/null | grep -c .; }
+# _nonempty <dir> —— 把"条目 > 0"折成 yes/no：断言"有流痕"但不钉死条数，状态机加记录不会假红
+_nonempty() {
+  if [ "$(_count "$1")" -gt 0 ]; then
+    echo yes
+  else
+    echo no
+  fi
+}
+# _shape <dir> —— 目录内容清单（含 dotfile）。必须用 -A：普通 ls 藏掉 `.relay.json.*.tmp`
+# 这类点开头残留，而 §四 禁止的恰恰是 relay 在黑板根留下的**任何东西**。
+_shape() { ls -A "$1" | tr '\n' ' '; }
+# _xbit <file> —— 可执行位折成 yes/no（md5 只看内容，看不见 chmod -x）
+_xbit() {
+  if [ -x "$1" ]; then
+    echo yes
+  else
+    echo no
+  fi
+}
 
 # ---- (a) 跑完一轮接力：index.json 与 topics/ 一个都不许出现 ----
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
 relay claude post "x" >/dev/null
 assert_no_file "接力进行中不建 index.json" "$BB/index.json"
 assert_no_file "接力进行中不建 topics/" "$BB/topics"
-assert_eq "黑板根只有 relay 的两样" "$(ls "$BB" | tr '\n' ' ')" "relay relay.json "
+assert_eq "黑板根只有 relay 的两样（含 dotfile 口径）" "$(_shape "$BB")" "relay relay.json "
 relay oc post "y" --submit >/dev/null
 relay claude approve >/dev/null
 assert_no_file "终态后仍没有 index.json" "$BB/index.json"
 assert_no_file "终态后仍没有 topics/" "$BB/topics"
+# 交柄/终验这一串写投影之后，relay-core.cjs:336 的 `.relay.json.<pid>.<ts>.tmp` 必须已被
+# rename 掉：崩溃或锁残留把它留在黑板根，就是 §四 禁止的越界垃圾，这里用 ls -A 抓住。
+assert_eq "终态时黑板根无 tmp/pid 残留" "$(_shape "$BB")" "relay relay.json "
 relay claude wipe >/dev/null
 assert_no_file "wipe 后 index.json 还是没被建出来" "$BB/index.json"
 assert_no_file "wipe 后 topics/ 还是没被建出来" "$BB/topics"
-assert_eq "wipe 后黑板根空了" "$(ls "$BB" | tr '\n' ' ')" "relay.json "
+assert_eq "wipe 后黑板根只剩 relay.json（dotfile 也算）" "$(_shape "$BB")" "relay.json "
 
 # ---- (b) 同 token 已在跑普通 push/pull：接力既不进它的队列，也不碰它的注册表 ----
 setup_bb
@@ -30,19 +57,31 @@ printf '# 摘要\n\n普通链路的投递\n' > "$BB/report/oc/2026-12-04-101500.
 bash "$PRODUCE" "$BB" report oc "report/oc/2026-12-04-101500.md" >/dev/null
 before="$(bash "$CONSUME" --list --blackboard "$BB" --platform claude)"
 assert_contains "普通链路确实投出了一条" "$before" "共 1 条待消费"
+queue_before="$(_shape "$BB/topics/report.claude/queue")"
 relay claude join >/dev/null; relay oc join >/dev/null
 relay claude post "接力的话" >/dev/null
 relay oc post "接力做完" --submit >/dev/null
 relay claude approve >/dev/null
 after="$(bash "$CONSUME" --list --blackboard "$BB" --platform claude)"
 assert_eq "接力留言没混进待消费队列" "$after" "$before"
-assert_file "接力的流痕仍在自己的区里" "$BB/relay/report/log/000000005.json"
-# 反方向：接力也不得吃掉队列里那条消息
-assert_file "topics 队列文件仍在" "$BB/topics/report.claude"
-assert_no_file "接力不碰摘要区" "$BB/report/claude"
-bash "$CONSUME" --blackboard "$BB" --platform claude >/dev/null
-assert_file "消费掉消息后接力现场完好" "$BB/relay/report/log/000000001.json"
+assert_eq "接力不增删队列里的消息文件" "$(_shape "$BB/topics/report.claude/queue")" "$queue_before"
+# 钉"接力在自己区里有流痕"，但不钉死第几号记录（那是状态机的实现细节，加记录不该红）
+assert_eq "接力流痕落在自己的 relay 区" "$(_nonempty "$BB/relay/report/log")" "yes"
+log_count="$(_count "$BB/relay/report/log")"
+# 命名空间切分：普通链路的东西只活在 report/（摘要）与 topics/（队列），relay 一样都不往里写
+assert_eq "摘要区仍只有普通链路的 oc" "$(_shape "$BB/report")" "oc "
+assert_no_file "接力不在摘要区建平台目录" "$BB/report/claude"
+# 反方向：接力不得吃掉队列里那条消息，而且**普通链路消费后必须还能真正交付摘要**——
+# 只看"消费数归零"是空断言：摘要正文被接力删掉时消息照样归档进 failed/、计数同样归零。
+consumed="$(bash "$CONSUME" --blackboard "$BB" --platform claude)"
+assert_contains "消费输出带注入块表头" "$consumed" "来自 oc 的任务摘要"
+assert_contains "消费输出带摘要正文（链路真的还能用）" "$consumed" "普通链路的投递"
+assert_eq "消息归档进 done/" "$(_count "$BB/topics/report.claude/done")" "1"
+assert_eq "没有被误判成 failed/" "$(_count "$BB/topics/report.claude/failed")" "0"
+assert_eq "队列已取空" "$(_count "$BB/topics/report.claude/queue")" "0"
 assert_contains "消费数归零" "$(bash "$CONSUME" --list --blackboard "$BB" --platform claude)" "共 0 条待消费"
+assert_eq "消费接力期间不动 relay 流痕" "$(_count "$BB/relay/report/log")" "$log_count"
+assert_file "消费后接力区完好" "$BB/relay/report"
 # 默认 wipe 不越界带走别人的队列与注册表（§十 删除边界，这里做集成级复证）
 setup_bb
 mkdir -p "$BB/topics" "$BB/report/oc"
@@ -71,23 +110,41 @@ assert_eq "黑板路径确实含中文与空格" "$(basename "$BB" | grep -c '�
 relay claude join >/dev/null; relay oc join >/dev/null
 relay claude post "路径里有空格" >/dev/null
 assert_contains "脏路径下 check 照常判据" "$(relay oc check)" "PENDING=1 REASON=new_msg"
+assert_eq "脏路径下黑板根形状同样干净" "$(_shape "$BB")" "relay relay.json "
 relay oc ack >/dev/null
 relay oc post "做完了" --submit >/dev/null
 assert_contains "脏路径下 submit 交柄给终验方" "$(relay claude check)" "STATUS=verifying"
 relay claude approve >/dev/null
 assert_contains "脏路径下 wipe 照常擦" "$(relay claude wipe)" "WIPED=report"
 assert_no_file "脏路径下也留不下 relay/" "$BB/relay"
+assert_eq "脏路径 wipe 后只剩 relay.json（含 dotfile）" "$(_shape "$BB")" "relay.json "
 
-# ---- (d) 四个既有脚本相对 branch-base 未被改动（本 task 的"不污染"回归）----
-# 基线值取自主线基线提交 be07c1e8d（branch-base），生成命令（在仓库任意层级都能跑）：
-#   for f in consume produce sync-index watcher; do
-#     git show be07c1e8d:share-task-skill/scripts/$f.sh | md5 -q; done
-# 写成常数而不是 git show 现取：断言不依赖 git 历史（浅克隆、包被拷出去跑测试都照常有效）。
-# 若这里变红：说明既有链路被改到了 —— 那是真污染，改实现而不是改常数。
+# ---- (d) §四.1 零 diff 清单：4 个既有脚本 + 4 个 SKILL.md + install.sh 一字节都没变 ----
+# 依据（权威条款）：docs/2026-12-03-auto-relay-design.md
+#   §四.1 "现有实现零 diff"：produce/consume/sync-index/watcher 四个脚本 + 5 个 SKILL.md 全部不改，
+#         install.sh 不改、不新增 hook；
+#   §十一 改动文件清单：既有文件里只允许 `clear/SKILL.md` +1 行、README、package.json/plugin.json 版本号。
+# 所以本块钉 start/set/get/consume 四个 SKILL.md 与 install.sh（Task 9–11 不碰它们，钉住不设陷阱）；
+# **故意不钉** clear/SKILL.md、README.md、package.json —— 它们按设计会被后面的 task 改。
+# 基线值取自主线基线提交 be07c1e8d（branch-base）。重生成命令（仓库任意层级都能跑，两边都给）：
+#   macOS : for f in scripts/consume.sh scripts/produce.sh scripts/sync-index.sh scripts/watcher.sh \
+#             skills/start/SKILL.md skills/set/SKILL.md skills/get/SKILL.md skills/consume/SKILL.md install.sh; do
+#             printf '%s ' "$f"; git show be07c1e8d:share-task-skill/$f | md5 -q; done
+#   Linux : 同上，把 `md5 -q` 换成 `md5sum | cut -d" " -f1`（本文件的 _md5 已按此兜底）
+# 写成常数而非运行时 git show：断言不依赖 git 历史（浅克隆、把包拷出仓库跑测试都照常有效）。
+# 变红时的处理顺序（默认不允许直接改常数）：
+#   1) 先按 §四.1 认定这是**污染** → 改实现，常数不动；
+#   2) 只有设计文档已明确放行（§十一 清单被修订、需求方确认过）才算正当改动。此时换基线值的那次提交里
+#      必须留三样：变更 commit 号、旧值→新值对照、一句话理由。缺任一条就当作 (1) 处理。
 BASE_MD5_CONSUME=3b44fe9f097caf2bcad04b1ccb0ef919
 BASE_MD5_PRODUCE=388f7cabbdd4430c80b45d50b9a09a73
 BASE_MD5_SYNC_INDEX=64340d3d20bb0ee02b20ade938c68bee
 BASE_MD5_WATCHER=48c0fb403f275c57b8b6898931638c3d
+BASE_MD5_SKILL_START=ddce72cbb50a07b85d2d620271bc8807
+BASE_MD5_SKILL_SET=f5d65b9c3f34f89b2647cbd87e2a6a62
+BASE_MD5_SKILL_GET=f9ebd9dce2e7530f690b1a57e5b9be81
+BASE_MD5_SKILL_CONSUME=21e38b0859b34ad2daa28a35ae6ee2bb
+BASE_MD5_INSTALL=6046b58e611259095f6249c91e770cdb
 _md5() {
   # macOS 用 md5，Linux 兜底 md5sum；两边都要给出同一个 32 位十六进制串
   if command -v md5 >/dev/null 2>&1; then
@@ -96,14 +153,32 @@ _md5() {
     md5sum | cut -d' ' -f1
   fi
 }
+# 四个既有脚本：文件还在（删除/改名 = 变相改动，md5 读不到只会报"期望 32 位实际空串"，看不出根因）、
+# 内容逐字节一致、并且可执行位没被剥掉（skills/ 与 references/ 里存在按路径直接调用的写法，
+# chmod -x 后 md5 照旧、链路照崩，所以 mode 也属于契约）。
 for name in consume produce sync-index watcher; do
   var="BASE_MD5_$(echo "$name" | tr 'a-z-' 'A-Z_')"
+  assert_file "scripts/$name.sh 未被删除或改名" "$ROOT/scripts/$name.sh"
   assert_eq "scripts/$name.sh 与 branch-base be07c1e8d 一致" \
     "$(_md5 <"$ROOT/scripts/$name.sh")" "${!var}"
+  assert_eq "scripts/$name.sh 保留可执行位" "$(_xbit "$ROOT/scripts/$name.sh")" "yes"
 done
-# 接力只在自己的地盘加东西：scripts/ 下除了既有 4 个脚本，只多 relay 的 3 个新文件
-assert_eq "scripts/ 目录内容 = 既有 4 + 接力 3" \
-  "$(ls "$ROOT/scripts" | sort | tr '\n' ' ')" \
+# SKILL.md 与 install.sh：§四.1 同样要求零 diff，按同一套常数-vs-运行时设计钉住（与 git 无关）
+for spec in \
+  "skills/start/SKILL.md:BASE_MD5_SKILL_START" \
+  "skills/set/SKILL.md:BASE_MD5_SKILL_SET" \
+  "skills/get/SKILL.md:BASE_MD5_SKILL_GET" \
+  "skills/consume/SKILL.md:BASE_MD5_SKILL_CONSUME" \
+  "install.sh:BASE_MD5_INSTALL"; do
+  path="${spec%%:*}"
+  var="${spec##*:}"
+  assert_eq "$path 与 branch-base be07c1e8d 一致" "$(_md5 <"$ROOT/$path")" "${!var}"
+done
+# 快照断言（**不是** §四 的永久定律，只是本 task 落地当天的形状）：scripts/ 下除既有 4 个脚本外，
+# 只多了 relay 的 3 个新文件；用 ls -A 是为了连 dotfile（备份/临时文件）一起抓住。
+# 将来正当新增脚本时，在这串常量里补上文件名即可 —— 换这行不违反 §四.1，也不涉及基线值豁免流程。
+assert_eq "scripts/ 文件清单快照 = 既有 4 + 接力 3" \
+  "$(ls -A "$ROOT/scripts" | sort | tr '\n' ' ')" \
   "consume.sh produce.sh relay-core.cjs relay.sh sync-index.sh waiter.sh watcher.sh "
 
 done_testing
