@@ -77,6 +77,8 @@ usage() {
   no_peer  除自己外没有参与方（叫对方先 join）    to_required 参与方 ≥3 必须显式 --to
   no_such_participant:<p> 收件人不是参与方（ack/phase/stop 复用此码表示"你还没 join"，它不会静默建参与者）
   verifying_use_reject status=verifying 下 post：终验阶段只有 approve/reject 两个出口
+  max_rounds    闸 3：这次交柄会让 round > maxRounds → 同时写一条 kind=blocked 痕转终态
+  ping_pong     闸 4：同方向（actor→to）上一条 kind=msg 的正文指纹与本次相同 → 同上转 blocked
   not_verifier  调用方不是终验方         not_verifying 还没进 verifying（没人 submit）
   no_recipient  投影里找不到打回对象（手工损坏才会出现，reject 不猜收件人）
   solo_relay    参与方 <2 就 --submit：单人接力是 v1 非目标，请 --stop 收尾

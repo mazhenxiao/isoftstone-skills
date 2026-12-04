@@ -15,6 +15,7 @@
 //     检查语法、并在被信号中止时只让 ps 回显一行短命令行，而不是整段源码
 const fs = require("fs");
 const P = require("path");
+const crypto = require("crypto");
 
 // slice(2) 而非 slice(1)：node 以脚本文件方式运行时 process.argv = [node, 脚本路径, 参数…]，
 // 与 `node -e '…' 参数…`（argv = [node, 参数…]）差一位，这里对齐回外壳当初的位置约定，
@@ -164,6 +165,58 @@ function ensureSelf(entry) {
     entry.participants[platform] = me;
   }
   return me;
+}
+
+// ---- §九 闸 3（轮次上限）与闸 4（ping-pong 指纹）：交柄前检查，命中即转 blocked ----
+// 指纹用 node 内置 crypto 的 md5 前 8 位（§十二 允许 cksum/md5 首段）：比 cksum 好在
+// 不额外起子进程、且跨平台同一结果。这里的稳定性要求只是"同一平台内可比"，取前 8 位足够。
+function fingerprint(text) {
+  return crypto.createHash("md5").update(String(text), "utf8").digest("hex").slice(0, 8);
+}
+
+function maxRoundsOf(entry) {
+  return typeof entry.maxRounds === "number" ? entry.maxRounds : DEFAULT_MAX_ROUNDS;
+}
+
+// round 语义（§十一）：一次交柄计 1。post 的 msg 与 reject 的打回都是把柄交到别人手上，
+// 所以两者都要过这道闸——否则 submit/reject 来回永远不计数，闸 3 对最常见的空转形同虚设。
+// 判定用"这次交柄之后"的值（round + 1），因为超限的那一次恰恰是不该发生的一次。
+function overRound(entry) {
+  return (typeof entry.round === "number" ? entry.round : 0) + 1 > maxRoundsOf(entry);
+}
+
+// 只看同方向（actor→to）的 kind=msg 子序列：倒扫到第一条同方向 msg 就定论，它就是"连续"的上一条。
+// reject 不入序列：终验方用同一句理由打回两次是常态（对方没改到位），拦它会把合法打回误杀成空转。
+// 读不出的记录跳过（脏尾文件不得遮蔽判定），与 pendingInWindow 同口径。
+function repeatedFingerprint(from, to, fp) {
+  const probe = maxLogSeq(true);
+  for (let seq = probe > 0 ? probe : 0; seq >= 1; seq--) {
+    const rec = readRecord(seq);
+    if (!rec || rec.kind !== "msg") continue;
+    if (rec.actor !== from || rec.to !== to) continue;
+    return fingerprint(rec.text || "") === fp;
+  }
+  return false;
+}
+
+// 命中闸 3/4 的收敛动作：一条 kind=blocked 痕把条目推成终态，然后以 ERR=<闸名> 回报。
+// 这是唯一"绕开终态守卫"的写路径，但它不需要豁免口子——调用点在 guardWrite 之后，
+// 此刻条目还是非终态；blocked 的写不经过 guardWrite，外部动词也调不到它（模块内私有）。
+// round 不涨、turn 不挪：这次交柄压根没发生，把"第几次"写进 text 供人排查即可。
+function blockAndReject(proj, entry, code, reason) {
+  const seq = appendLog({
+    seq: 0, at: at, actor: platform, kind: "blocked", to: "",
+    round: typeof entry.round === "number" ? entry.round : 0,
+    from: entry.status, to_status: "blocked", text: reason
+  });
+  entry.status = "blocked";
+  entry.seq = maxLogSeq();
+  entry.updatedAt = at;
+  const me = ensureSelf(entry);
+  me.lastSeenSeq = seq; // 自己刚写的痕算已读（与 post/approve/reject 同口径）
+  me.updatedAt = at;
+  writeProjection(proj);
+  rejectWith(code, entry);
 }
 
 // 单条流痕的软读（status/log/区间扫描共用）：读不出或形状不对一律返回 null，不抛。
@@ -440,6 +493,17 @@ function doPost(forceSubmit) {
     return;
   }
 
+  // 闸 3 → 闸 4（§九 顺序：先问还该不该继续转，再问转下去有没有新内容），都在写日志之前
+  if (overRound(entry)) {
+    blockAndReject(proj, entry, "max_rounds",
+      "max_rounds: " + (entry.round + 1) + ">" + maxRoundsOf(entry));
+    return;
+  }
+  if (repeatedFingerprint(platform, to, fingerprint(text))) {
+    blockAndReject(proj, entry, "ping_pong", "ping_pong: " + platform + "->" + to);
+    return;
+  }
+
   const from = entry.status; // §五 from = 变更前的 status（running → handoff / handoff → verifying）
   const toStatus = submit ? "verifying" : "handoff";
   entry.round += 1; // §十一：round 按一次交柄计 1，不按完整循环
@@ -661,6 +725,11 @@ function doReject() {
   }
   if (!own(entry.participants || {}, to)) {
     rejectWith("no_such_participant:" + to, entry);
+    return;
+  }
+  if (overRound(entry)) { // 打回也算一次交柄（§十一），否则 submit/reject 来回绕开闸 3
+    blockAndReject(proj, entry, "max_rounds",
+      "max_rounds: " + (entry.round + 1) + ">" + maxRoundsOf(entry));
     return;
   }
   const seq = appendLog({

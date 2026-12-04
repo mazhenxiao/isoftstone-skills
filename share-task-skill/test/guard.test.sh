@@ -235,4 +235,77 @@ rmdir "$BB/relay/report/.lock"
 wait "$ack_pid"
 assert_contains "松锁后 ack 正常完成" "$(cat "$BB/ack.wait")" "ACKED=4"
 assert_no_file "ack 用完释放锁" "$BB/relay/report/.lock"
+# 读第 n 条流痕的关键字段（actor|kind|to|from|to_status|round|text）——Task 5 两条闸要看清痕的形状
+_rec() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log([j.actor,j.kind,j.to,j.from,j.to_status,j.round,j.text].join("|"))' "$BB/relay/report/log/$(printf '%09d' "$1").json"; }
+
+# ============================================================================
+# Task 5：防死循环闸 3（轮次上限）与闸 4（ping-pong 指纹）
+# 两条闸命中都必须是：原动词不落地 + 一条 kind=blocked 痕 + status=blocked + ERR=<code>
+# ============================================================================
+setup_bb; relay claude join --max-rounds 2 >/dev/null; relay oc join >/dev/null
+relay claude post "r1" >/dev/null
+relay oc post --submit "r2" >/dev/null
+out="$(relay claude reject "r3")"
+assert_contains "第三次交柄超轮次" "$out" "ERR=max_rounds"
+assert_contains "超限的 ERR 行本身标 blocked" "$out" "STATUS=blocked"
+assert_contains "超限即 blocked" "$(relay claude check)" "REASON=terminal"
+assert_file "blocked 流痕是第 5 条" "$BB/relay/report/log/000000005.json"
+assert_eq "blocked 痕取值（kind=blocked、不交柄、不写 to）" "$(_rec 5)" "claude|blocked||verifying|blocked|2|max_rounds: 3>2"
+assert_eq "超限只多这一条痕" "$(_log_count)" "5"
+assert_eq "超限不再涨轮次" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.round)' "$BB/relay.json")" "2"
+assert_eq "超限不挪柄" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.turn)' "$BB/relay.json")" "claude"
+assert_contains "blocked 后续写一律 terminal" "$(relay claude post "r4")" "ERR=terminal"
+assert_eq "terminal 被拒不再写痕" "$(_log_count)" "5"
+# 边界：正好等于上限放行，越过才拦（round 按一次交柄计，§十一）
+setup_bb; relay claude join --max-rounds 1 >/dev/null; relay oc join >/dev/null
+assert_contains "第 1 次交柄等于上限放行" "$(relay claude post "r1")" "POSTED=3 TURN=oc ROUND=1"
+out="$(relay oc post "r2")"
+assert_contains "第 2 次交柄越过上限被拦" "$out" "ERR=max_rounds"
+assert_contains "等于上限那次仍写 msg 痕" "$(_rec 3)" "claude|msg|oc|running|handoff|1|r1"
+assert_eq "越限时 blocked 痕紧跟在 msg 之后" "$(_rec 4)" "oc|blocked||handoff|blocked|1|max_rounds: 2>1"
+# 闸 4：同方向连续两条 kind=msg 正文指纹相同 → blocked
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "同一句话" >/dev/null
+relay oc post "x" >/dev/null
+out="$(relay claude post "同一句话")"
+assert_contains "同向重复被拦" "$out" "ERR=ping_pong"
+assert_contains "重复被拦也进 blocked 终态" "$out" "STATUS=blocked"
+assert_eq "重复那次没写出 msg 痕" "$(_rec 5)" "claude|blocked||handoff|blocked|2|ping_pong: claude->oc"
+assert_eq "拦截只多一条痕" "$(_log_count)" "5"
+assert_contains "blocked 后对方也动不了手" "$(relay oc check)" "REASON=terminal"
+# 反向同文不算重复（指纹按 from&&to 定向）；换正文也不算
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "同一句话" >/dev/null
+assert_contains "反向同样正文放行" "$(relay oc post "同一句话")" "POSTED=4"
+assert_contains "同向换正文放行" "$(relay claude post "换一句")" "POSTED=5"
+assert_eq "三个正向都没有 blocked 痕" "$(_log_count)" "5"
+# 三方：同 actor 不同收件人是两个方向，各自独立算连续
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null; relay bob join >/dev/null
+relay claude post "同样内容" --to oc >/dev/null
+relay oc post "别的" --to claude >/dev/null
+assert_contains "同发起方换收件人不算同向重复" "$(relay claude post "同样内容" --to bob)" "POSTED=6"
+# 跨多种 kind 的干扰记录不打断"连续"（区间里只有 msg 进指纹序列）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "旧话" >/dev/null
+relay oc phase working >/dev/null
+relay oc post "别的" >/dev/null
+relay claude phase done >/dev/null
+assert_contains "夹了 phase 仍算同向连续重复" "$(relay claude post "旧话")" "ERR=ping_pong"
+# reject 的正文不进指纹序列（否则同一理由打回两次会被误判成空转）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post "开工" >/dev/null
+relay oc post "做完了" --submit >/dev/null
+assert_contains "第一次打回" "$(relay claude reject "不合规")" "REJECTED=5"
+relay oc post "再改改" >/dev/null
+relay claude post "先自测一轮" >/dev/null
+relay oc post "又做完了" --submit >/dev/null
+assert_contains "同样理由第二次打回不被指纹误拦" "$(relay claude reject "不合规")" "REJECTED=9"
+# 参数错误（退出码 2）不得留下一条 blocked 痕
+setup_bb; relay claude join --max-rounds 1 >/dev/null; relay oc join >/dev/null
+relay claude post "r1" >/dev/null
+out="$(relay oc post "r2" --to 2>"$BB/g.err")"; rc=$?
+assert_eq "超限现场的参数错误退出码 2" "$rc" "2"
+assert_eq "参数错误零新增痕" "$(_log_count)" "3"
+assert_eq "参数错误不进终态" "$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).relays.report.status)' "$BB/relay.json")" "handoff"
+
 done_testing
