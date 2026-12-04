@@ -149,6 +149,12 @@ assert_contains "垃圾 pid 文件的摘要行" "$W_OUT" "RELAY_EXIT=6 TOKEN=rep
 assert_eq "垃圾文件保持原样" "$(cat "$(_pid_file oc)")" "waiter?"
 assert_eq "垃圾文件现场即刻返回" "$([ "$W_SEC" -le 2 ] && echo yes || echo no)" "yes"
 rm -f "$(_pid_file oc)" # 这份是人为造的，清掉再走下面的现场
+# 接管的写路径形状：两条写都必须走 noclobber（裸 truncate 会让两个同时接管的 waiter 都"赢"）。
+# 这个竞争窗口在 bash 里没有可靠的确定性现场，所以钉在"唯一写路径"这一结构不变量上。
+assert_eq "pid 文件只有 noclobber 两处创建点" \
+  "$(grep -c 'set -o noclobber' "$ROOT/scripts/waiter.sh")" "2"
+assert_eq "两处创建点各配一条 printf，没有多余的裸覆写" \
+  "$(grep -c 'printf .*"\$PID_FILE"' "$ROOT/scripts/waiter.sh")" "2"
 # ---- SIGTERM：约束 2 的直接证据。信号必须让 waiter **立刻死透 + 退码 143 + 打了摘要 + 清掉 pid 文件**。
 #      只断言"pid 文件没了"是不够的：降级成 release_pid 的 trap 会自己清文件、什么都不打、
 #      然后一路跑到超时——残留后台 job 且早已放开单实例锁，正是被禁止的形状（评审 Important-1）。
