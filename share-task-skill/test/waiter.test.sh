@@ -82,6 +82,32 @@ assert_eq "擦黑板后立刻码5（不等 interval）" "$W_RC" "5"
 assert_eq "码5 响应快于一个采样周期" "$([ "$W_SEC" -le 3 ] && echo yes || echo no)" "yes"
 assert_contains "码5 摘要说明条目消失" "$W_OUT" "RELAY_EXIT=5"
 assert_contains "码5 摘要 REASON=missing" "$W_OUT" "REASON=missing"
+# ---- 投影损坏 ≠ 条目被擦（评审 Important-3）：两者都是码 5（有界、绝不重启），但 REASON 必须分档。
+#      check 在损坏时另往 stderr 打 WARN=projection_unreadable + "复原请跑 rebuild"，
+#      混成 missing 会让 AI 以为"被人擦了"（该永不重启），而实际上 rebuild 就能救回来。
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+printf '{"relays": {"report": BROKEN\n' >"$BB/relay.json" # 日志区完好、投影是垃圾
+_run_waiter report oc --interval 1 --timeout 8
+assert_eq "投影损坏→仍是码5（有界不死循环）" "$W_RC" "5"
+assert_contains "投影损坏的 REASON=projection_corrupt" "$W_OUT" "REASON=projection_corrupt"
+assert_eq "损坏现场即刻返回（不等超时）" "$([ "$W_SEC" -le 3 ] && echo yes || echo no)" "yes"
+assert_contains "check 的 rebuild 提示原样转给人" "$W_ERR" "projection_unreadable"
+assert_no_file "码5(corrupt) 出口同样清 pid 文件" "$(_pid_file oc)"
+# 真·条目被擦（投影读得出、只是没有本条目）→ 仍叫 missing，两种现场不得互冒充
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+printf '{"version":1,"relays":{}}\n' >"$BB/relay.json"
+_run_waiter report oc --interval 1 --timeout 8
+assert_eq "条目被擦→码5" "$W_RC" "5"
+assert_contains "条目被擦的 REASON=missing" "$W_OUT" "REASON=missing"
+assert_not_contains "条目被擦不得冒充 projection_corrupt" "$W_OUT" "projection_corrupt"
+# --confirm-exited（owner 收尾）读的是同一份投影，同样要分档：否则收尾时误判"已被擦"
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude phase exited >/dev/null
+relay oc phase exited >/dev/null
+printf 'not json at all\n' >"$BB/relay.json"
+_run_waiter report claude --interval 1 --timeout 8 --confirm-exited
+assert_eq "confirm 模式投影损坏→码5" "$W_RC" "5"
+assert_contains "confirm 模式也分档" "$W_OUT" "REASON=projection_corrupt"
 # ---- 单实例（闸 6）与陈旧 pid 接管 ----
 setup_bb; relay claude join --max-rounds 4 >/dev/null; relay oc join >/dev/null
 printf '999999\n' > "$(_pid_file oc)" # 机器上不可能存在的 pid：陈旧，必须接管而不是拒起
@@ -98,6 +124,31 @@ assert_contains "双实例被拒→码6" "$W_RC" "6"
 assert_contains "双实例摘要也带这一行" "$W_OUT" "RELAY_EXIT=6 TOKEN=report PLATFORM=oc"
 assert_eq "第二个实例没删掉第一个的 pid 文件" "$(tr -d '[:space:]' <"$(_pid_file oc)")" "$FIRST"
 assert_eq "被拒的第二个实例即刻返回（没并发跑）" "$([ "$W_SEC" -le 2 ] && echo yes || echo no)" "yes"
+# ---- 闸 6 必须 fail-closed（评审 Important-4）：pid 文件在、但读不出主人时**不许**静默接管。
+#      原实现唯一守卫是 `[ -n "$old" ]`：截成 0 字节 → old="" → 第二个 waiter 与活着的 A 并发跑完
+#      并返回 4，而 A 早就放开了单实例锁 —— 约束 2 禁止的形状；Task 7 的 wipe 还靠这份文件杀进程。
+#      用 claude 这一侧做现场：此刻 oc 上挂着上面那个 --timeout 60 的 FIRST，不能互相干扰。
+_start_waiter report claude --interval 1 --timeout 20
+LIVE=$BG_PID
+sleep 2
+: >"$(_pid_file claude)" # 截空：文件存在、内容读不出主人
+_run_waiter report claude --interval 1 --timeout 5
+assert_eq "pid 文件被截空→第二个 waiter 码6" "$W_RC" "6"
+assert_eq "截空现场的 pid 文件没被覆写" "$(wc -c <"$(_pid_file claude)" | tr -d ' ')" "0"
+assert_eq "码6 即刻返回（没并发跑满超时）" "$([ "$W_SEC" -le 2 ] && echo yes || echo no)" "yes"
+assert_contains "码6 摘要 REASON=already_running" "$W_OUT" "REASON=already_running"
+assert_eq "活着的第一个 waiter 不受影响" "$(_alive "$LIVE")" "alive"
+kill "$LIVE" 2>/dev/null
+wait "$LIVE" 2>/dev/null
+# 内容是垃圾（不是 pid 号）→ 同样按"有人在跑"处理：判不出主人就不能赌它不在
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+printf 'waiter?\n' > "$(_pid_file oc)"
+_run_waiter report oc --interval 1 --timeout 5
+assert_eq "pid 文件是垃圾→码6（不接管）" "$W_RC" "6"
+assert_contains "垃圾 pid 文件的摘要行" "$W_OUT" "RELAY_EXIT=6 TOKEN=report PLATFORM=oc"
+assert_eq "垃圾文件保持原样" "$(cat "$(_pid_file oc)")" "waiter?"
+assert_eq "垃圾文件现场即刻返回" "$([ "$W_SEC" -le 2 ] && echo yes || echo no)" "yes"
+rm -f "$(_pid_file oc)" # 这份是人为造的，清掉再走下面的现场
 # ---- SIGTERM：约束 2 的直接证据。信号必须让 waiter **立刻死透 + 退码 143 + 打了摘要 + 清掉 pid 文件**。
 #      只断言"pid 文件没了"是不够的：降级成 release_pid 的 trap 会自己清文件、什么都不打、
 #      然后一路跑到超时——残留后台 job 且早已放开单实例锁，正是被禁止的形状（评审 Important-1）。
@@ -122,7 +173,7 @@ kill -INT "$FIRST" 2>/dev/null
 _wait_gone "$FIRST"
 wait "$FIRST" 2>/dev/null; INT_RC=$?
 assert_eq "SIGINT 退出码同样是 143" "$INT_RC" "143"
-assert_contains "SIGINT 也打退出摘要" "$(cat "$WORK/bg.out")" "RELAY_EXIT=143 TOKEN=report PLATFORM=oc REASON=killed ROUND=0/4"
+assert_contains "SIGINT 也打退出摘要" "$(cat "$WORK/bg.out")" "RELAY_EXIT=143 TOKEN=report PLATFORM=oc REASON=killed"
 assert_no_file "SIGINT 出口清掉 pid 文件" "$(_pid_file oc)"
 # ---- 宿主已退出 → 码 5（孤儿防线，约束 2）----
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null

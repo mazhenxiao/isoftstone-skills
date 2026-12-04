@@ -60,11 +60,27 @@ PID_OWNED=0
 LAST_REASON="no_new"
 LAST_ROUND=0
 LAST_MAX=12
+OLD_PID=""
+# 读 pid 文件里的进程号，只有"文件在 + 内容能解析成正整数"才算拿到了主人。
+# 返回 1 = 判不了（不在 / 读不出 / 空 / 非纯数字）；调用方对"判不了"必须 fail-closed，
+# 绝不能静默接管（闸 6 的意义就是同平台只有一个 waiter）。
+# 2>/dev/null 排在前头：bash 的重定向按左到右生效，写在 < 之后时"文件没了"的
+# 报错会裸漏到 stderr（黑板被 wipe 后的噪声），写在前头才盖得住。
+_read_pid_file() {
+  OLD_PID=""
+  [ -f "$PID_FILE" ] || return 1
+  OLD_PID="$(tr -d '[:space:]' 2>/dev/null <"$PID_FILE")"
+  case "$OLD_PID" in
+    "" | *[!0-9]*) return 1 ;;
+  esac
+  [ "$OLD_PID" -gt 0 ] || return 1
+  return 0
+}
 release_pid() {
   if [ "$PID_OWNED" = "1" ]; then
     PID_OWNED=0
     # 只删自己那一份：接管过陈旧 pid 的情况下文件里可能已是别人的号（另一实例刚起来）
-    if [ -f "$PID_FILE" ] && [ "$(tr -d '[:space:]' 2>/dev/null <"$PID_FILE")" = "$$" ]; then
+    if _read_pid_file && [ "$OLD_PID" = "$$" ]; then
       rm -f "$PID_FILE"
     fi
     rmdir "$BLACKBOARD/relay/$TOKEN" 2>/dev/null
@@ -164,15 +180,28 @@ take_pid() {
     PID_OWNED=1
     return 0
   fi
-  # 文件已存在：先探活再决定。陈旧（进程已崩/被 SIGKILL 没清干净）就接管，否则码 6。
-  local old
-  old="$(tr -d '[:space:]' <"$PID_FILE" 2>/dev/null)"
-  if [ -n "$old" ] && [ "$old" != "$$" ] && kill -0 "$old" 2>/dev/null; then
+  # 抢不到 = 文件已存在。判不出主人就当作有人在跑（闸 6 一律 fail-closed，评审 Important-4）：
+  # 空文件 / 垃圾内容与"陈旧"长得一模一样，原实现只有 `[ -n "$old" ]` 一道守卫，
+  # 于是"文件被截空 + A 还活着"会让第二个 waiter 静默接管并与 A 并发跑完 —— 约束 2 禁止的形状，
+  # 而 Task 7 的 wipe 又把这份 pid 文件当成杀 waiter 的唯一依据（截空的文件它同样杀不掉）。
+  if ! _read_pid_file; then finish 6 already_running 0 0; fi
+  if [ "$OLD_PID" != "$$" ] && kill -0 "$OLD_PID" 2>/dev/null; then
     finish 6 already_running 0 0
   fi
-  printf '%s\n' "$$" >"$PID_FILE" 2>/dev/null || return 1
-  PID_OWNED=1
-  return 0
+  # 陈旧（上一个 waiter 被 SIGKILL / 崩溃没清干净）→ 接管。删掉之后**重试 noclobber 创建**，
+  # 而不是裸 truncate：裸 truncate 时两个同时接管的 waiter 都"赢"，noclobber 只容一个成功，
+  # 失败方回读新主人并按活人处理（残余的"两边都在 rm 之前读完陈旧值"窗口由 --timeout 封顶，
+  # §九 本来就承诺孤儿窗口 ≤ --timeout）。
+  rm -f "$PID_FILE" 2>/dev/null
+  if ( set -o noclobber; printf '%s\n' "$$" >"$PID_FILE" ) 2>/dev/null; then
+    PID_OWNED=1
+    return 0
+  fi
+  if ! _read_pid_file; then finish 6 already_running 0 0; fi
+  if kill -0 "$OLD_PID" 2>/dev/null; then finish 6 already_running 0 0; fi
+  # 抢锁期间条目被 wipe：落到正确的急停码，而不是"参数/环境错"的 2
+  if entry_gone; then finish 5 missing 0 0; fi
+  return 1
 }
 take_pid || die2 pid_write_failed "写 waiter pid 文件失败: $PID_FILE"
 
@@ -183,10 +212,14 @@ take_pid || die2 pid_write_failed "写 waiter pid 文件失败: $PID_FILE"
 confirm_probe() {
   node -e '
     const fs = require("fs"), P = require("path");
-    let j = null;
-    try { j = JSON.parse(fs.readFileSync(P.join(process.argv[1], "relay.json"), "utf8")); } catch (e) {}
+    let j = null, broken = 0;
+    try { j = JSON.parse(fs.readFileSync(P.join(process.argv[1], "relay.json"), "utf8")); }
+    catch (e) { broken = (e && e.code === "ENOENT") ? 0 : 1; } // 文件不在=被擦，不是损坏
+    // 读不出/解析失败/形状不对都算"损坏"（rebuild 救得回），与"条目被擦"（永不重启）必须分开
+    if (!broken && (j === null || typeof j !== "object" || Array.isArray(j) ||
+        typeof j.relays !== "object" || j.relays === null)) broken = 1;
     const en = j && j.relays ? j.relays[process.argv[2]] : null;
-    if (!en || typeof en !== "object" || Array.isArray(en)) { console.log("MISSING=1 EXITED=0 TOTAL=0 ROUND=0 MAX_ROUNDS=0"); process.exit(0); }
+    if (!en || typeof en !== "object" || Array.isArray(en)) { console.log("MISSING=1 CORRUPT=" + broken + " EXITED=0 TOTAL=0 ROUND=0 MAX_ROUNDS=0"); process.exit(0); }
     const ps = en.participants && typeof en.participants === "object" ? en.participants : {};
     const names = Object.keys(ps);
     let exited = 0;
@@ -208,7 +241,10 @@ while :; do
   if [ "$CONFIRM_EXITED" = "1" ]; then
     probe="$(confirm_probe)"
     case "$probe" in
-      "MISSING=1"*) finish 5 missing "$LAST_ROUND" "$LAST_MAX" ;;
+      "MISSING=1"*)
+        # 同一个码 5，两种现场：投影读不出（rebuild 救得回）vs 条目真被擦（永不重启）
+        case "$probe" in *CORRUPT=1*) finish 5 projection_corrupt "$LAST_ROUND" "$LAST_MAX" ;; esac
+        finish 5 missing "$LAST_ROUND" "$LAST_MAX" ;;
     esac
     LAST_ROUND="$(_kv ROUND "$probe")"
     LAST_MAX="$(_kv MAX_ROUNDS "$probe")"
@@ -223,7 +259,8 @@ while :; do
     chk="$(bash "$RELAY" "$BLACKBOARD" "$TOKEN" "$PLATFORM" check 2>&1)"
     line="$(printf '%s\n' "$chk" | grep '^PENDING=' | tail -1)"
     # 非判据行（WARN=…）原样转给人：正常路径上一行都没有，所以不会污染 stderr
-    printf '%s\n' "$chk" | grep -v '^PENDING=' >&2
+    # （空输出时不打：否则 grep -v 会往 stderr 塞一行裸空行，把"零噪声"契约磨平）
+    if [ -n "$chk" ]; then printf '%s\n' "$chk" | grep -v '^PENDING=' >&2; fi
     if [ -z "$line" ]; then
       LAST_REASON="check_unavailable" # 判据跑不出来：不动手、继续等到超时（超时是有界的）
     else
@@ -232,7 +269,13 @@ while :; do
       LAST_REASON="$(_kv REASON "$line")"
       case "$LAST_REASON" in
         terminal) finish 3 terminal "$LAST_ROUND" "$LAST_MAX" ;;
-        missing)  finish 5 missing "$LAST_ROUND" "$LAST_MAX" ;;
+        missing)
+          # check 把"条目不存在"和"投影读不出/损坏"折成同一个 missing（读侧只降级不重建），
+          # 但它会在 stderr 上留 WARN=projection_unreadable + "复原请跑 rebuild"。
+          # 码仍是 5（有界、绝不自动重启），REASON 必须分档：前者是被人擦了（永不重启），
+          # 后者跑一次 rebuild 就能救回来（评审 Important-3）。
+          case "$chk" in *projection_unreadable*) finish 5 projection_corrupt "$LAST_ROUND" "$LAST_MAX" ;; esac
+          finish 5 missing "$LAST_ROUND" "$LAST_MAX" ;;
         new_msg)
           if [ "$(_kv PENDING "$line")" = "1" ]; then
             finish 1 new_msg "$LAST_ROUND" "$LAST_MAX"
