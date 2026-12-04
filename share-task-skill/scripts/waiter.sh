@@ -41,21 +41,56 @@ if [[ "${1:-}" == "-h" || "${1:-}" == "--help" ]]; then
   exit 0
 fi
 
-if [[ $# -lt 3 ]]; then
-  usage >&2
-  echo "ERROR: 需要 blackboard / token / platform 三个位置参数" >&2
-  exit 2
-fi
-
-BLACKBOARD="$1"
-TOKEN="$2"
-PLATFORM="$3"
-shift 3
-
+# ---- 位置参数与全局量：先接单，再装出口 ----
+BLACKBOARD="${1:-}"
+TOKEN="${2:-}"
+PLATFORM="${3:-}"
 INTERVAL=5
 TIMEOUT=540
 PARENT_PID=""
 CONFIRM_EXITED=0
+
+LOG_DIR="$BLACKBOARD/relay/$TOKEN/log"
+PID_FILE="$BLACKBOARD/relay/$TOKEN/.waiter-$PLATFORM.pid"
+
+# ---- 唯一一处出口，任何码（含 2 与 143）都走它 ----
+# 必须排在所有校验之前（评审规格 ❌）：die2 过去直接 exit 2 绕开 finish，于是每一条参数错误
+# 路径的 stdout 都是 0 字节 —— §八"退出前必须打一行摘要"当场失效，人/AI 拿不到"哪个 token 配错了"。
+PID_OWNED=0
+LAST_REASON="no_new"
+LAST_ROUND=0
+LAST_MAX=12
+release_pid() {
+  if [ "$PID_OWNED" = "1" ]; then
+    PID_OWNED=0
+    # 只删自己那一份：接管过陈旧 pid 的情况下文件里可能已是别人的号（另一实例刚起来）
+    if [ -f "$PID_FILE" ] && [ "$(tr -d '[:space:]' 2>/dev/null <"$PID_FILE")" = "$$" ]; then
+      rm -f "$PID_FILE"
+    fi
+    rmdir "$BLACKBOARD/relay/$TOKEN" 2>/dev/null
+    rmdir "$BLACKBOARD/relay" 2>/dev/null
+  fi
+}
+finish() { # <码> <REASON> <round> <max>
+  trap - INT TERM # 信号若落在打摘要这几行里，不允许再打第二行（stdout 契约 = 恰好一行）
+  release_pid
+  printf 'RELAY_EXIT=%s TOKEN=%s PLATFORM=%s REASON=%s ROUND=%s/%s\n' \
+    "$1" "$TOKEN" "$PLATFORM" "$2" "$3" "$4"
+  exit "$1"
+}
+# 参数错误：给人一行 stderr，然后仍然走 finish（退码 2 也要有摘要行才能定位现场）
+die2() { # <REASON> <给人看的说明>
+  printf 'ERROR: %s\n' "$2" >&2
+  finish 2 "$1" 0 0
+}
+trap 'release_pid' EXIT
+trap 'finish 143 killed "$LAST_ROUND" "$LAST_MAX"' INT TERM
+
+if [[ $# -lt 3 ]]; then
+  usage >&2
+  die2 missing_args "需要 blackboard / token / platform 三个位置参数"
+fi
+shift 3
 
 # 一律要求正整数：SECONDS 本来就是整数刻度，收小数只会让"到点判定"多一层取整歧义
 _is_pos_int() {
@@ -65,72 +100,48 @@ _is_pos_int() {
   [ "$1" -gt 0 ]
 }
 
-die2() { echo "ERROR: $*" >&2; exit 2; }
-
 while [ $# -gt 0 ]; do
   case "$1" in
     --interval)
-      [ $# -ge 2 ] || die2 "--interval 需要秒数"
-      _is_pos_int "$2" || die2 "--interval 需要正整数，收到: [$2]"
+      [ $# -ge 2 ] || die2 bad_interval "--interval 需要秒数"
+      _is_pos_int "$2" || die2 bad_interval "--interval 需要正整数，收到: [$2]"
       INTERVAL="$2"; shift 2 ;;
     --timeout)
-      [ $# -ge 2 ] || die2 "--timeout 需要秒数"
-      _is_pos_int "$2" || die2 "--timeout 需要正整数，收到: [$2]"
+      [ $# -ge 2 ] || die2 bad_timeout "--timeout 需要秒数"
+      _is_pos_int "$2" || die2 bad_timeout "--timeout 需要正整数，收到: [$2]"
       TIMEOUT="$2"; shift 2 ;;
     --parent-pid)
-      [ $# -ge 2 ] || die2 "--parent-pid 需要进程号"
-      case "$2" in "" | *[!0-9]*) die2 "--parent-pid 需要正整数，收到: [$2]" ;; esac
-      [ "$2" -gt 0 ] || die2 "--parent-pid 需要正整数，收到: [$2]"
+      [ $# -ge 2 ] || die2 bad_parent_pid "--parent-pid 需要进程号"
+      case "$2" in
+        "" | *[!0-9]*) die2 bad_parent_pid "--parent-pid 需要正整数，收到: [$2]" ;;
+      esac
+      [ "$2" -gt 0 ] || die2 bad_parent_pid "--parent-pid 需要正整数，收到: [$2]"
       PARENT_PID="$2"; shift 2 ;;
     --confirm-exited)
       CONFIRM_EXITED=1; shift ;;
     -h | --help)
-      usage; exit 0 ;;
+      usage
+      exit 0 ;;
     *)
-      die2 "未知参数: $1（--help 看用法）" ;;
+      die2 unknown_arg "未知参数: $1（--help 看用法）" ;;
   esac
 done
 
 # ---- 入参校验：一律码 2，且此刻一个文件都不碰 ----
-[ -n "$BLACKBOARD" ] || die2 "blackboard 为空（黑板未配置，先执行 /share-task:start）"
-[ -d "$BLACKBOARD" ] || die2 "黑板目录不存在: $BLACKBOARD （先执行 /share-task:start）"
+[ -n "$BLACKBOARD" ] || die2 empty_blackboard "blackboard 为空（黑板未配置，先执行 /share-task:start）"
+[ -d "$BLACKBOARD" ] || die2 no_blackboard "黑板目录不存在: $BLACKBOARD （先执行 /share-task:start）"
 for seg in "$TOKEN" "$PLATFORM"; do
   case "$seg" in
     "" | "."* | "__proto__" | */*)
       # platform 会进 pid 文件名，含 "/" 或以点开头就会撞 .lock/.waiter-* 这些系统名
-      die2 "token/platform 非法（空 / 以点开头 / __proto__ / 含路径分隔符）: [$seg]" ;;
+      die2 bad_name "token/platform 非法（空 / 以点开头 / __proto__ / 含路径分隔符）: [$seg]" ;;
   esac
 done
-command -v node >/dev/null 2>&1 || die2 "未找到 node，relay 依赖 node 处理 JSON"
+command -v node >/dev/null 2>&1 || die2 no_node "未找到 node，relay 依赖 node 处理 JSON"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE:-$0}")" && pwd)"
 RELAY="$SCRIPT_DIR/relay.sh"
-[ -f "$RELAY" ] || die2 "未找到 relay.sh（应与 waiter.sh 同目录，安装不完整？）: $RELAY"
-
-LOG_DIR="$BLACKBOARD/relay/$TOKEN/log"
-PID_FILE="$BLACKBOARD/relay/$TOKEN/.waiter-$PLATFORM.pid"
-
-# ---- 退出摘要 + pid 文件清理（唯一一处出口，任何码都走它）----
-PID_OWNED=0
-release_pid() {
-  if [ "$PID_OWNED" = "1" ]; then
-    PID_OWNED=0
-    # 只删自己那一份：接管过陈旧 pid 的情况下文件里可能已是别人的号（另一实例刚起来）
-    if [ "$(tr -d '[:space:]' <"$PID_FILE" 2>/dev/null)" = "$$" ]; then
-      rm -f "$PID_FILE"
-    fi
-    rmdir "$BLACKBOARD/relay/$TOKEN" 2>/dev/null
-    rmdir "$BLACKBOARD/relay" 2>/dev/null
-  fi
-}
-finish() { # <码> <REASON> <round> <max>
-  release_pid
-  printf 'RELAY_EXIT=%s TOKEN=%s PLATFORM=%s REASON=%s ROUND=%s/%s\n' \
-    "$1" "$TOKEN" "$PLATFORM" "$2" "$3" "$4"
-  exit "$1"
-}
-trap 'release_pid' EXIT
-trap 'finish 143 killed 0 0' INT TERM
+[ -f "$RELAY" ] || die2 no_relay_sh "未找到 relay.sh（应与 waiter.sh 同目录，安装不完整？）: $RELAY"
 
 _kv() { printf '%s\n' "$2" | tr ' ' '\n' | grep "^$1=" | head -1 | cut -d= -f2-; }
 
@@ -163,7 +174,7 @@ take_pid() {
   PID_OWNED=1
   return 0
 }
-take_pid || die2 "写 waiter pid 文件失败: $PID_FILE"
+take_pid || die2 pid_write_failed "写 waiter pid 文件失败: $PID_FILE"
 
 # ---- confirm-exited 探针（只读 relay.json）----
 # 为什么不用 relay.sh 的动词：§六 的介入判据必须只有 check 一处实现，不能出现第二份；
@@ -186,10 +197,8 @@ confirm_probe() {
   ' "$BLACKBOARD" "$TOKEN" 2>/dev/null
 }
 
+# 计时起点排在循环之前、LAST_* 的初值在文件头部（trap 装好之前就要有值，见 die2/finish 注释）
 START=$SECONDS
-LAST_REASON="no_new"
-LAST_ROUND=0
-LAST_MAX=12
 
 while :; do
   # 每轮第一件事仍然是急停（上一轮 sleep 期间现场可能已经没了）

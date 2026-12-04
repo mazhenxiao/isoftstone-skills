@@ -4,20 +4,46 @@
 #                  码 5 必须**立刻**响应（不等一个 interval），pid 文件必须在任何出口都被清掉
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; . "$ROOT/test/helpers.sh"; setup_bb
 
+# waiter 的 stdout/stderr 一律落在黑板**之外**：$BB 里只许有 relay 自己的东西，
+# 否则 §十 的"零残留"断言会被 w.out 这类测试文件先踩掉。
+# 清理只在 done_testing 前显式做一次，**不挂 trap EXIT**：bash 3.2 会把 EXIT trap 带进
+# 异步命令的子 shell里再跑一遍（实测中途 WORK 目录被删，后面每个断言都拿到 rc=1）。
+WORK="$(mktemp -d "${TMPDIR:-/tmp}/share-task-waiter.XXXXXX")" || { echo "FATAL: mktemp -d 失败" >&2; exit 1; }
+WORK="$(cd "$WORK" && pwd)"
+
 # 局部探针
 _pid_file() { printf '%s\n' "$BB/relay/report/.waiter-$1.pid"; }
 _alive() { kill -0 "$1" 2>/dev/null && echo alive || echo dead; }
+# 有界等进程消失（最多 5s）：WAIT_GONE=no 表示"信号没让它停"，此时直接 SIGKILL，
+# 绝不让 wait 一路等到自然超时——那是把"残留后台 job"读成慢绿（评审 Important-1 的坑）。
+_wait_gone() {
+  local i=0
+  while [ "$(_alive "$1")" = "alive" ] && [ "$i" -lt 10 ]; do sleep 0.5; i=$((i + 1)); done
+  if [ "$(_alive "$1")" = "alive" ]; then WAIT_GONE="no"; kill -9 "$1" 2>/dev/null
+  else WAIT_GONE="yes"; fi
+}
 # 跑一次 waiter 并回报 (退出码, stdout 摘要行, 耗时秒)
 _run_waiter() {
   local t0 t1
   t0="$(date +%s)"
-  "$WAITER" "$BB" "$@" >"$BB/w.out" 2>"$BB/w.err"
+  "$WAITER" "$BB" "$@" >"$WORK/w.out" 2>"$WORK/w.err"
   W_RC=$?
-  W_OUT="$(cat "$BB/w.out")"
-  W_ERR="$(cat "$BB/w.err")"
+  W_OUT="$(cat "$WORK/w.out")"
+  W_ERR="$(cat "$WORK/w.err")"
   t1="$(date +%s)"
   W_SEC=$((t1 - t0))
 }
+# 后台起一个 waiter（输出落在 $WORK/bg.out / $WORK/bg.err，pid 进 BG_PID）。
+# 必须临时开 monitor mode：POSIX 规定"无 job control 时异步命令忽略 SIGINT/SIGQUIT"，
+# bash 3.2 照做，于是 kill -INT 对普通后台子进程完全无感（实测只能等 SIGKILL 退 137），
+# INT 出口就成了测不到的死代码。set -m 让子进程自成进程组并恢复默认信号处置。
+_start_waiter() {
+  set -m
+  "$WAITER" "$BB" "$@" >"$WORK/bg.out" 2>"$WORK/bg.err" &
+  BG_PID=$!
+  set +m
+}
+_lines() { grep -c 'RELAY_EXIT' <"$1"; }
 
 # ---- brief Step 1 原文（逐字采用，只把 $? 接进断言）----
 setup_bb
@@ -38,8 +64,8 @@ assert_contains "超时摘要点名 token" "$W_OUT" "TOKEN=report"
 assert_contains "超时摘要点名 platform" "$W_OUT" "PLATFORM=oc"
 assert_contains "超时摘要带 REASON" "$W_OUT" "REASON=no_new"
 assert_contains "超时摘要带轮次比" "$W_OUT" "ROUND=0/12"
-assert_eq "摘要只有一行" "$(printf '%s\n' "$W_OUT" | grep -c RELAY_EXIT)" "1"
-assert_eq "waiter 一个字节都不写 stderr" "$(wc -c <"$BB/w.err" | tr -d ' ')" "0"
+assert_eq "摘要只有一行" "$(_lines "$WORK/w.out")" "1"
+assert_eq "waiter 一个字节都不写 stderr" "$(wc -c <"$WORK/w.err" | tr -d ' ')" "0"
 relay claude post "给 oc" >/dev/null
 _run_waiter report oc --interval 1 --timeout 8
 assert_contains "码1 摘要带判据原文" "$W_OUT" "RELAY_EXIT=1 TOKEN=report PLATFORM=oc REASON=new_msg"
@@ -57,13 +83,13 @@ assert_eq "码5 响应快于一个采样周期" "$([ "$W_SEC" -le 3 ] && echo ye
 assert_contains "码5 摘要说明条目消失" "$W_OUT" "RELAY_EXIT=5"
 assert_contains "码5 摘要 REASON=missing" "$W_OUT" "REASON=missing"
 # ---- 单实例（闸 6）与陈旧 pid 接管 ----
-setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+setup_bb; relay claude join --max-rounds 4 >/dev/null; relay oc join >/dev/null
 printf '999999\n' > "$(_pid_file oc)" # 机器上不可能存在的 pid：陈旧，必须接管而不是拒起
 _run_waiter report oc --interval 1 --timeout 2
 assert_eq "陈旧 pid 被接管而不是拒起" "$W_RC" "4"
 assert_no_file "waiter 退出即清掉 pid 文件" "$(_pid_file oc)"
-"$WAITER" "$BB" report oc --interval 1 --timeout 30 >"$BB/first.out" 2>&1 &
-FIRST=$!
+_start_waiter report oc --interval 1 --timeout 60
+FIRST=$BG_PID
 sleep 2
 assert_file "运行期 pid 文件确实落盘" "$(_pid_file oc)"
 assert_eq "pid 文件写的就是运行中的进程号" "$(tr -d '[:space:]' <"$(_pid_file oc)")" "$FIRST"
@@ -71,15 +97,45 @@ _run_waiter report oc --interval 1 --timeout 5
 assert_contains "双实例被拒→码6" "$W_RC" "6"
 assert_contains "双实例摘要也带这一行" "$W_OUT" "RELAY_EXIT=6 TOKEN=report PLATFORM=oc"
 assert_eq "第二个实例没删掉第一个的 pid 文件" "$(tr -d '[:space:]' <"$(_pid_file oc)")" "$FIRST"
-kill "$FIRST" 2>/dev/null; wait "$FIRST" 2>/dev/null
-sleep 1
-assert_no_file "被 SIGTERM 的 waiter 也清掉了 pid 文件" "$(_pid_file oc)"
+assert_eq "被拒的第二个实例即刻返回（没并发跑）" "$([ "$W_SEC" -le 2 ] && echo yes || echo no)" "yes"
+# ---- SIGTERM：约束 2 的直接证据。信号必须让 waiter **立刻死透 + 退码 143 + 打了摘要 + 清掉 pid 文件**。
+#      只断言"pid 文件没了"是不够的：降级成 release_pid 的 trap 会自己清文件、什么都不打、
+#      然后一路跑到超时——残留后台 job 且早已放开单实例锁，正是被禁止的形状（评审 Important-1）。
+t0="$(date +%s)"
+kill -TERM "$FIRST" 2>/dev/null
+_wait_gone "$FIRST"
+KILL_SEC=$(( $(date +%s) - t0 ))
+wait "$FIRST" 2>/dev/null; TERM_RC=$?
+assert_eq "SIGTERM 后进程消失（不放任活到自然超时）" "$WAIT_GONE" "yes"
+assert_eq "SIGTERM 响应在 5s 内" "$([ "$KILL_SEC" -le 5 ] && echo yes || echo no)" "yes"
+assert_eq "SIGTERM 退出码是 143" "$TERM_RC" "143"
+assert_contains "SIGTERM 也打退出摘要" "$(cat "$WORK/bg.out")" "RELAY_EXIT=143 TOKEN=report PLATFORM=oc REASON=killed"
+assert_contains "killed 摘要如实带轮次（不是写死的 0/0）" "$(cat "$WORK/bg.out")" "ROUND=0/4"
+assert_eq "SIGTERM 摘要只有一行" "$(_lines "$WORK/bg.out")" "1"
+assert_no_file "SIGTERM 出口清掉 pid 文件" "$(_pid_file oc)"
+assert_eq "SIGTERM 出口的 stderr 也不漏裸重定向报错" "$(wc -c <"$WORK/bg.err" | tr -d ' ')" "0"
+# ---- SIGINT（Ctrl-C）走同一条出口：trap 只写 TERM 的话这一组立刻红 ----
+_start_waiter report oc --interval 1 --timeout 60
+FIRST=$BG_PID
+sleep 2
+kill -INT "$FIRST" 2>/dev/null
+_wait_gone "$FIRST"
+wait "$FIRST" 2>/dev/null; INT_RC=$?
+assert_eq "SIGINT 退出码同样是 143" "$INT_RC" "143"
+assert_contains "SIGINT 也打退出摘要" "$(cat "$WORK/bg.out")" "RELAY_EXIT=143 TOKEN=report PLATFORM=oc REASON=killed ROUND=0/4"
+assert_no_file "SIGINT 出口清掉 pid 文件" "$(_pid_file oc)"
 # ---- 宿主已退出 → 码 5（孤儿防线，约束 2）----
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+_run_waiter report oc --interval 1 --timeout 2 --parent-pid "$$"
+assert_eq "宿主存活则正常跑到超时（不是码5）" "$W_RC" "4"
+assert_contains "存活宿主的 REASON 不是 parent_gone" "$W_OUT" "REASON=no_new"
 sleep 30 & DEAD=$!; kill "$DEAD"; wait "$DEAD" 2>/dev/null
 _run_waiter report oc --interval 1 --timeout 30 --parent-pid "$DEAD"
 assert_eq "宿主已死→立即码5" "$W_RC" "5"
 assert_eq "宿主探活不等满超时" "$([ "$W_SEC" -le 2 ] && echo yes || echo no)" "yes"
+# REASON 必须把"宿主自己死了"和"被人擦了黑板"分开：两者都是码 5，但排查动作完全不同
+assert_contains "宿主已死的 REASON=parent_gone" "$W_OUT" "REASON=parent_gone"
+assert_not_contains "宿主已死不得冒充 missing" "$W_OUT" "REASON=missing"
 assert_no_file "码5 出口同样清 pid 文件" "$(_pid_file oc)"
 # ---- --confirm-exited：owner 收尾判定（§十 自动擦除的前置）----
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
@@ -106,21 +162,56 @@ relay claude phase exited >/dev/null
 relay oc phase exited >/dev/null
 _run_waiter report oc --interval 1 --timeout 5 --confirm-exited
 assert_eq "终态且齐人→码3" "$W_RC" "3"
-# ---- 参数错误一律码 2，且不碰黑板 ----
+# ---- 参数错误一律码 2、不碰黑板，但**摘要行照样要打**（§八"退出前必须往 stdout 打一行"，
+#      brief 的退出摘要不分码）。die2 曾是绕开 finish 的第二出口，实测所有码 2 路径
+#      stdout 是 0 字节 → 人/AI 拿不到"是哪个 token 配错了"（评审规格 ❌ + Important-2）。
+_run_raw() { # 完整透传参数（缺参 / 空黑板这类不走 _run_waiter 的现场）
+  "$@" >"$WORK/r.out" 2>"$WORK/r.err"
+  R_RC=$?
+  R_OUT="$(cat "$WORK/r.out")"
+  R_ERR="$(cat "$WORK/r.err")"
+}
 setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
 before="$(cat "$BB/relay.json")"
-"$WAITER" "$BB" report oc --interval 0 >/dev/null 2>&1; assert_eq "interval=0 参数错→码2" "$?" "2"
-"$WAITER" "$BB" report oc --timeout nope >/dev/null 2>&1; assert_eq "timeout 非数字→码2" "$?" "2"
-"$WAITER" "$BB" report oc --bogus >/dev/null 2>&1; assert_eq "未知开关→码2" "$?" "2"
-"$WAITER" "$BB" report oc --interval 1 --timeout 2 --parent-pid "$$" >/dev/null 2>&1
-assert_eq "宿主存活则正常跑到超时" "$?" "4"
+_run_waiter report oc --interval 0
+assert_eq "interval=0 参数错→码2" "$W_RC" "2"
+assert_contains "interval 错的摘要行" "$W_OUT" "RELAY_EXIT=2 TOKEN=report PLATFORM=oc REASON=bad_interval"
+assert_contains "interval 错的人类说明仍在 stderr" "$W_ERR" "--interval"
+assert_eq "interval 错的摘要只有一行" "$(_lines "$WORK/w.out")" "1"
+_run_waiter report oc --timeout nope
+assert_eq "timeout 非数字→码2" "$W_RC" "2"
+assert_contains "timeout 错的摘要行" "$W_OUT" "REASON=bad_timeout"
+_run_waiter report oc --interval
+assert_eq "开关缺值→码2" "$W_RC" "2"
+assert_contains "开关缺值的摘要行" "$W_OUT" "REASON=bad_interval"
+_run_waiter report oc --bogus
+assert_eq "未知开关→码2" "$W_RC" "2"
+assert_contains "未知开关的摘要行" "$W_OUT" "RELAY_EXIT=2 TOKEN=report PLATFORM=oc REASON=unknown_arg"
+_run_waiter report oc --interval 1 --timeout 2 --parent-pid x
+assert_eq "parent-pid 非数字→码2" "$W_RC" "2"
+assert_contains "parent-pid 错的摘要行" "$W_OUT" "REASON=bad_parent_pid"
+_run_waiter "../evil" oc --interval 1 --timeout 2
+assert_eq "token 含路径分隔符→码2" "$W_RC" "2"
+assert_contains "非法 token 的摘要行也要能定位" "$W_OUT" "REASON=bad_name"
+_run_raw "$WAITER" "$BB" report
+assert_eq "位置参数不足→码2" "$R_RC" "2"
+assert_contains "位置参数不足也打摘要" "$R_OUT" "RELAY_EXIT=2 TOKEN=report PLATFORM= REASON=missing_args"
+assert_contains "位置参数不足仍给人用法提示" "$R_ERR" "用法"
+_run_raw "$WAITER" "" report oc --interval 1 --timeout 2
+assert_eq "黑板为空→码2" "$R_RC" "2"
+assert_contains "黑板为空的摘要行" "$R_OUT" "RELAY_EXIT=2 TOKEN=report PLATFORM=oc REASON=empty_blackboard"
+_run_raw "$WAITER" "$BB/nope" report oc --interval 1 --timeout 2
+assert_eq "黑板目录不存在→码2" "$R_RC" "2"
+assert_contains "黑板不存在的摘要行" "$R_OUT" "RELAY_EXIT=2 TOKEN=report PLATFORM=oc REASON=no_blackboard"
 assert_eq "参数错误不改投影" "$(cat "$BB/relay.json")" "$before"
 assert_no_file "参数错误不建 pid 文件" "$(_pid_file oc)"
-# 黑板 / 条目不存在
-"$WAITER" "$BB/nope" report oc --interval 1 --timeout 2 >/dev/null 2>&1
-assert_eq "黑板目录不存在→码2" "$?" "2"
+# 码 2 的出口也不能"顺手"创建/删除黑板上的任何路径（trap 提前装好后的回归防线）
 setup_bb
+_run_waiter report oc --interval 0
+assert_no_file "空黑板上的参数错不建 relay 目录" "$BB/relay"
+assert_eq "参数错不在黑板上留任何文件" "$(ls -A "$BB" | wc -l | tr -d ' ')" "0"
 "$WAITER" "$BB" report oc --interval 1 --timeout 2 >/dev/null 2>&1
 assert_eq "条目不存在→码5（不是 2）" "$?" "5"
 assert_no_file "条目不存在时不建 relay 目录" "$BB/relay"
+rm -rf "$WORK" # 测试自己的输出目录，收尾删掉（不进黑板，也不留 TMPDIR 垃圾）
 done_testing
