@@ -171,7 +171,7 @@ function reservedTokenReason(tk) {
   if (typeof tk === "string" && tk.length > 5 && tk.slice(-5) === ".json") return ".json 结尾（与 relay.json/index.json 同族）";
   return "";
 }
-const emptyProjection = () => ({ version: 1, relays: {}, tombstones: [] });
+const emptyProjection = () => ({ version: 1, relays: newKeyedMap(), tombstones: [] });
 
 // 残缺投影兜底：join / post 共用同一套默认值（owner/verifier/maxRounds/status/round/participants）
 // **不给 turn 兜底**（Task 2 复审硬化）：兜底成调用方等于给任何平台开一个"join 一次就夺柄"
@@ -185,8 +185,8 @@ function normalizeEntry(entry) {
   if (typeof entry.maxRounds !== "number") entry.maxRounds = DEFAULT_MAX_ROUNDS;
   if (!entry.status) entry.status = "running";
   if (typeof entry.round !== "number") entry.round = 0;
-  if (!entry.participants || typeof entry.participants !== "object") entry.participants = newParticipants();
-  else if (Object.getPrototypeOf(entry.participants) !== null) entry.participants = asParticipants(entry.participants);
+  if (!entry.participants || typeof entry.participants !== "object") entry.participants = newKeyedMap();
+  else if (Object.getPrototypeOf(entry.participants) !== null) entry.participants = asKeyedMap(entry.participants);
   return entry;
 }
 
@@ -216,10 +216,14 @@ function rejectWith(code, entry, count) {
 //   - node 只在已经持有 token 锁之后才申请全局锁（relay.sh 先拿 token 锁再起 node）；
 //   - 全局锁持有期间，本进程永不再申请任何 token 锁（node 侧根本没有建 token 锁的代码）；
 //   - 于是等待图只有一条边 token→global，不存在环 → 不会死锁。
-// 也不会 livelock / 无限等：自旋有界（PROJ_LOCK_WAIT_MS），超时走 die 响亮报错；
-// 接管条件与 bash 侧 token 锁同构（终审 I③）：主人 pid 判活为已死才抢；pid 读不出来时才退到
-// "锁超过 10s 未更新"这一兜底档。活着但慢的持有者**不再被偷** —— 宁可等满 15s 后退码 1 大声失败，
+// 也不会 livelock / 无限等：每一轮（含接管失败的分支）都要过同一个 deadline（复审 §4-1 修的就是这条），
+// 超时走 die 响亮报错；pid 判活这个**取向**与 bash 侧 token 锁一致（主人活着绝不抢，终审 I③），
+// 阈值并不相同（复审 §3-3）：token 锁要"mtime ≥10s 且 owner 已死"才抢，本锁只看 pid 已死，
+// pid 读不出来时才退到"锁超过 10s 未更新"这一兜底档，所以 node 侧抢得更快也更保守。
+// 活着但慢的持有者**不再被偷** —— 宁可等满 15s 后退码 1 大声失败，
 // 也不让两个写者各做一次 read-modify-write 静默丢痕（本支取向：宁可失败也不丢痕）。
+// 已知运维出口：崩溃持有者的 pid 若被系统复用，本锁永不可抢，每次写白等 15s 再退码 1；
+// 超时文案会点名该 pid 并要求人工核对后删锁（复审 §3-2 的裁定：保自愈靠文案，不靠偷活人的锁）。
 // 会不会拖慢 waiter 的 5s 轮询：不会。waiter 走的是 check，check 用 readProjectionForRead，
 // **不取任何锁**（guard.test.sh 有"别人持锁时 check 照样出判据"的钉子）；只有写类动词才排队，
 // 而一次写就是"读一份小 JSON + 写一份小 JSON"的量级。
@@ -270,12 +274,14 @@ function releaseProjLock() {
   if (owner && owner !== process.pid) return;
   try {
     fs.rmSync(projLockDir, { recursive: true, force: true });
-  } catch (e) { /* 删不掉也只影响下一次调用的等待时间：10s 后会被当死锁抢占 */ }
+  } catch (e) { /* 删不掉也只影响下一次调用的等待时间：后来者见 pid 已死即接管，pid 读不出才等 10s 兜底档 */ }
 }
 
 function acquireProjLock() {
   if (projLockHeld) return;
   const deadline = Date.now() + PROJ_LOCK_WAIT_MS;
+  let stealErr = ""; // 最近一次接管失败的原因（EPERM/EACCES/ENOTEMPTY…），只用于超时文案
+  let seenOwner = 0;  // 见过的第一个主人 pid：递归删失败会把 pid 文件一起带走，报"当初是谁"才有用
   for (let spins = 0; ; spins += 1) {
     try {
       fs.mkdirSync(P.join(blackboard, "relay"), { recursive: true });
@@ -289,27 +295,38 @@ function acquireProjLock() {
       if (e.code !== "EEXIST") die("创建全局投影锁失败: " + e.message, 1);
     }
     const owner = projLockPid();
-    if (owner && !pidAlive(owner)) {
-      try { fs.rmSync(projLockDir, { recursive: true, force: true }); } catch (ignored) {}
-      continue; // 持锁进程已崩：抢占，不留孤儿锁（约束 2）
-    }
-    if (!owner && projLockAgeMs() >= PROJ_LOCK_STALE_MS) {
+    if (owner) seenOwner = owner;
+    // 复审 §4-1：接管分支原先排在超时判据**之前**并以 `continue` 收尾，于是同时绕过 deadline 和 sleep。
+    // 共享黑板上 relay/.lock 属于别的用户时 fs.rmSync 恒抛 EPERM → 无界忙等，正是"一定要避免死循环"
+    // 这条硬约束的违例形状。现在整轮只有一个判定点：能接管就接管（下一轮 mkdir 自然拿到锁），
+    // 接管失败或不适用都回到同一个 deadline，且没取得进展就必须睡。
+    let stole = false;
+    if ((owner && !pidAlive(owner)) || (!owner && projLockAgeMs() >= PROJ_LOCK_STALE_MS)) {
       // I③：mtime 只在"pid 读不出来"时当兜底（刚 mkdir 还没写 pid、或锁被手工损坏）。
       // 主人活着就不再比 mtime —— 否则一个慢持有者的锁会在 10s 被偷，双方各做一次
       // read-modify-write，后写的那份把前一份的条目静默盖掉（终审 I③ 的原始后果）。
-      try { fs.rmSync(projLockDir, { recursive: true, force: true }); } catch (ignored) {}
-      continue;
+      try {
+        fs.rmSync(projLockDir, { recursive: true, force: true });
+        stole = true; // 持锁进程已崩：抢占，不留孤儿锁（约束 2）
+      } catch (e) {
+        stealErr = e.code || String(e.message).slice(0, 24); // 抢不动（常见 EPERM：锁是别人的 UID）
+      }
     }
     if (Date.now() >= deadline) {
       die("等待全局投影锁超时（" + Math.round(PROJ_LOCK_WAIT_MS / 1000) + "s，持锁进程可能卡死）: " +
-        projLockDir + (owner ? "（当前主人 pid=" + owner + "）" : ""), 1);
+        projLockDir +
+        (seenOwner ? "（主人 pid=" + seenOwner + "，判活结果=" + (pidAlive(seenOwner) ? "活" : "死") + "）" : "（pid 全程读不出）") +
+        (stole ? "（接管成功，等下一轮 mkdir）" : (stealErr ? "（接管失败: " + stealErr + "）" : "")) +
+        "。人工处置：确认该 pid 是不是本机 relay 写者——" +
+        "pid 会被系统复用，若它与本黑板无关，直接 rm -rf " + projLockDir + " 再重试", 1);
     }
-    sleepMs(spins < 50 ? 20 : 100); // 前 1s 细等（正常排队只有几十毫秒），之后退避，避免刷屏式 readdir
+    if (!stole) sleepMs(spins < 50 ? 20 : 100); // 前 1s 细等（正常排队只有几十毫秒），之后退避，避免刷屏式 readdir
   }
 }
 
 // 信号路径必须自己放锁：node 对 SIGTERM/SIGINT 的默认处置是"直接终止"，不会跑 exit 钩子，
-// 那样会在黑板上留一把最多要等 10s 才被抢的孤儿全局锁（约束 2 的残留形状）。
+// 那样会在黑板上留一把孤儿全局锁：后来者要等它的 pid 判死才敢接管（pid 读不出才走 10s 兜底档），
+// 主人若已被复用成别的活进程就只能人工删锁（约束 2 的残留形状 + 复审 §3-2 的运维出口）。
 process.on("exit", releaseProjLock);
 process.on("SIGINT", function () {
   releaseProjLock();
@@ -345,9 +362,26 @@ function readProjection() {
     die("relay.json 形状不对（不是对象），拒绝按空投影覆盖（恢复三步同上：先 mv relay.json relay.json.broken，" +
       "再逐 token 跑 rebuild，最后与原文件核对）: " + raw.replace(/\s+/g, " ").slice(0, 60), 1);
   }
-  if (!proj.relays || typeof proj.relays !== "object") proj.relays = {};
+  // 复审 §3-2：容器写成数组（`relays: []` / `relays.<token>.participants: []`）属于"形状不对"，
+  // 不是"空表"。当作空表读会静默造出假事实——写侧下一步就把整份投影按空投影盖回去（实测 `join t3`
+  // 回 rc 0 + `JOINED=`，落盘的 `relays` 仍是只有 `[{t1}]` 的数组：t3 条目从没存在过，因为
+  // JSON.stringify 会丢掉数组上的非下标键），读侧打印"参与 0 方"这种自洽的假数字。
+  // 判定必须排在下面的 asKeyedMap 收敛**之前**：数组一旦被 Object.keys 抄成 map，键就变成 "0"，
+  // 这一档再也查不出来。
+  const badShape = findArrayContainer(proj);
+  if (!proj.relays || typeof proj.relays !== "object") proj.relays = newKeyedMap();
+  // 复审 §3-1：JSON.parse 出来的 relays 是带原型的普通对象。手工/旧版黑板里 `relays.__proto__`
+  // 这一条目（或任何同名键）必须还原成**普通键**，否则 `proj.relays["__proto__"]` 读出的是
+  // Object.prototype —— join 会把它当已存在条目走幂等分支，条目事实就此永不落盘。
+  else if (Object.getPrototypeOf(proj.relays) !== null) proj.relays = asKeyedMap(proj.relays);
   if (!Array.isArray(proj.tombstones)) proj.tombstones = [];
   if (!proj.version) proj.version = 1;
+  if (badShape) {
+    die("relay.json 容器形状不对（" + safe(badShape).slice(0, 60) + " 是数组），拒绝按空投影覆盖" +
+      "（其他 token 的条目会静默丢失）。恢复三步：① mv relay.json relay.json.broken 留住证据 " +
+      "② 对每个还在跑的 token 跑 <platform> rebuild（从 relay/<token>/log 复原该 token 的条目）" +
+      "③ 与 relay.json.broken 逐条核对后再删", 1);
+  }
   return proj;
 }
 
@@ -378,7 +412,46 @@ function readProjectionForRead() {
     werr("WARN=projection_unreadable relay.json 形状不对，check 按缺失降级（复原请跑 rebuild）\n");
     return { proj: null, degraded: true };
   }
-  return { proj: proj, degraded: false };
+  // 复审 §3-2：某一格的参与方表被写成数组 → 同一档降级（读侧绝不端出"参与 0 方"这种假事实）
+  if (findArrayContainer(proj)) {
+    werr("WARN=projection_unreadable relay.json 容器形状不对（" + safe(findArrayContainer(proj)).slice(0, 60) +
+      " 是数组），check 按缺失降级（复原请跑 rebuild）\n");
+    return { proj: null, degraded: true };
+  }
+  return { proj: normalizeProjectionForRead(proj), degraded: false };
+}
+
+// 复审 §3-1：读侧（check / status）也要 null 容器，否则 `relays["__proto__"]` 会读出 Object.prototype
+// 当伪条目 —— check 打出 rc 0 的"看起来健康"判据行，而 status/list 里根本没这个 token，两侧自相矛盾。
+function normalizeProjectionForRead(proj) {
+  if (Object.getPrototypeOf(proj.relays) !== null) proj.relays = asKeyedMap(proj.relays);
+  // 复审 §3-1 的另一半：`participants` 这一层也要无原型。只换 relays 会漏掉 `entry.participants
+  // .__proto__` 这类读取（读出 Object.prototype 当"已加入的成员"），check/status 与投影自相矛盾。
+  const keys = Object.keys(proj.relays);
+  for (let i = 0; i < keys.length; i++) {
+    const entry = proj.relays[keys[i]];
+    if (!entry || typeof entry !== "object") continue;
+    if (entry.participants && typeof entry.participants === "object" &&
+        !Array.isArray(entry.participants) && Object.getPrototypeOf(entry.participants) !== null) {
+      entry.participants = asKeyedMap(entry.participants);
+    }
+  }
+  return proj;
+}
+
+// 复审 §3-2：找出投影里第一个"容器写成数组"的位置（`relays` / `relays.<token>.participants`）。
+// 返回可直接拼进诊断的路径串，干净时返回空串。调用方一侧 die、一侧降级，措辞各自写。
+function findArrayContainer(proj) {
+  if (Array.isArray(proj.relays)) return "relays";
+  const relays = proj.relays;
+  if (!relays || typeof relays !== "object") return "";
+  const keys = Object.keys(relays);
+  for (let i = 0; i < keys.length; i++) {
+    const entry = relays[keys[i]];
+    if (!entry || typeof entry !== "object") continue;
+    if (Array.isArray(entry.participants)) return "relays." + keys[i] + ".participants";
+  }
+  return "";
 }
 
 // §九 守卫顺序的公共入口（Task 4 定型：后续 task 只往里加闸，不得调换顺序）：
@@ -438,8 +511,8 @@ function pauseBeforeProjectionWrite() {
 
 // 投影里"我自己"那条参与记录：缺失时按 join 同款形状兜底（写侧守卫已确认调用方是参与方或持柄方）
 function ensureSelf(entry) {
-  if (!entry.participants || typeof entry.participants !== "object") entry.participants = newParticipants();
-  else if (Object.getPrototypeOf(entry.participants) !== null) entry.participants = asParticipants(entry.participants);
+  if (!entry.participants || typeof entry.participants !== "object") entry.participants = newKeyedMap();
+  else if (Object.getPrototypeOf(entry.participants) !== null) entry.participants = asKeyedMap(entry.participants);
   let me = entry.participants[platform];
   if (!me || typeof me !== "object") {
     me = { role: entry.owner === platform ? "owner" : "peer", joinedAt: at };
@@ -812,7 +885,7 @@ function doJoin() {
       maxRounds: maxRounds || DEFAULT_MAX_ROUNDS,
       createdAt: at,
       updatedAt: at,
-      participants: newParticipants()
+      participants: newKeyedMap()
     };
     proj.relays[token] = entry;
   } else if (verifier || maxRounds) {
@@ -1573,21 +1646,29 @@ function refuseForeignLock() {
 
 // ---- rebuild：日志是唯一真相，投影可以从零复原（§五）----
 // 只重放自己 token 的日志，其余 token 的条目原样保留：relay.json 是全局单文件，整份覆盖等于删别人的活。
-// 终审 I④：`__proto__` 作为参与方名在普通对象上是**原型赋值**，既不报错也不进 Object.keys() ——
-// 实测三条日志（claude / __proto__ / prototype）重放出来 `REBUILT=3 PARTICIPANTS=2`、
-// hasOwnProperty("__proto__")=false，那个成员无声蒸发，rebuild 给出的还是个看着正常的数字。
-// 两道一起收：① 重放遇到这三个名字直接响亮失败（日志不可信，复原出来的条目不能带病上线）；
-// ② 参与者容器统一 Object.create(null)，让"名字"永远是键、不再是原型；③ 写侧同步拒收这三个
-// 保留名（bash 白名单原本只拦 __proto__，node 这层把 constructor/prototype 一起拦掉），
-// 否则活路径写进日志的名字会在重放时被自己的闸门拒死——两侧口径必须一致。
+// 终审 I④ + 复审 §3-1：投影里所有"外部名字当键"的容器必须是**无原型**对象。
+// 带原型的 {} 上 `c["__proto__"] = x` 走的是 Object.prototype 的 setter —— 既不报错也不进
+// Object.keys()，成员无声蒸发。两处键位都一样坏：
+//   - participants（键 = 平台名）：实测三条日志（claude / __proto__ / prototype）重放出来
+//     `REBUILT=3 PARTICIPANTS=2`、hasOwnProperty("__proto__")=false，rebuild 交回的还是个看着正常的数字；
+//   - relays（键 = token）：实测直调 `node relay-core.cjs <bb> __proto__ claude join` → **rc 0** +
+//     `JOINED=` + 日志真落盘，但 `Object.keys(relays)` 为空、`TURN=-`（isNew 被 Object.prototype 骗过，
+//     条目事实没写进首条痕），此后 rebuild 恒 `rebuild_damaged`、wipe 恒 `no_such_participant` → 现场不可自愈。
+// 收口三道：① 容器一律 Object.create(null)（读写两侧共用 newKeyedMap/asKeyedMap）；
+// ② participants 的保留名在重放侧响亮失败（日志不可信，带病条目不能上线）；
+// ③ 写侧对平台名拒收这三个保留名（bash 白名单原本只拦 __proto__，node 这层把 constructor/prototype
+// 一起拦掉），否则活路径写进日志的名字会在重放时被自己的闸门拒死——两侧口径必须一致。
+// 注：token 轴刻意**不**走 ③ —— `__proto__` 当 token 在 relay.sh 已被路径规则挡下，node 侧再禁会让
+// 存量黑板里已有的 `relay/__proto__/` 连看都看不到（取证面变窄，复审 §3-5 同因）。null 容器一旦到位，
+// 它在 node 侧就是个普通键，join/rebuild/wipe 全程可用。
 function isReservedMember(name) {
   return name === "__proto__" || name === "constructor" || name === "prototype";
 }
-function newParticipants() {
+function newKeyedMap() {
   return Object.create(null);
 }
-function asParticipants(src) {
-  const out = newParticipants();
+function asKeyedMap(src) {
+  const out = newKeyedMap();
   if (src && typeof src === "object") {
     const keys = Object.keys(src);
     for (let i = 0; i < keys.length; i++) out[keys[i]] = src[keys[i]];
@@ -1746,7 +1827,7 @@ function doRebuild() {
     maxRounds: facts.maxRounds,
     createdAt: (first && first.at) || at,
     updatedAt: at,
-    participants: newParticipants()
+    participants: newKeyedMap()
   };
   let last = first;
   let damaged = 0;

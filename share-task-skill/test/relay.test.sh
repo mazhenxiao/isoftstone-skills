@@ -697,7 +697,7 @@ touch -t 202001010000.00 "$BB/relay/.lock"
 sleep 12
 assert_eq "全局锁主人活着（mtime 陈旧）→ 12s 后仍在排队，没被偷" \
   "$(kill -0 "$gjob" 2>/dev/null && echo running || echo done)" "running"
-assert_file "活主人的 pid 文件一个字节没动" "$BB/relay/.lock/pid"
+assert_eq "活主人的 pid 文件没被改主人（内容仍是持有者）" "$(cat "$BB/relay/.lock/pid")" "$G_ALIVE"
 wait "$gjob" 2>/dev/null; g1=$?
 assert_eq "活主人挡住 → 等满 15s 以退码 1 响亮失败" "$g1" "1"
 assert_eq "超时出口 stdout 零字节（不新造 ERR= 形状）" "$(wc -c <"$BB/g1.out" | tr -d ' ')" "0"
@@ -707,7 +707,9 @@ assert_contains "超时出口把主人 pid 报出来（人能找到该杀谁）"
 assert_file "超时失败不会顺手删掉活人的锁" "$BB/relay/.lock/pid"
 kill "$G_ALIVE" 2>/dev/null; wait "$G_ALIVE" 2>/dev/null || true
 DEADG="$G_ALIVE"
-if kill -0 "$DEADG" 2>/dev/null; then DEADG=99997; fi
+if kill -0 "$DEADG" 2>/dev/null; then DEADG=99997; fi   # 极小概率被复用：换成一定不存在的 pid
+printf '%s\n' "$DEADG" > "$BB/relay/.lock/pid"           # 主人位改成死 pid，接管判据才有牙
+touch -t 202001010000.00 "$BB/relay/.lock"
 out="$(relay claude ack 2>"$BB/g2.err")"; rc=$?
 assert_eq "换成真死主人：pid 判活命中 → 立刻接管（不回归成死锁）" "$rc" "0"
 assert_contains "死主人被接管后 ack 照常出回报" "$out" "ACKED="
@@ -723,6 +725,150 @@ assert_eq "无 pid 的陈旧锁按过期处理（1s 内就动了）" \
 wait "$g3" 2>/dev/null
 assert_contains "判不出主人时 mtime 兜底仍能完成写入" "$(cat "$BB/g3.out")" "ACKED="
 assert_no_file "兜底接管后锁已释放" "$BB/relay/.lock"
+
+# ---- 复审 §3-1：relays 容器也要无原型（I④ 只修了 participants，token 轴同一种坏）----
+# 改前实测（45dae11，直调 node 绕开 relay.sh 的入口禁名，预建 relay/__proto__/.lock）：
+#   join → **rc 0** + `JOINED=claude ... TURN=-`，relay/__proto__/log/000000001.json 真落盘，
+#   但 `Object.keys(relays)` = []（`relays["__proto__"]` 读出的是 Object.prototype，isNew 被骗过，
+#   条目事实 verifier/maxRounds 没写进首痕）→ rebuild 恒 rebuild_damaged、wipe 恒 no_such_participant。
+# 改后：`__proto__` 就是个普通 token 键，写/读/复原/擦四条路一致。
+# 注：constructor / prototype 在带原型的 {} 上是**数据属性读写**，改前也不会坏（实测 relays keys 正常），
+# 所以这里钉的是"三个保留名都可用"，不是"三个都被禁"。
+_relays_keys() { node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(Object.keys(j.relays).join(",")||"(空)")' "$BB/relay.json"; }
+for tk in __proto__ constructor prototype; do
+  setup_bb
+  mkdir -p "$BB/relay/$tk/.lock"
+  out="$(node "$ROOT/scripts/relay-core.cjs" "$BB" "$tk" claude join "$(date +%Y-%m-%dT%H:%M:%S%z)" 2>"$BB/pk.err")"; rc=$?
+  assert_eq "保留名 token=${tk}：直调 node join 退码 0（写侧没有静默失败）" "$rc" "0"
+  assert_contains "保留名 token=${tk}：新建条目把柄交给 joiner（改前这里是 TURN=-）" "$out" "TURN=claude"
+  assert_eq "保留名 token=${tk}：条目确实挂进 relays（改前 __proto__ 是空表）" "$(_relays_keys)" "$tk"
+  assert_eq "保留名 token=${tk}：首条流痕带条目事实（isNew 分支走到位）" \
+    "$(node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(j.verifier+"/"+j.maxRounds)' "$BB/relay/$tk/log/000000001.json")" "claude/12"
+  assert_eq "保留名 token=${tk}：join 的 stderr 零字节" "$(grep -c '' <"$BB/pk.err")" "0"
+  out="$(node "$ROOT/scripts/relay-core.cjs" "$BB" "$tk" claude check "$(date +%Y-%m-%dT%H:%M:%S%z)" 2>/dev/null)"
+  assert_contains "保留名 token=${tk}：check 读到的是真条目（STATUS 不是原型兜出来的 -）" "$out" "STATUS=running"
+  assert_contains "保留名 token=${tk}：check 的 MAX_ROUNDS 来自条目而非 undefined" "$out" "MAX_ROUNDS=12"
+  assert_contains "保留名 token=${tk}：stop 走得通（blocked 等二次确认，与正常 token 同形）" \
+    "$(node "$ROOT/scripts/relay-core.cjs" "$BB" "$tk" claude stop "$(date +%Y-%m-%dT%H:%M:%S%z)" "收尾" 2>&1)" "STATUS=blocked"
+  assert_contains "保留名 token=${tk}：wipe --force 能擦掉自己（改前恒 no_such_participant）" \
+    "$(node "$ROOT/scripts/relay-core.cjs" "$BB" "$tk" claude wipe "$(date +%Y-%m-%dT%H:%M:%S%z)" --force 2>&1)" "WIPED="
+  assert_eq "保留名 token=${tk}：wipe 后 relays 空表（delete 摘的是 own 键）" "$(_relays_keys)" "(空)"
+done
+# 存量脏投影的**守恒**钉子（不是红→绿钉子）：relay.json 里真·own 的 `__proto__` 条目（JSON.parse 会造出
+# own 键，故改前也能过），改后必须仍然熬得过"读进来→写回去"这一整圈 —— 防的是 asKeyedMap 复制时把
+# 这个键当原型丢掉。必须用 defineProperty 伪造：普通赋值 `relays["__proto__"]=` 在带原型的对象上
+# 走的是 setter，条目根本进不了 JSON（那正是 I④ 的原始形状）。
+setup_bb; relay claude join >/dev/null
+node -e '
+const fs=require("fs"),p=process.argv[1]+"/relay.json";
+const proj=JSON.parse(fs.readFileSync(p,"utf8"));
+Object.defineProperty(proj.relays,"__proto__",{value:{status:"running",owner:"ghost",verifier:"ghost",turn:"ghost",seq:1,round:0,maxRounds:9,participants:{}},enumerable:true,writable:true,configurable:true});
+fs.writeFileSync(p,JSON.stringify(proj));
+' "$BB"
+relay oc join >/dev/null 2>&1   # 另一次写投影（会 readProjection→改→写回）
+assert_eq "脏投影里的 __proto__ 条目熬过了一次别人的写" "$(_relays_keys)" "report,__proto__"
+setup_bb; relay claude join >/dev/null
+printf '{"version":1,"relays":{"__proto__":{"status":"stopped","owner":"ghost","verifier":"ghost","turn":"ghost","seq":1,"round":0,"maxRounds":9,"participants":{}}},"tombstones":[]}\n' > "$BB/relay.json"
+mkdir -p "$BB/relay/__proto__/log"
+assert_contains "手写 __proto__ 条目：check 读出 ghost 的 STATUS，不是原型的 undefined" \
+  "$(node "$ROOT/scripts/relay-core.cjs" "$BB" __proto__ claude check "$(date +%Y-%m-%dT%H:%M:%S%z)")" "STATUS=stopped"
+# rebuild 复原存量 __proto__ 日志区（改前：条目挂不上 relays，REBUILT= 报了但查无此条目）
+setup_bb
+mkdir -p "$BB/relay/__proto__/.lock"
+mkdir -p "$BB/relay/__proto__/log"
+printf '{"kind":"join","seq":1,"actor":"claude","to":"claude","text":"","from_status":"running","to_status":"running","round":0,"turn":"claude","verifier":"claude","maxRounds":12,"at":"2026-12-05T00:00:00+0800"}\n' > "$BB/relay/__proto__/log/000000001.json"
+out="$(node "$ROOT/scripts/relay-core.cjs" "$BB" __proto__ claude rebuild "$(date +%Y-%m-%dT%H:%M:%S%z)" 2>"$BB/rb.err")"; rc=$?
+assert_eq "__proto__ token 的 rebuild 退码 0（改前此处也 0，但条目是假的）" "$rc" "0"
+assert_contains "__proto__ token rebuild 复原出 1 条" "$out" "REBUILT=1"
+assert_eq "__proto__ 条目真的落进 relay.json" "$(_relays_keys)" "__proto__"
+assert_contains "__proto__ 条目复原后 check 与投影同形" \
+  "$(node "$ROOT/scripts/relay-core.cjs" "$BB" __proto__ claude check "$(date +%Y-%m-%dT%H:%M:%S%z)")" "STATUS=running"
+
+# ---- 复审 §3-2：投影里容器写成数组 = 损坏，不是"空表" ----
+# 改前实测（45dae11 快照）两条都是静默假事实：
+#   ① relays.t1.participants=[] → status 报"参与 0 方"，随后一次普通 join 把 oc 成员永久丢掉
+#      （落盘 participants 只剩 ["claude"]，日志里两条 join 痕明明都在）；
+#   ② relays=[{t1:…}] → `join t3` 回 **rc 0 + JOINED=claude**，但 relay.json 里 relays 仍是
+#      只含下标 0 的数组 —— t3 条目**从未存在过**（JSON.stringify 丢掉数组上的非下标键）。
+# 现在两端一起收口：写侧 die + 恢复三步 + 真零写，读侧走既有 projection_unreadable 降级档。
+setup_bb
+bash "$RELAY" "$BB" t1 claude join >/dev/null
+bash "$RELAY" "$BB" t1 oc join >/dev/null
+bash "$RELAY" "$BB" t2 claude join >/dev/null
+node -e 'const fs=require("fs"),p=process.argv[1]+"/relay.json";const j=JSON.parse(fs.readFileSync(p,"utf8"));j.relays.t1.participants=[];fs.writeFileSync(p,JSON.stringify(j));' "$BB"
+cp "$BB/relay.json" "$BB/pa.json"
+out="$(bash "$RELAY" "$BB" t1 claude join 2>"$BB/pa.err")"; rc=$?
+assert_eq "participants 数组：写侧拒绝（改前 rc 0 并静默丢 oc 成员）" "$rc" "1"
+assert_eq "participants 数组：stdout 零字节（不产假 `ERR=` 键）" "$(printf '%s' "$out" | wc -c | tr -d ' ')" "0"
+assert_contains "participants 数组：文案点名是哪一格" "$(cat "$BB/pa.err")" "relays.t1.participants 是数组"
+assert_contains "participants 数组：给出可执行的恢复三步" "$(cat "$BB/pa.err")" "mv relay.json relay.json.broken"
+assert_eq "participants 数组：诊断恰好一行" "$(grep -c '' <"$BB/pa.err")" "1"
+assert_eq "participants 数组：relay.json 一字节未动" "$(cmp -s "$BB/relay.json" "$BB/pa.json" && echo same || echo diff)" "same"
+assert_eq "participants 数组：没顺手建别的 token 目录" "$(ls "$BB/relay" | grep -c '^t3$')" "0"
+out="$(bash "$RELAY" "$BB" t1 claude rebuild 2>&1)"; rc=$?
+assert_eq "participants 数组：rebuild 同档拒绝（复原前必须先 mv 留证据）" "$rc" "1"
+out="$(bash "$RELAY" "$BB" t1 claude check 2>"$BB/pa2.err")"; rc=$?
+assert_eq "participants 数组：check 退码仍 0（降级不是拒绝）" "$rc" "0"
+assert_contains "participants 数组：check 降级为 missing（不再端出假健康的判据行）" "$out" "REASON=missing"
+assert_contains "participants 数组：读侧吵一行 projection_unreadable" "$(cat "$BB/pa2.err")" "WARN=projection_unreadable"
+assert_eq "participants 数组：读侧也只有一行" "$(grep -c '' <"$BB/pa2.err")" "1"
+assert_contains "participants 数组：status 不再报「参与 0 方」" "$(bash "$RELAY" "$BB" t1 claude status 2>/dev/null)" "无条目"
+mv "$BB/relay.json" "$BB/relay.json.broken"
+bash "$RELAY" "$BB" t1 claude rebuild >/dev/null 2>&1
+assert_eq "participants 数组：mv 后 rebuild 按文档复原出两位参与方" \
+  "$(node -e 'const j=JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"));console.log(Object.keys(j.relays.t1.participants).join(","))' "$BB/relay.json")" "claude,oc"
+
+# relays 整格写成数组：带条目的数组会造出"看不见的成功"（改前 ②），空数组同样拒——
+# 因为 CLI 分不清"这份投影没有活"和"某个外部工具把 map 编成了 []"，静默接受前者等于给后者开洞。
+setup_bb
+bash "$RELAY" "$BB" t1 claude join >/dev/null
+bash "$RELAY" "$BB" t2 oc join >/dev/null
+node -e 'const fs=require("fs"),p=process.argv[1]+"/relay.json";const j=JSON.parse(fs.readFileSync(p,"utf8"));fs.writeFileSync(p,JSON.stringify({version:1,relays:[{t1:j.relays.t1}],tombstones:[]}));' "$BB"
+cp "$BB/relay.json" "$BB/ra.json"
+out="$(bash "$RELAY" "$BB" t3 claude join 2>"$BB/ra.err")"; rc=$?
+assert_eq "relays 数组：新 token 的 join 不再假成功" "$rc" "1"
+assert_not_contains "relays 数组：不再回 JOINED=（改前此处回的是成功行）" "$out" "JOINED="
+assert_contains "relays 数组：文案点名 relays 这一格" "$(cat "$BB/ra.err")" "（relays 是数组）"
+assert_eq "relays 数组：投影零改动" "$(cmp -s "$BB/relay.json" "$BB/ra.json" && echo same || echo diff)" "same"
+assert_file "relays 数组：存量 token 的日志区完好（拒绝没有波及流痕）" "$BB/relay/t1/log/000000001.json"
+assert_no_file "relays 数组：拒绝时不留 t3 目录" "$BB/relay/t3"
+assert_contains "relays 数组：check 同档降级" "$(bash "$RELAY" "$BB" t1 claude check 2>/dev/null)" "REASON=missing"
+node -e 'const fs=require("fs");fs.writeFileSync(process.argv[1]+"/relay.json",JSON.stringify({version:1,relays:[],tombstones:[]}));' "$BB"
+out="$(bash "$RELAY" "$BB" t4 claude join 2>&1)"; rc=$?
+assert_eq "relays 空数组：同一档拒绝（分不清无活与外部编码，宁可人来 mv）" "$rc" "1"
+
+# 守恒：正常投影（两处容器都是对象）不受这道闸影响，包括"参与方为空对象"这一格。
+setup_bb
+out="$(relay claude join)"; assert_contains "正常投影不受影响：join 照常" "$out" "JOINED=claude"
+node -e 'const fs=require("fs"),p=process.argv[1]+"/relay.json";const j=JSON.parse(fs.readFileSync(p,"utf8"));j.relays.report.participants={claude:j.relays.report.participants.claude};fs.writeFileSync(p,JSON.stringify(j));' "$BB"
+out="$(relay oc join 2>/dev/null)"; assert_contains "正常对象容器（缺一格参与方）仍走幂等 join" "$out" "PARTICIPANTS=2"
+assert_contains "正常对象容器：check 照常出判据" "$(relay oc check 2>/dev/null)" "STATUS=running"
+
+# ---- 复审 §4-1：接管失败（锁删不动）时自旋必须有界 ----
+# 改前实测：两个接管分支都以 `continue` 收尾，同时绕过 deadline 与 sleep —— 只要 fs.rmSync 对
+# relay/.lock 恒抛错，进程就忙等到永远（直接撞用户硬约束"一定要避免死循环"，也把 :219 那句
+# "自旋有界"的注释变成假话）。现场要凑齐两件事：mkdir 拿得到 EEXIST（relay/ 可写），
+# 但递归删删不动（.lock 里塞一个只读子目录，unlink 里面的文件要写权限 → EACCES）。
+if [ "$(id -u)" != "0" ]; then # root 下 chmod 拦不住 unlink，这一档测不到东西
+  setup_bb; relay claude join >/dev/null
+  mkdir -p "$BB/relay/.lock/peg"
+  echo x >"$BB/relay/.lock/peg/f"
+  chmod 0400 "$BB/relay/.lock/peg"
+  printf '%s\n' 99996 > "$BB/relay/.lock/pid"   # 主人"已死" → 走接管分支
+  _t0=$SECONDS
+  out="$(relay claude ack 2>"$BB/spin.err")"; rc=$?
+  _el=$((SECONDS - _t0))
+  chmod 0700 "$BB/relay/.lock/peg"
+  assert_eq "删不动的锁：ack 仍以退码 1 出场（不是忙等到永远）" "$rc" "1"
+  assert_contains "超时文案点名接管失败（errno 随现场而变：EACCES/ENOTEMPTY）" "$(cat "$BB/spin.err")" "接管失败: E"
+  assert_eq "超时文案仍是单行（诊断不溢出）" "$(grep -c '' <"$BB/spin.err")" "1"
+  assert_contains "超时文案给出人工出口" "$(cat "$BB/spin.err")" "再重试"
+  assert_eq "锁目录仍在（本进程没能力删，就不该假装收尾）" "$(ls -d "$BB/relay/.lock" >/dev/null 2>&1 && echo yes || echo no)" "yes"
+  # 上界留足 slack：PROJ_LOCK_WAIT_MS=15s，机器满载时尾巴实测在 24s 内（§5.4 已注明差异来自负载）
+  if [ "$_el" -le 24 ]; then _pass "有界自旋：${_el}s 内退出（≤24s）"; else _fail "有界自旋：${_el}s 超出上界" "无界忙等回来了"; fi
+  rm -rf "$BB/relay/.lock"
+  assert_eq "现场收尾：锁目录已清" "$(ls "$BB/relay" | grep -c '\.lock')" "0"
+fi
 
 # ---- P2-7：以变量结尾的文件操作统一补 --（名字以 - 开头仍安全）----
 setup_bb
