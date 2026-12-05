@@ -113,6 +113,19 @@ const ACTIONABLE_STATUS = { handoff: 1, verifying: 1 };
 const pad9 = (n) => String(n).padStart(9, "0");
 // 平台名可能撞上 Object.prototype 键（__proto__/constructor），只用自有属性判定参与方
 const own = (o, k) => Object.prototype.hasOwnProperty.call(o, k);
+// ---- 终审 C①：黑板根保留名（与 relay.sh 的 case 名单同一份）----
+// 为什么需要它：token 会被拼成 blackboard/<token> 这条**路径**并在 `wipe --all` 里递归删除
+// （removeTaskPeriphery）。字符集白名单 [A-Za-z0-9._-] 放行 index.json / relay.json / topics /
+// relay，于是"擦自己的板"变成"删掉黑板主索引 / 投影 / 全体投递队列 / 别人 token 的日志区"。
+// 写侧（relay.sh join）与删侧（本文件的围栏）都要拦：node 可被直接调用，只堵 bash 侧等于没堵。
+// 名单刻意保持最小——只有"实测会造成黑板根销毁"的名字，别的前缀/子串一律放行，
+// 否则 topics-x、index-json、report.json.bak 这类真实任务名会被误杀（guard.test.sh 钉了反向）。
+const BLACKBOARD_RESERVED = ["relay", "relay.json", "index.json", "topics"];
+function reservedTokenReason(tk) {
+  if (BLACKBOARD_RESERVED.indexOf(tk) >= 0) return "黑板根保留名";
+  if (typeof tk === "string" && tk.length > 5 && tk.slice(-5) === ".json") return ".json 结尾（与 relay.json/index.json 同族）";
+  return "";
+}
 const emptyProjection = () => ({ version: 1, relays: {}, tombstones: [] });
 
 // 残缺投影兜底：join / post 共用同一套默认值（owner/verifier/maxRounds/status/round/participants）
@@ -1289,25 +1302,65 @@ function removeTokenDir(deleted) {
 // --all 才越界（§十 删除边界）：默认只擦 relay 命名空间，守住 §四"三套命名空间互不感知"——
 // 同一 token 可能还在跑普通 push/pull，误删别人数据比留一份摘要严重得多。
 // token 一律精确匹配，绝不前缀匹配：report 的 --all 不得带走 report-v2 的目录或队列。
+
+// 删侧围栏（终审 C①，改前实测四个保留名都能把黑板根条目删掉）：三道全过才允许动手，
+// 任一不过就返回一句"为什么"，由调用方走业务拒绝口径（stdout ERR= + 退码 1 + 零写）。
+// ① 保留名：relay / relay.json / index.json / topics / 任意 .json 结尾；
+// ② 摘要区必须是**目录**（lstat，不跟软链）——绝不 rmSync 一个文件，更绝不跟 symlink 递归；
+// ③ 包含性：解析后的路径必须恰好是 blackboard/<token>（既不许跑出去，也不许是软链指向别处）。
+// 注意 ②③ 只有在"这个路径存在"时才拦（不存在就没东西可删，别把正常 wipe 挡在门外）。
+function peripheryRefusal() {
+  const reserved = reservedTokenReason(token);
+  if (reserved) return "该 token 与黑板根条目冲突（" + reserved + "）";
+  const sumDir = P.join(blackboard, token);
+  const absBB = P.resolve(blackboard);
+  const absSum = P.resolve(sumDir);
+  if (absSum !== P.join(absBB, token) || P.dirname(absSum) !== absBB) {
+    return "解析后的摘要区路径不在黑板根内（包含性校验不通过）";
+  }
+  let st;
+  try {
+    st = fs.lstatSync(sumDir);
+  } catch (e) {
+    if (e.code === "ENOENT") return ""; // 没有摘要区 = 没有要删的东西
+    return "摘要区状态读不出（" + e.code + "），判不了就不删";
+  }
+  if (st.isSymbolicLink()) return "摘要区是符号链接（跟删等于删链接指向的整棵树）";
+  if (!st.isDirectory()) return "摘要区不是目录，绝不删除文件";
+  return "";
+}
+function refusePeriphery(reason) {
+  process.stderr.write("ERROR: --all 拒绝删 relay/ 之外的路径：" + reason +
+    "；该 token 与黑板根条目冲突，未删除任何路径（请人工核对 " + P.join(blackboard, token) +
+    " 后改用不带 --all 的 wipe）: [" + token + "]\n");
+  rejectWith("reserved_token");
+  return true;
+}
+
 function removeTaskPeriphery(deleted) {
   if (!token || token.charAt(0) === "." || token === "__proto__" ||
       token.indexOf("/") >= 0 || token.indexOf("\\") >= 0) {
     // relay.sh 已经拦过一轮；这里再兜一道，因为本函数要删的是 relay/ 之外的东西
     die("--all 拒绝用这个 token 删 relay/ 之外的路径: [" + token + "]", 2);
   }
+  // 兜底第二道：直接调用 node 的接入方（以及白名单落地前就存在的存量条目）也要吃到围栏
+  const why = peripheryRefusal();
+  if (why) return refusePeriphery(why);
   const sumDir = P.join(blackboard, token); // {token}/*/ 摘要区（/share-task:set 的产物）
   if (fs.existsSync(sumDir)) {
     let names = [];
     try {
       names = fs.readdirSync(sumDir);
     } catch (e) {
-      names = []; // 是个文件不是目录：清单里就只记目录本身
+      names = []; // 读不出（权限/被抢删）：清单里就只记目录本身
     }
     try {
       fs.rmSync(sumDir, { recursive: true, force: true });
     } catch (e) {
       process.stderr.write("WARN=wipe_summary_dir 删除 " + token + "/ 失败: " + e.message + "（请人工清理）\n");
     }
+    // M⑤：能走到这里说明围栏②已确认 sumDir 是目录（改前这里是"readdir 抛错 → names=[] →
+    // 把删掉的**文件**报成 token/\""），清单是人的审计凭据，斜杠必须与事实一致。
     if (!names.length) deleted.push(token + "/");
     for (const name of names) deleted.push(token + "/" + name);
   }
@@ -1352,6 +1405,13 @@ function doWipe() {
     if (arg === "--all") all = true;
     else if (arg === "--force") force = true;
     else die("wipe 不接受参数: " + arg + "（可选 --force 跳过 blocked 二次确认 / --all 连带删摘要区与队列）", 2);
+  }
+  // 终审 C①：越界删除不可逆，所以删侧围栏排在**读投影之前**（真·零写）——保留名 / 非目录 /
+  // 路径越界都在此刻拒绝，relay.json 与 relay/{token}/ 一律不动，而不是留下"条目已摘、
+  // 摘要区删不掉"的半截现场。removeTaskPeriphery 内还有同一份判定当第二道兜底。
+  if (all) {
+    const why = peripheryRefusal();
+    if (why) return refusePeriphery(why);
   }
   const proj = readProjection();
   const entry = proj.relays[token];

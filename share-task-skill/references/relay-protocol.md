@@ -380,6 +380,7 @@ $ relay.sh "$BB" report claude log 3
 | `resurrect_denied` | `join` 命中 tombstone（实测附一行 `WARN: token all 已于 … 被 claude wipe，请换新 token，或人工从 relay.json 的 tombstones 里删掉这条`） | 换新 token 重开；复用旧 token 必须由人手工删 tombstone（§九） |
 | `rebuild_damaged` | `rebuild` 时首条流痕（`log/000000001.json`，条目事实 `owner`/`verifier`/`maxRounds` 的唯一载体）读不出，且没同时给 `--owner` 与 `--max-rounds`（实测 rc 1 + 一行说明"凭空兜底会把 maxRounds 抬回默认 12（闸 3 就此失效）"；此时日志与投影零写入） | 先 `log --all` 核对现场，再显式补：`rebuild --owner <p> --max-rounds <n>`（`--verifier` 缺省 = owner）；**不要**为了跑通而随便填一个 |
 | `lock_taken` | `wipe` 走到删目录那一步时发现 `relay/{token}/.lock/owner` 是**活着的别的进程**（§5.4 的锁身份核对）。此刻投影条目已摘、tombstone 已落，但**不删目录**——`rm -rf` 会连那位竞争者的锁一起抹掉，它还以为自己持锁 | 等那一位收尾后**重跑同一条 wipe**，会走残骸清理并回显 `NOTE=residue_cleaned`；急了就人工核对 `.lock/owner` 再删 |
+| `reserved_token` | `wipe --all` 的删侧围栏命中（§十一 item 7）：token 撞上黑板根保留名（`relay` / `relay.json` / `index.json` / `topics` / 任意 `.json` 结尾）、或 `{blackboard}/{token}` 不是目录、或解析后不在黑板根内。**排在读投影之前**，所以是 `ERR=` + 退码 1 + 真零写（连条目与 tombstone 都没落） | 这个 token 名字本身不安全：**换个不带保留名含义的 token 重开**，别去手改 `relay.json` 绕过围栏；确实要清那块路径由人工核对后自己删 |
 
 **stderr 上还有一条独立的 `WARN` 通道**——既不是 §6.1 的 `ERR=`，也不是 §6.2 的 `REASON=`。前 13 行从 `relay-core.cjs` 的出口数出来，最后一行来自 `waiter.sh` 自己的 stderr（不是 node 侧）。它们都只是一行 `stderr.write` / `printf … >&2`，**不参与退出码**，所以出现时退码仍是该动词／该轮自己的正常值。下表标 ★ 的是本轮在临时黑板里实跑复现过的，其余是源码读出的（触发条件要 `ps` 缺失 / 跨用户 pid / 权限异常，本机构不出来，**未实测**）：
 
@@ -598,11 +599,12 @@ relay.sh "$BB" <token> <p> wipe [--force] [--all]
 4. 杀本 token 下**所有**在跑的 waiter（按 `relay/{token}/.waiter-*.pid` **文件名**扫，不按 participants 名单——名单会漏"起了 waiter 却没 join"的平台），所以不需要先手工 kill。杀之前先核命令行（`waiter.sh` + 黑板 + token 三要素），核不上就只清文件不动进程并打 `WARN=skip_kill`（§6.1 WARN 表）
 5. 摘投影条目 + 写 tombstone → 删 `relay/{token}/` 整目录（含 `log/`、`.lock`、pid 文件）。实测回显：`WIPED=all DELETED=relay.json#relays.all relay/all/.lock relay/all/log`。删目录前还要核 `.lock/owner`：主人是活着的别人 → 停在删目录之前回 `ERR=lock_taken`（§6.1），因为 `rm -rf` 会连那位的锁一起抹掉
 6. **不删 `relay.json` 本身**——tombstone 要在里面拦住迟到 join 把已擦的任务悄悄复活，所以 `relays` 被摘空之后文件照留（实测 `{"version":1,"relays":{},"tombstones":[ … ]}`）。擦完后 relay 侧只剩 `relay.json`，`relay/` 目录本身会被 `relay.sh` 顺手 `rmdir` 掉（实测 `find` 结果）。**全仓只有 `clear` 的全量模式会删 `relay.json`**（README §4.3「clear」三种模式、设计 §十 的裁定），`wipe` 无论带不带 `--all` 都不删
-7. `--all` 才越界带走 relay 之外的两块，边界是**按 token 精确匹配、绝不前缀匹配**（`name === token` 或 `name` 以 `token + "."` 开头）：
+7. `--all` 才越界带走 relay 之外的两块，且**动手前先过三道删侧围栏**（终审 C①：token 同时是黑板根下的一条路径，光有 join 侧禁名挡不住存量/手写条目）：① 保留名判定 `relay` / `relay.json` / `index.json` / `topics` / 任意 `.json` 结尾（与 `relay.sh` 入口名单同一份）；② 摘要区必须是**目录**（`lstat`，软链与非目录一律不删——绝不 `rmSync` 一个文件，更不跟软链递归）；③ 包含性校验 `path.dirname(path.resolve(blackboard, token)) === path.resolve(blackboard)` 且解析结果恰好等于 `blackboard/<token>`。任一不过 → 排在读投影**之前**返回 `ERR=reserved_token` + 退码 1 + 一行 `ERROR: --all 拒绝删 relay/ 之外的路径…该 token 与黑板根条目冲突，未删除任何路径`，`relay.json` 与 `relay/{token}/` 都原封不动（真零写，实测）。围栏过了才谈得上下面两块：
    - `{blackboard}/{token}/` 摘要区整目录递归删（`fs.rmSync`，实测 `DELETED` 里多出 `report/claude`）
    - `topics/` 下**本 token 的每一个平台队列**——`topics/{token}`、`topics/{token}.claude`、`topics/{token}.oc` … 连同各自的 `queue/` / `done/` / `failed/` 子目录一并递归删（实测这三项都出现在 `DELETED` 里，跑完 `find` 一个不剩）。这是本 token 的投递队列，随任务一起消失是对的；**别的 token 一个不少**：同前缀的 `topics/{token}-v2.claude`（不以 `token + "."` 开头）与 `topics/{别的token}.{平台}`、以及 `{blackboard}/{别的token}/` 摘要区实测全部原样保留
    - 默认不越界，因为同一 token 可能还在跑普通 push/pull；`--all` 的语义就是"这个任务整体不要了"
    - 这两块删除**失败只吵不阻断**（权限异常时回显仍不带该项，stderr 给 `WARN=wipe_summary_dir` / `WARN=wipe_topic_queue` + `请人工清理`，wipe 整体仍是退码 0）——调用方若要求"终态必擦干净"，`--all` 之后自己 `find` 复核一次
+   - 反过来也成立（`test/wipe.test.sh` 钉了一条反向不变式）：`--all` 跑完后用 `find` 做黑板目录树快照对比，**实际消失的路径集合必须被 `DELETED=` 清单覆盖**（自己就在清单里、落在某条清单项的子树里、或它是某条清单项的祖先），清单外的路径一个都不许消失；实测证人 `index.json` / `topics/other.oc/queue/msg.json` / `relay/<别的token>/log/000000001.json` 全部存活
 
 **wiped token 不能被复活（外平台最该记住的一条）**：
 

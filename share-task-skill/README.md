@@ -299,7 +299,7 @@ A: --confirm-exited 确认全员退出 → --wipe             → 擦掉 relay/{
 
 三个要点：
 
-- **状态是事件溯源的**：`relay/{token}/log/*.json` 是唯一真相（append-only、`O_EXCL` 取号，并发不丢痕），`relay.json` 只是可重建的投影（`auto --rebuild`，保真边界见 `references/relay-protocol.md` §4.4——纯由 `ack` 前进的水位复原不回来）。接力只写这两个命名空间，**运行期永不写 `index.json` 与 `topics/`**，所以 push/pull 链路不受影响，可并行使用；唯一会删 `topics/` 的是 `auto --wipe --all` 这条显式收尾（只删本 token 的队列）
+- **状态是事件溯源的**：`relay/{token}/log/*.json` 是唯一真相（append-only、`O_EXCL` 取号，并发不丢痕），`relay.json` 只是可重建的投影（`auto --rebuild`，保真边界见 `references/relay-protocol.md` §4.4——纯由 `ack` 前进的水位复原不回来）。接力只写这两个命名空间，**运行期永不写、也永不删 `index.json` 与 `topics/`**，所以 push/pull 链路不受影响，可并行使用；唯一会带走 `topics/` 里东西的是 `auto --wipe --all` 这条显式收尾，且**只删本 token 的队列**——黑板根的四个保留名（`relay` / `relay.json` / `index.json` / `topics`）与任何 `.json` 结尾的 token 在 `join` 入口就被拒（实测 stderr `ERROR: token 与黑板根保留名冲突: [index.json]` + 退码 2、一个文件都不建），`--all` 的删除面另有三道围栏（保留名判定 + 摘要区必须是目录 + 解析后必须恰好落在黑板根），撞上围栏时回显 `ERR=reserved_token` + 退码 1 且**未删除任何路径**（实测四组现场 `index.json`/`relay.json`/`topics/*`/`relay/<别的 token>/log` 全部存活）
 - **不会死循环**：介入判据只有一条（持柄 + 区间 `(MY_SEQ, MAX_SEQ]` 内有给自己的痕），水位只由 `ack`/`post` 推进；六道闸（单写权、条目即租约、轮次上限、ping-pong 指纹、终态不可回退、waiter 单实例）把所有异常路径收敛到 `approved` / `blocked` 两个终态
 - **唤醒靠后台任务退出码**：`waiter.sh` 用 1/3/4/5/6/2 六个码把"该干什么"交给会话，退出前必打一行 `RELAY_EXIT=…`。不具备后台通知能力的平台退化为前台阻塞调用，接力语义不变（两档模板见 `references/relay-protocol.md` §九）
 

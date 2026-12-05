@@ -339,4 +339,33 @@ setup_bb; relay claude join >/dev/null; relay oc join >/dev/null; relay a-b.c_d 
 assert_eq "白名单内的怪名字（- . _）仍算正常参与方" "$(relay claude check | tr ' ' '\n' | grep -c '=')" "10"
 assert_contains "怪名字进 TAIL_TO= 不撑破契约" "$(relay a-b.c_d check)" "TAIL_TO=a-b.c_d"
 
+# ============================================================================
+# 终审 C① 写侧收口：token 同时是"黑板根下的一条路径"（wipe --all 的删除面），
+# 所以白名单之外还要有一张保留名黑名单：relay / relay.json / index.json / topics / 任意 .json 结尾。
+# 改前实测（1ecc582）：四个名字都能 join 成功并留下 relay/<token>/，随后 wipe --force --all
+# 把 index.json、relay.json、topics/、relay/t1 一起递归删掉（见 wipe.test.sh 的 C① 块）。
+# 参数类拒绝的既有口径：stderr 单行 ERROR: + 退码 2 + stdout 零字节 + 一个文件都不建。
+# ============================================================================
+setup_bb
+for tk in index.json relay.json topics relay report.json 2026-12-03.json; do
+  out="$(bash "$RELAY" "$BB" "$tk" claude join 2>"$BB/rn.err")"; rc=$?
+  assert_eq "禁名 token=$tk 退码 2" "$rc" "2"
+  assert_eq "禁名 token=$tk 的 stdout 零字节" "$out" ""
+  assert_contains "禁名 token=$tk 点名保留名冲突" "$(cat "$BB/rn.err")" \
+    "ERROR: token 与黑板根保留名冲突: [$tk]"
+  assert_eq "禁名 token=$tk 的报错只有一行" "$(cat "$BB/rn.err" | grep -c '')" "1"
+  assert_no_file "禁名 token=$tk 不建 relay/" "$BB/relay"
+  assert_no_file "禁名 token=$tk 不建 relay.json" "$BB/relay.json"
+done
+# 反向：像保留名但不等于保留名的名字必须照常放行（黑名单不能顺手扩成前缀/子串匹配）
+for tk in topics-x topic index-json relay.d relay.json.bak reports mytopics x-json; do
+  out="$(bash "$RELAY" "$BB" "$tk" claude join 2>"$BB/ok.err")"; rc=$?
+  assert_eq "非保留名 $tk 仍放行（退码 0）" "$rc" "0"
+  assert_contains "非保留名 $tk 照常出 JOINED=" "$out" "JOINED=claude"
+done
+assert_eq "保留名不区分大小写敏感（RELAY 不是保留名）" \
+  "$(bash "$RELAY" "$BB" RELAY claude join 2>/dev/null | grep -c '^JOINED=')" "1"
+# 只读动词也不被禁名单之外的东西挡住；同时钉住"禁名不影响既有 token 的现场"
+assert_contains "合法 token 的 check 照常出判据" "$(relay claude check)" "PENDING="
+
 done_testing

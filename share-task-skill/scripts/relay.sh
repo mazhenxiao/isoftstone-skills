@@ -192,6 +192,20 @@ for seg in "$TOKEN" "$PLATFORM"; do
       ;;
   esac
 done
+# 终审 C①（写侧禁名）：token 不只是"一个名字"，它同时是**黑板根下的一条路径**——
+# `wipe --all` 会把 blackboard/<token> 当摘要区递归删掉（removeTaskPeriphery）。字符集白名单
+# 管不住这件事：index.json / relay.json / topics / relay 全都合法通过 [A-Za-z0-9._-]，于是
+# 任何人 join → stop → wipe --force --all 就能永久删掉黑板主索引、投影、全体投递队列，
+# 甚至别的 token 的日志区（实测见 .superpowers/.../final-review-1.md C①）。
+# 名单与 relay-core.cjs 的 reservedTokenReason() 同一份，两侧都拦（node 可被直接调用）。
+# 只管 TOKEN 不管 PLATFORM：platform 只进 participants 键与 relay/{token}/.waiter-<p>.pid，
+# 永远不会被拼成黑板根路径，禁它只会误杀真实平台名。
+case "$TOKEN" in
+  relay | relay.json | index.json | topics | *.json)
+    echo "ERROR: token 与黑板根保留名冲突: [$TOKEN]" >&2
+    exit 2
+    ;;
+esac
 
 if ! command -v node >/dev/null 2>&1; then
   echo "ERROR: 未找到 node，relay 依赖 node 处理 JSON" >&2

@@ -617,4 +617,142 @@ out="$(relay claude wipe --force 2>/dev/null)"
 assert_eq "wipe 的 WIPED= 行仍只有一行（目录名带真换行）" "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "1"
 assert_contains "DELETED= 里的换行名同样单行化" "$out" 'relay/report/a\nb'
 
+# ============================================================================
+# 终审 C①（硬阻断）：保留名 token 借 `wipe --force --all` 删黑板根条目
+# 改前实测（1ecc582 快照 + mktemp 黑板，见 final-review-fix-report.md §2.1）：
+#   token=index.json → DELETED=… index.json/ 且真 index.json 消失（还把文件报成目录 = M⑤）
+#   token=topics     → DELETED=topics/a.claude topics/b.oc，topics/ 整目录（全体投递队列）没了
+#   token=relay      → DELETED=relay/.lock relay/t1，**别人 token 的日志区与活锁**一起删
+#   token=relay.json → 投影文件本身被删，所有条目与 tombstone 蒸发
+# 不带 --all 时同一 token 全部存活 → 洞只在 --all 这一支，故四个名字都要钉两档：
+# A 档走 join（新条目，改后应在 join 侧就被禁名挡掉）；B 档手写条目（存量/被改写的投影，
+# 只能靠删侧围栏）。两档都断言"该保的一件没少 + 退码不是 0 + 没有 WIPED= 成功行"。
+# ============================================================================
+_c1_bb() {
+  setup_bb
+  mkdir -p "$BB/topics/a.claude/queue" "$BB/relay/t1/log" "$BB/relay/.lock"
+  : > "$BB/topics/a.claude/queue/msg.json"
+  : > "$BB/topics/b.oc"
+  : > "$BB/index.json"
+  : > "$BB/other.txt"
+  : > "$BB/relay/t1/log/000000001.json"
+  printf '99999999\n' > "$BB/relay/.lock/pid"
+  printf '{"version":1,"relays":{"t1":{"status":"running","owner":"claude","verifier":"claude","turn":"claude","round":0,"maxRounds":12,"seq":1,"participants":{}}},"tombstones":[{"token":"old","wipedAt":"x","wipedBy":"claude"}]}\n' \
+    > "$BB/relay.json"
+}
+# 已消失的受保护路径（空串 = 全部存活）
+# 不含 relay/.lock：pid 写的是死进程号，任何写动词都会按既有规则接管它再释放，
+# "别人 token 的锁被连带删掉"这件事由 relay/t1/* 的存活来证（同一次 rmSync 的产物）。
+_c1_gone() {
+  local gone="" f
+  for f in index.json relay.json topics topics/a.claude/queue/msg.json topics/b.oc \
+    relay/t1 relay/t1/log/000000001.json other.txt; do
+    if [ ! -e "$BB/$f" ]; then gone="$gone $f"; fi
+  done
+  printf '%s' "${gone# }"
+}
+_c1_wipe() { # <token> <flag>
+  bash "$RELAY" "$BB" "$1" claude wipe --force $2 2>"$BB/c1.err"
+}
+# 直接调 node 外壳（绕过 relay.sh 的入口禁名）：这正是"C① 不能只堵 bash 侧"的接入形状
+# ——手写/存量条目、第三方接入方都会这么进来。围栏必须在删之前拦住。
+_c1_core() { # <token> [args...]
+  local tk="$1"; shift
+  node "$ROOT/scripts/relay-core.cjs" "$BB" "$tk" claude wipe "$(date +%Y-%m-%dT%H:%M:%S%z)" "$@" \
+    2>"$BB/c1.err"
+}
+for tk in index.json relay.json topics relay; do
+  # A 档：join → stop → wipe --force --all（真实调用序列，改前 join 侧不拦）
+  _c1_bb
+  bash "$RELAY" "$BB" "$tk" claude join >/dev/null 2>&1
+  bash "$RELAY" "$BB" "$tk" claude stop x >/dev/null 2>&1
+  out="$(_c1_wipe "$tk" --all)"; rc=$?
+  assert_eq "C① A 档 token=${tk}：黑板根条目全部存活" "$(_c1_gone)" ""
+  assert_eq "C① A 档 token=${tk}：wipe 不是成功口径（退码非 0）" \
+    "$([ "$rc" = "0" ] && echo allowed || echo refused)" "refused"
+  assert_eq "C① A 档 token=${tk}：不出 WIPED= 成功行" "$(printf '%s\n' "$out" | grep -c '^WIPED=')" "0"
+  # B 档：跳过 join，直接手写条目（白名单落地前就存在的存量 / 被改写的投影）
+  _c1_bb
+  node -e '
+    const fs = require("fs");
+    const j = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    j.relays[process.argv[2]] = { status: "approved", owner: "claude", verifier: "claude", turn: "claude", round: 1, maxRounds: 12, seq: 1, participants: {} };
+    fs.writeFileSync(process.argv[1], JSON.stringify(j, null, 2) + "\n");
+  ' "$BB/relay.json" "$tk"
+  mkdir -p "$BB/relay/$tk/log"
+  printf '{"kind":"join","seq":1,"actor":"claude"}\n' > "$BB/relay/$tk/log/000000001.json"
+  out="$(_c1_core "$tk" --force --all)"; rc=$?
+  assert_eq "C① B 档（手写条目 + 直调 node）token=${tk}：黑板根条目全部存活" "$(_c1_gone)" ""
+  assert_eq "C① B 档 token=${tk}：退码非 0" \
+    "$([ "$rc" = "0" ] && echo allowed || echo refused)" "refused"
+  assert_eq "C① B 档 token=${tk}：零删除清单" "$(printf '%s\n' "$out" | grep -c '^WIPED=')" "0"
+  assert_contains "C① B 档 token=${tk}：拒绝文案点明未删任何路径" "$(cat "$BB/c1.err") $out" "未删除任何路径"
+  assert_contains "C① B 档 token=${tk}：走 stdout ERR= 拒绝口径" "$out" "ERR=reserved_token"
+  # 同一份手写条目经 relay.sh 进来：入口禁名先拦（退码 2、一个文件都不建）
+  out="$(bash "$RELAY" "$BB" "$tk" claude wipe --force --all 2>"$BB/c1b.err")"; rc=$?
+  assert_eq "C① 对照 token=${tk}：经 relay.sh 同样退码非 0" \
+    "$([ "$rc" = "0" ] && echo allowed || echo refused)" "refused"
+  assert_eq "C① 对照 token=${tk}：不带 --all 的同一现场同样全存活" "$(_c1_gone)" ""
+done
+# M⑤ + 删侧围栏②：黑板根上与 token 同名的**普通文件**绝不删（改前它被连文件带清单里的 / 一起带走）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post m >/dev/null; relay oc post n --submit >/dev/null; relay claude approve >/dev/null
+printf 'important\n' > "$BB/report"
+out="$(relay claude wipe --force --all 2>"$BB/m5.err")"; rc=$?
+assert_eq "M⑤ 摘要区是文件时不删（围栏②）" "$([ -f "$BB/report" ] && echo alive || echo gone)" "alive"
+assert_eq "M⑤ 文件型摘要区同样退码非 0" \
+  "$([ "$rc" = "0" ] && echo allowed || echo refused)" "refused"
+assert_eq "M⑤ 拒绝时零删除清单" "$(printf '%s\n' "$out" | grep -c '^WIPED=')" "0"
+assert_file "M⑤ 拒绝是真零写：日志区仍在" "$BB/relay/report/log/000000003.json"
+assert_contains "M⑤ 拒绝文案点明未删任何路径" "$(cat "$BB/m5.err") $out" "未删除任何路径"
+assert_contains "M⑤ 文件项不会被报成目录" "$(cat "$BB/m5.err")" "不是目录"
+# 合法摘要区照常带走，且目录项带斜杠、文件队列项不带斜杠（清单是人的审计凭据）
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post m >/dev/null; relay oc post n --submit >/dev/null; relay claude approve >/dev/null
+mkdir -p "$BB/report/oc"; : > "$BB/report/oc/s.md"; : > "$BB/topics/report.oc"
+out="$(relay claude wipe --force --all)"
+assert_contains "清单目录项带斜杠" "$(_deleted "$out")" "report/"
+assert_contains "清单连摘要区子项一起点名" "$(_deleted "$out")" "report/oc"
+assert_not_contains "队列文件不被报成目录" "$(_deleted "$out")" "topics/report.oc/"
+assert_no_file "合法摘要区确实被带走" "$BB/report"
+# 评审建议 5 的反向不变式（简单现场，不引入奇异文件名）：
+# "实际消失的路径集合"必须被 DELETED= 清单覆盖 —— 消失项自己就在清单里、落在某条清单项这个
+# 子树里、或它是某条清单项的祖先（清单只点名一层，父目录由子项证明）。
+# 它比逐条点名更能防未来的新保留名：任何清单外的静默删除都会红。
+# 现场里放三个证人（index.json / topics/other.oc/ / relay/t2/）：它们不该消失，一旦整棵树被
+# 越界带走（改前的 topics / relay 形状），证人立刻让这条牙变红。
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+relay claude post m >/dev/null; relay oc post n --submit >/dev/null; relay claude approve >/dev/null
+mkdir -p "$BB/report/oc" "$BB/topics/report.claude/queue" "$BB/topics/other.oc/queue" \
+  "$BB/keepme" "$BB/relay/t2/log"
+: > "$BB/report/oc/summary.md"; : > "$BB/topics/report.claude/queue/msg.json"
+: > "$BB/topics/other.oc/queue/msg.json"; : > "$BB/keepme/keep.txt"; : > "$BB/index.json"
+: > "$BB/relay/t2/log/000000001.json"
+find "$BB" | sed "s|^$BB/||" | sort > "$BB/snap-before"
+out="$(relay claude wipe --force --all)"
+find "$BB" | sed "s|^$BB/||" | sort > "$BB/snap-after"
+dl="$(_deleted "$out")"
+_uncovered=""
+while IFS= read -r p; do
+  [ -n "$p" ] || continue
+  case "$p" in snap-before | snap-after) continue ;; esac
+  hit=0
+  for d in $dl; do
+    dn="${d%/}"
+    case "$p" in
+      "$dn" | "$dn"/*) hit=1; break ;;
+      *) case "$dn" in "$p"/*) hit=1; break ;; esac ;;
+    esac
+  done
+  if [ "$hit" = "0" ]; then _uncovered="$_uncovered $p"; fi
+done <<EOF
+$(comm -23 "$BB/snap-before" "$BB/snap-after")
+EOF
+assert_eq "反向不变式：wipe 后消失的路径集合 ⊆ DELETED= 清单" "${_uncovered# }" ""
+assert_file "反向不变式：清单外一个路径都没少（index.json 仍在）" "$BB/index.json"
+assert_file "反向不变式：别人的队列子树仍在" "$BB/topics/other.oc/queue/msg.json"
+assert_file "反向不变式：别人的日志区仍在" "$BB/relay/t2/log/000000001.json"
+assert_file "反向不变式：relay/ 本体没被顺手 rmdir（还有别的 token）" "$BB/relay"
+assert_file "反向不变式：keepme/ 证人仍在" "$BB/keepme/keep.txt"
+
 done_testing
