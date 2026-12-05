@@ -436,13 +436,13 @@ $ relay.sh "$BB" report claude log 3
 
 ```
 bash '<PLUGIN_ROOT>/scripts/waiter.sh' <blackboard> <token> <platform> \
-     [--interval 5] [--timeout 540] [--parent-pid <宿主pid>] [--confirm-exited]
+     [--interval 5] [--timeout 540（≤21600）] [--parent-pid <宿主pid>] [--confirm-exited]
 ```
 
 | 选项 | 缺省 | 说明 |
 |---|---|---|
 | `--interval` | 5 | `check` 判据的采样间隔（它要起 node，5s 是 §八 定的成本下限）。另有 **0.5s 一级急停探针**用 bash 内置 `test`，不起进程 |
-| `--timeout` | **540** | 本轮最长等待。刻意小于宿主对后台命令的 10 分钟强停线，让 waiter 自己先到点返回码 4（实测 `--timeout 120`、`2`、`3` 均可用） |
+| `--timeout` | **540**（上界 **21600** = 6h） | 本轮最长等待。刻意小于宿主对后台命令的 10 分钟强停线，让 waiter 自己先到点返回码 4（实测 `--timeout 120`、`2`、`3` 均可用）。**终审 I② 补上界**：此前只有下界，`--timeout 999999999`（31 年）会被完整接受——宿主侧的定时任务就此挂死、"这一轮是谁结束的"永远没有答案。超限按既有 `bad_timeout` 档拒绝（实测退码 2 + 一行 `ERROR: --timeout 超过上限 21600: [999999999]（上界 = 6 小时；要更长请拆成多轮等待）` + 一行 `RELAY_EXIT=2 … REASON=bad_timeout ROUND=0/0` 摘要、零副作用）。上界是**闭区间**：`--timeout 21600` 照常放行。`--interval` 不需要另立上界——主循环 0.5s 切片睡、每片回头比 `SECONDS` 与 `TIMEOUT`，实测 `--interval 999999999 --timeout 2` 仍在 2s 以码 4 出场（`REASON=no_new`、stderr 0 字节），等待上界始终由 `--timeout` 单独决定 |
 | `--parent-pid` | 无 | 宿主进程号，每轮 `kill -0` 探活，宿主已退即以码 5 自杀。拿不到可靠值就省略，仍受 `--timeout` 兜底 |
 | `--confirm-exited` | 关 | owner 收尾模式：判据换成"全员 `phase=exited`" |
 

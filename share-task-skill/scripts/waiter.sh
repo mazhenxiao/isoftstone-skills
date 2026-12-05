@@ -31,7 +31,8 @@ usage() {
 
 选项:
   --interval <秒>     check 判据的采样间隔，默认 5
-  --timeout <秒>      本轮最长等待，默认 540（刻意小于宿主对后台命令的 10 分钟强停线，
+  --timeout <秒>      本轮最长等待，默认 540、上限 21600（6h，超限按 bad_timeout 码 2 拒绝）
+                      （540 刻意小于宿主对后台命令的 10 分钟强停线，
                       让 waiter 自己先到点返回码 4，否则"这一轮是谁结束的"无法区分）
   --parent-pid <pid>  宿主进程号；每轮 kill -0 探活，宿主已退出即以码 5 自杀（防孤儿 waiter）
   --confirm-exited    owner 收尾模式（§十 自动擦除的前置）：全员 phase=exited → 码 3，
@@ -62,6 +63,13 @@ TOKEN="${2:-}"
 PLATFORM="${3:-}"
 INTERVAL=5
 TIMEOUT=540
+# 终审 I②：--timeout 只有下界（_is_pos_int）时，`--timeout 999999999` 会被完整接受 —— 一个 31 年
+# 的等待窗口意味着"这一轮是谁结束的"永远没有答案，宿主 AI 侧的定时任务就此挂死，而 §八 承诺的
+# "有界等待"只剩一句注释。上界取 21600（6h）：明显大于默认 540（一轮排班）与 §八 的长等场景，
+# 又远小于任何合理的孤儿寿命，超了就是参数写错。拒绝走既有 bad_timeout（码 2 + 一行摘要 + 零副作用）。
+# --interval 不需要同样钳制：主循环是 0.5s 切片睡、每片都回头比 SECONDS 与 TIMEOUT（waiter.test.sh
+# 已钉"interval 999999999 + timeout 3 仍在 3~5s 内以码 4 出场"），等待上界由 --timeout 单独决定。
+TIMEOUT_MAX=21600
 PARENT_PID=""
 CONFIRM_EXITED=0
 
@@ -152,6 +160,8 @@ while [ $# -gt 0 ]; do
     --timeout)
       [ $# -ge 2 ] || die2 bad_timeout "--timeout 需要秒数"
       _is_pos_int "$2" || die2 bad_timeout "--timeout 需要正整数，收到: [$2]"
+      [ "$2" -le "$TIMEOUT_MAX" ] || \
+        die2 bad_timeout "--timeout 超过上限 $TIMEOUT_MAX: [$2]（上界 = 6 小时；要更长请拆成多轮等待）"
       TIMEOUT="$2"; shift 2 ;;
     --parent-pid)
       [ $# -ge 2 ] || die2 bad_parent_pid "--parent-pid 需要进程号"

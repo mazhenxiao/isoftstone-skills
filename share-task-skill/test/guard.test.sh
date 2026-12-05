@@ -482,4 +482,42 @@ for f in "${C2D}/c2.err" "${C2D}/j.err" "${C2D}/a.err" "${C2D}/b.err" "${C2D}/w.
     "$(grep -cvE '^(WARN=|ERROR: )' "$f")" "0"
 done
 
+# ============================================================================
+# 终审 I②：waiter 的 --timeout 过去只有下界（_is_pos_int），于是 `--timeout 999999999`
+# 会被完整接受。改前实测（eb82a84，有活现场的 4s 探针）：进程 4 秒后仍活着、stdout 与 stderr
+# 都是 0 字节 —— 31 年的等待窗口 = 宿主侧定时任务挂死，而 §八 承诺的"有界等待"只剩注释。
+# 改后走既有 bad_timeout 档：退码 2 + 一行 `ERROR: --timeout 超过上限 21600: [值]` + 一行退出摘要。
+# 上界 21600（6h）本身必须仍放行（闭区间）；默认 540 不变。
+# --interval 不钳制（裁过再决定）：主循环 0.5s 切片睡、每片回头比 SECONDS 与 TIMEOUT，
+# 所以极大 interval 的上界仍由 --timeout 单独决定 —— 后面三条钉子实测这个封顶真的生效。
+# ============================================================================
+setup_bb
+relay claude join >/dev/null; relay oc join >/dev/null
+for big in 21601 999999999 216000001; do
+  out="$(bash "$WAITER" "$BB" report claude --timeout "$big" --interval 1 2>"$BB/t.err")"; rc=$?
+  assert_eq "超限 --timeout $big 退码 2" "$rc" "2"
+  assert_eq "超限 --timeout $big 的 stderr 恰 1 行" "$(grep -c '' <"$BB/t.err")" "1"
+  assert_contains "超限 --timeout $big 点名上限与来值" "$(cat "$BB/t.err")" \
+    "ERROR: --timeout 超过上限 21600: [$big]"
+  assert_eq "超限 --timeout $big 只出一行摘要" "$(printf '%s\n' "$out" | grep -c '')" "1"
+  assert_contains "超限 --timeout $big 仍走 bad_timeout 档" "$out" "REASON=bad_timeout"
+done
+# 闭区间：21600 本身要放行。现场推到 approved 终态，waiter 立刻以码 3 出场（不会真等 6 小时）。
+relay claude post x --to oc >/dev/null 2>&1
+relay oc post y --submit >/dev/null 2>&1
+relay claude approve >/dev/null 2>&1
+out="$(bash "$WAITER" "$BB" report claude --timeout 21600 --interval 1 2>"$BB/t2.err")"; rc=$?
+assert_eq "上界值 21600 照常放行" "$rc" "3"
+assert_eq "放行时 stderr 零字节" "$(wc -c <"$BB/t2.err" | tr -d ' ')" "0"
+assert_contains "21600 走的是正常判据出口" "$out" "REASON=terminal"
+# 极大 interval + 短 timeout：等待上界仍是 --timeout，不需要给 interval 另立上界
+setup_bb; relay claude join >/dev/null; relay oc join >/dev/null
+out="$(bash "$WAITER" "$BB" report claude --timeout 2 --interval 999999999 2>"$BB/t3.err")"; rc=$?
+assert_eq "极大 --interval 被 --timeout 封顶（码 4）" "$rc" "4"
+assert_contains "极大 --interval 的摘要照常出" "$out" "REASON=no_new"
+assert_eq "极大 --interval 不往 stderr 漏东西" "$(wc -c <"$BB/t3.err" | tr -d ' ')" "0"
+assert_eq "默认 540 的字面量没被顺手改" "$(grep -c '^TIMEOUT=540' "$WAITER")" "1"
+assert_eq "上限只有一个数字来源" "$(grep -c '^TIMEOUT_MAX=21600' "$WAITER")" "1"
+assert_eq "usage 里的上限与常量同源" "$(bash "$WAITER" -h 2>&1 | grep -c '上限 21600')" "1"
+
 done_testing

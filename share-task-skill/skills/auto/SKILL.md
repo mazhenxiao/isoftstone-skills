@@ -81,7 +81,7 @@ CLI 是位置参数（`relay.sh <blackboard> <token> <platform> <verb> [args]`�
 | `auto --rebuild` / `auto report.claude --rebuild` | `relay.sh "$BB" report claude rebuild`；仅当首条流痕读不出时补 `--owner <p> --max-rounds <n>`（见 §5.1 `rebuild_damaged`） | 写 |
 | `auto --wipe [--force] [--all]` | `relay.sh "$BB" <t> <p> wipe [--force] [--all]` | 删 |
 | `auto --wipe {token} [--force] [--all]` | `relay.sh "$BB" {token} <p> wipe [--force] [--all]`（`{token}` 只进位置参数，见上面第三条；**调用方 `<p>` 必须是 owner/verifier 或已登记参与方**，否则 `ERR=no_such_participant:<p>`，见 §5.1 语境③） | 删 |
-| （起等待器，见 §4） | `waiter.sh "$BB" <token> <p> [--interval 5] [--timeout 540] [--parent-pid N] [--confirm-exited]` | 只读轮询 |
+| （起等待器，见 §4） | `waiter.sh "$BB" <token> <p> [--interval 5] [--timeout 540] [--parent-pid N] [--confirm-exited]`（`--timeout` 上界 **21600**=6h，超限按 `bad_timeout` 退码 2 拒绝；`--interval` 无独立上界，等待上界始终由 `--timeout` 定，见 protocol §八） | 只读轮询 |
 
 动词共 13 个：`join / post / submit / check / ack / approve / reject / phase / stop / wipe / rebuild / status / log`。未知子命令退码 2（实测：`ERROR: 未知子命令: [frobnicate]（当前支持: …）`）。
 
