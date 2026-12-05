@@ -383,10 +383,19 @@ assert_eq "log 末条是最旧的 join" "$(printf '%s\n' "$lg" | tail -1 | sed '
 assert_eq "log 2 只出两条正文" "$(relay claude log 2 | tail -n +2 | wc -l | tr -d ' ')" "2"
 assert_contains "log 2 的头部说明上限" "$(relay claude log 2)" "显示 2 条"
 assert_eq "log --all 出全部四条" "$(relay claude log --all | tail -n +2 | wc -l | tr -d ' ')" "4"
+# 终审 M①：`auto/SKILL.md §1.1` 教人 `N = MAX_SEQ - MY_SEQ`，空窗口照抄命令的人不该吃一条像参数错的
+# ERROR:，于是 0 从"参数错误（旧钉子：退码 2 + 一行 ERROR）"改成合法条数。非法值那一档原样保留。
 out="$(relay claude log 0 2>"$BB/lg.err")"; rc=$?
-assert_eq "log 0 参数错误退出码 2" "$rc" "2"
-assert_contains "log 0 报错点名参数" "$(cat "$BB/lg.err")" "log 条数需正整数"
-assert_eq "log 0 不打印视图" "$(wc -l <"$BB/lg.err" | tr -d ' ')" "1"
+assert_eq "log 0 是合法条数（退码 0）" "$rc" "0"
+assert_eq "log 0 只出头部行" "$(printf '%s\n' "$out" | wc -l | tr -d ' ')" "1"
+assert_contains "log 0 的头部写明显示 0 条（总数仍是 4）" "$out" "共 4 条  显示 0 条"
+assert_eq "log 0 不再往 stderr 打 ERROR" "$(wc -l <"$BB/lg.err" | tr -d ' ')" "0"
+out="$(relay claude log abc 2>"$BB/lg2.err")"; rc=$?
+assert_eq "log abc 仍是参数错误" "$rc" "2"
+assert_contains "非法值的报错口径跟着改成非负整数" "$(cat "$BB/lg2.err")" "log 条数需非负整数（或 --all）: [abc]"
+assert_eq "log abc 的 stderr 只有一行" "$(wc -l <"$BB/lg2.err" | tr -d ' ')" "1"
+assert_eq "log abc 不出正文" "$out" ""
+assert_eq "log -1 同样落参数错误（0 放行没顺手把负数也放进来）" "$(relay claude log -1 >/dev/null 2>&1; echo $?)" "2"
 setup_bb
 out="$(relay claude log)"; assert_contains "无日志时 log 也出头部" "$out" "共 0 条"
 assert_eq "无日志时 log 退出码 0" "$(relay claude log >/dev/null; echo $?)" "0"
@@ -673,6 +682,47 @@ out="$(relay oc join 2>"$BB/dead.err")"; rc=$?
 assert_eq "主人已崩的陈旧锁仍可抢占（不回归成死锁）" "$rc" "0"
 assert_contains "抢占后正常登记" "$out" "JOINED=oc"
 assert_no_file "抢占后锁已释放" "$BB/relay/report/.lock"
+
+# ---- I③：全局投影锁的接管规则与 token 锁同构（终审把不对称裁掉了）----
+# 改前实测（eb82a84 快照，主人是个活着的 sleep、mtime 拨到 2020）：第 10s mtime 陈旧档命中，
+# 竞争者**偷锁成功并退码 0** —— 两个写者各做一次 read-modify-write，后写的把前写的条目静默盖掉。
+# 改后：主人活着就不抢，一路等到 PROJ_LOCK_WAIT_MS=15s，走"等待全局投影锁超时"退码 1 大声失败。
+# 已知代价（裁过并接受）：一个 stalled 的活持有者会把同黑板的写者阻塞满 15s 才失败。
+setup_bb; relay claude join >/dev/null
+( sleep 90 ) & G_ALIVE=$!
+mkdir -p "$BB/relay/.lock"
+printf '%s\n' "$G_ALIVE" > "$BB/relay/.lock/pid"
+touch -t 202001010000.00 "$BB/relay/.lock"
+( relay claude ack >"$BB/g1.out" 2>"$BB/g1.err" ) & gjob=$!
+sleep 12
+assert_eq "全局锁主人活着（mtime 陈旧）→ 12s 后仍在排队，没被偷" \
+  "$(kill -0 "$gjob" 2>/dev/null && echo running || echo done)" "running"
+assert_file "活主人的 pid 文件一个字节没动" "$BB/relay/.lock/pid"
+wait "$gjob" 2>/dev/null; g1=$?
+assert_eq "活主人挡住 → 等满 15s 以退码 1 响亮失败" "$g1" "1"
+assert_eq "超时出口 stdout 零字节（不新造 ERR= 形状）" "$(wc -c <"$BB/g1.out" | tr -d ' ')" "0"
+assert_eq "超时出口 stderr 恰 1 行" "$(grep -c '' <"$BB/g1.err")" "1"
+assert_contains "超时出口点名 15s 与持锁进程可能卡死" "$(cat "$BB/g1.err")" "等待全局投影锁超时（15s"
+assert_contains "超时出口把主人 pid 报出来（人能找到该杀谁）" "$(cat "$BB/g1.err")" "pid=$G_ALIVE"
+assert_file "超时失败不会顺手删掉活人的锁" "$BB/relay/.lock/pid"
+kill "$G_ALIVE" 2>/dev/null; wait "$G_ALIVE" 2>/dev/null || true
+DEADG="$G_ALIVE"
+if kill -0 "$DEADG" 2>/dev/null; then DEADG=99997; fi
+out="$(relay claude ack 2>"$BB/g2.err")"; rc=$?
+assert_eq "换成真死主人：pid 判活命中 → 立刻接管（不回归成死锁）" "$rc" "0"
+assert_contains "死主人被接管后 ack 照常出回报" "$out" "ACKED="
+assert_no_file "接管后锁已释放" "$BB/relay/.lock"
+# pid 读不出来时，mtime 兜底档必须仍然生效：否则一次 pid 写失败就把整块黑板锁到永远
+setup_bb; relay claude join >/dev/null
+mkdir -p "$BB/relay/.lock"                      # 只有目录，没有 pid
+touch -t 202001010000.00 "$BB/relay/.lock"
+( relay claude ack >"$BB/g3.out" 2>/dev/null ) & g3=$!
+sleep 1
+assert_eq "无 pid 的陈旧锁按过期处理（1s 内就动了）" \
+  "$(kill -0 "$g3" 2>/dev/null && echo running || echo done)" "done"
+wait "$g3" 2>/dev/null
+assert_contains "判不出主人时 mtime 兜底仍能完成写入" "$(cat "$BB/g3.out")" "ACKED="
+assert_no_file "兜底接管后锁已释放" "$BB/relay/.lock"
 
 # ---- P2-7：以变量结尾的文件操作统一补 --（名字以 - 开头仍安全）----
 setup_bb

@@ -34,6 +34,9 @@ const sub = argv[3];
 const at = argv[4];
 const rest = argv.slice(5);
 
+// 终审 I④：platform 是投影里 participants 的键位，保留名一律在入口拒掉（写侧与重放侧同口径）。
+requireMemberName(platform, "platform");
+
 function die(msg, code) {
   werr("ERROR: " + msg + "\n");
   process.exit(code);
@@ -182,7 +185,8 @@ function normalizeEntry(entry) {
   if (typeof entry.maxRounds !== "number") entry.maxRounds = DEFAULT_MAX_ROUNDS;
   if (!entry.status) entry.status = "running";
   if (typeof entry.round !== "number") entry.round = 0;
-  if (!entry.participants || typeof entry.participants !== "object") entry.participants = {};
+  if (!entry.participants || typeof entry.participants !== "object") entry.participants = newParticipants();
+  else if (Object.getPrototypeOf(entry.participants) !== null) entry.participants = asParticipants(entry.participants);
   return entry;
 }
 
@@ -213,7 +217,9 @@ function rejectWith(code, entry, count) {
 //   - 全局锁持有期间，本进程永不再申请任何 token 锁（node 侧根本没有建 token 锁的代码）；
 //   - 于是等待图只有一条边 token→global，不存在环 → 不会死锁。
 // 也不会 livelock / 无限等：自旋有界（PROJ_LOCK_WAIT_MS），超时走 die 响亮报错；
-// 持锁者已死（pid 判活）或锁超过 10s 未更新则抢占，和 bash 侧 token 锁同一条规则。
+// 接管条件与 bash 侧 token 锁同构（终审 I③）：主人 pid 判活为已死才抢；pid 读不出来时才退到
+// "锁超过 10s 未更新"这一兜底档。活着但慢的持有者**不再被偷** —— 宁可等满 15s 后退码 1 大声失败，
+// 也不让两个写者各做一次 read-modify-write 静默丢痕（本支取向：宁可失败也不丢痕）。
 // 会不会拖慢 waiter 的 5s 轮询：不会。waiter 走的是 check，check 用 readProjectionForRead，
 // **不取任何锁**（guard.test.sh 有"别人持锁时 check 照样出判据"的钉子）；只有写类动词才排队，
 // 而一次写就是"读一份小 JSON + 写一份小 JSON"的量级。
@@ -233,6 +239,17 @@ function projLockAgeMs() {
   } catch (e) {
     return PROJ_LOCK_STALE_MS; // 目录在两次读取之间消失：按过期处理，下一轮 mkdir 自然重试
   }
+}
+
+// I③ 心跳：持锁期间每完成一次实质进展就把锁目录 mtime 拨到当下。它只在"pid 读不出来"的兜底档
+// 里起作用（pid 文件被删/损坏时，过期判定才会看 mtime），但少了它，一个动作慢 nevertheless 在
+// 往前走的持有者会被误判成死锁 —— 那正是本 commit 要消除的静默丢痕。
+function touchProjLock() {
+  if (!projLockHeld) return;
+  try {
+    const now = new Date();
+    fs.utimesSync(projLockDir, now, now);
+  } catch (e) { /* 心跳丢了不影响互斥本体（锁是目录本身），只是兜底档会提前命中 */ }
 }
 
 function pidAlive(pid) {
@@ -276,7 +293,10 @@ function acquireProjLock() {
       try { fs.rmSync(projLockDir, { recursive: true, force: true }); } catch (ignored) {}
       continue; // 持锁进程已崩：抢占，不留孤儿锁（约束 2）
     }
-    if (projLockAgeMs() >= PROJ_LOCK_STALE_MS) {
+    if (!owner && projLockAgeMs() >= PROJ_LOCK_STALE_MS) {
+      // I③：mtime 只在"pid 读不出来"时当兜底（刚 mkdir 还没写 pid、或锁被手工损坏）。
+      // 主人活着就不再比 mtime —— 否则一个慢持有者的锁会在 10s 被偷，双方各做一次
+      // read-modify-write，后写的那份把前一份的条目静默盖掉（终审 I③ 的原始后果）。
       try { fs.rmSync(projLockDir, { recursive: true, force: true }); } catch (ignored) {}
       continue;
     }
@@ -418,7 +438,8 @@ function pauseBeforeProjectionWrite() {
 
 // 投影里"我自己"那条参与记录：缺失时按 join 同款形状兜底（写侧守卫已确认调用方是参与方或持柄方）
 function ensureSelf(entry) {
-  if (!entry.participants || typeof entry.participants !== "object") entry.participants = {};
+  if (!entry.participants || typeof entry.participants !== "object") entry.participants = newParticipants();
+  else if (Object.getPrototypeOf(entry.participants) !== null) entry.participants = asParticipants(entry.participants);
   let me = entry.participants[platform];
   if (!me || typeof me !== "object") {
     me = { role: entry.owner === platform ? "owner" : "peer", joinedAt: at };
@@ -621,6 +642,7 @@ function writeProjection(proj) {
   if (!fs.existsSync(lockDir)) die("内部错误：未持锁即写投影（该动词未登记进 needs_lock？）", 1);
   if (!projLockHeld) die("内部错误：未持全局投影锁即写投影（绕过了 readProjection 的取锁点？）", 1); // C1-SEAM
   pauseBeforeProjectionWrite(); // 仅测试注入点（C-1 交错），未设环境变量时第一次 existsSync 即返回
+  touchProjLock(); // I③ 心跳：走到这里说明本进程确实在往前推（见 touchProjLock 上方注释）
   // P2-4：临时名要"不可预测 + 独占创建"。旧拼法只有 pid + 毫秒（pid 空间很小、毫秒可猜），
   // 而"投影原子写"的前提是那个 tmp 归我：黑板共享写权限的一方（injection-audit C.2 的成立前提）
   // 抢先把同名文件建成普通文件或指向受害者文件的软链，writeFileSync 就会顺着它写下去 ——
@@ -790,7 +812,7 @@ function doJoin() {
       maxRounds: maxRounds || DEFAULT_MAX_ROUNDS,
       createdAt: at,
       updatedAt: at,
-      participants: {}
+      participants: newParticipants()
     };
     proj.relays[token] = entry;
   } else if (verifier || maxRounds) {
@@ -848,6 +870,7 @@ function doPost(forceSubmit) {
       toArg = rest[i] || "";
       if (!toArg) die("--to 需要平台标识", 2);
       nm("--to", toArg); // P1-2：收件人名要进 TURN=/ERR=<code>:<p> 的码位，脏名字在解析处就拒（不静默打出一行会被下游切错的 ERR）
+      requireMemberName(toArg, "--to"); // 终审 I④：--to 会进 participants 键位（replay 侧同判）
     } else if (flag === "--submit") {
       submit = true;
     } else if (flag === "--") {
@@ -1125,6 +1148,7 @@ function doReject() {
       toArg = rest[i] || "";
       if (!toArg) die("--to 需要平台标识", 2);
       nm("--to", toArg); // P1-2：与 post 同口径，打回对象也要进 TURN= 契约位
+      requireMemberName(toArg, "--to"); // 终审 I④：与 post 同口径
     } else if (flag === "--") {
       if (text !== null) die("reject 只接受一条理由，重复指定了 --", 2);
       i += 1;
@@ -1274,10 +1298,10 @@ function doLog() {
   for (const arg of rest) {
     if (arg === "--all") {
       all = true;
-    } else if (/^[1-9][0-9]{0,6}$/.test(arg)) {
+    } else if (/^(0|[1-9][0-9]{0,6})$/.test(arg)) { // 终审 M①：0 也是合法条数（空窗口照抄命令的人不该吃 ERROR）
       limit = parseInt(arg, 10);
     } else {
-      die("log 条数需正整数（或 --all）: [" + arg + "]", 2);
+      die("log 条数需非负整数（或 --all）: [" + arg + "]", 2);
     }
   }
   const probe = maxLogSeq(true);
@@ -1549,6 +1573,44 @@ function refuseForeignLock() {
 
 // ---- rebuild：日志是唯一真相，投影可以从零复原（§五）----
 // 只重放自己 token 的日志，其余 token 的条目原样保留：relay.json 是全局单文件，整份覆盖等于删别人的活。
+// 终审 I④：`__proto__` 作为参与方名在普通对象上是**原型赋值**，既不报错也不进 Object.keys() ——
+// 实测三条日志（claude / __proto__ / prototype）重放出来 `REBUILT=3 PARTICIPANTS=2`、
+// hasOwnProperty("__proto__")=false，那个成员无声蒸发，rebuild 给出的还是个看着正常的数字。
+// 两道一起收：① 重放遇到这三个名字直接响亮失败（日志不可信，复原出来的条目不能带病上线）；
+// ② 参与者容器统一 Object.create(null)，让"名字"永远是键、不再是原型；③ 写侧同步拒收这三个
+// 保留名（bash 白名单原本只拦 __proto__，node 这层把 constructor/prototype 一起拦掉），
+// 否则活路径写进日志的名字会在重放时被自己的闸门拒死——两侧口径必须一致。
+function isReservedMember(name) {
+  return name === "__proto__" || name === "constructor" || name === "prototype";
+}
+function newParticipants() {
+  return Object.create(null);
+}
+function asParticipants(src) {
+  const out = newParticipants();
+  if (src && typeof src === "object") {
+    const keys = Object.keys(src);
+    for (let i = 0; i < keys.length; i++) out[keys[i]] = src[keys[i]];
+  }
+  return out;
+}
+// 写侧闸门：名字要进 participants 键位，保留名在参数解析处就响亮拒掉（与 relay.sh 的
+// token/platform 白名单同口径，走"参数错误 = 单行 ERROR + 退码 2"，不留到重放阶段才发现）。
+function requireMemberName(name, slot) {
+  if (isReservedMember(name)) {
+    die(slot + " 用了 JS 对象保留名 [" + name + "]：它会和 Object.prototype 撞名，" +
+      "投影里静默丢成员或改写原型（平台名请只用字母数字 . _ -）", 2);
+  }
+}
+// 重放侧闸门：日志里出现保留名说明流痕被人改写过（写侧已经拦死，正常日志不可能带），
+// 那就不能复原成"看着正常但少一个成员"的条目。
+function requireReplayableMember(name, seq) {
+  if (isReservedMember(name)) {
+    die("日志含非法参与方名 " + safe(name) + "（#" + seq + "）：它是 JS 对象保留名，" +
+      "重放会静默丢成员或改写原型，拒绝复原该条目（请核对 relay/" + token + "/log 后重试）", 1);
+  }
+}
+
 function registerParticipant(entry, name, stamp) {
   if (!name || own(entry.participants, name)) return null;
   entry.participants[name] = {
@@ -1567,6 +1629,7 @@ function replayInto(entry, rec) {
   const actor = typeof rec.actor === "string" ? rec.actor : "";
   const seq = typeof rec.seq === "number" ? rec.seq : 0;
   const stamp = typeof rec.at === "string" ? rec.at : "";
+  if (actor) requireReplayableMember(actor, seq); // I④：保留名先拒，别等它静默消失
   const me = actor ? registerParticipant(entry, actor, stamp) || entry.participants[actor] : null;
   const read = function () {
     if (!me) return;
@@ -1576,6 +1639,7 @@ function replayInto(entry, rec) {
   if (rec.kind === "join") { read(); return; } // join 不改状态（在线口径：from == to_status）
   if (rec.kind === "msg" || rec.kind === "reject") {
     if (typeof rec.to === "string" && rec.to) {
+      requireReplayableMember(rec.to, seq); // I④：交柄目标同样先拒（否则 turn 指向一个登记不进去的幽灵）
       entry.turn = rec.to;
       if (!own(entry.participants, rec.to)) {
         // 评审 T-4：脏日志里出现过、却从没 join 过的平台。登记它是取证（turn 指着它时 status/check
@@ -1682,7 +1746,7 @@ function doRebuild() {
     maxRounds: facts.maxRounds,
     createdAt: (first && first.at) || at,
     updatedAt: at,
-    participants: {}
+    participants: newParticipants()
   };
   let last = first;
   let damaged = 0;

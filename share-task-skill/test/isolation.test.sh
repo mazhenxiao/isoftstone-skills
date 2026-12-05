@@ -4,6 +4,9 @@
 # (a) 接力全程不产生 index.json / topics/，且黑板根（含 dotfile）不留接力之外的东西
 # (b) 同 token 的 push 链路双向互不感知：接力不吞队列，普通链路消费后仍能拿到摘要正文
 # (c) 中文 + 空格路径的黑板跑得通            (d) 既有文件相对 branch-base 一个字节、一个权限位都没变
+#     终审 M④ 修正本行的读法：(d) 的准确口径是"**被钉的那 9 个既有文件**没变"，不是"既有文件一个
+#     都没动"——注入加固波 3/4 之后 install.sh 与 clear/SKILL.md 按设计改过（install.sh 走 P0-6 豁免，
+#     clear/SKILL.md 从不下钉），所以 (d) 真正的守卫是下面那组 md5 常数 + 独立于 md5 的性质钉子。
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; . "$ROOT/test/helpers.sh"; setup_bb
 PRODUCE="$ROOT/scripts/produce.sh"
 CONSUME="$ROOT/scripts/consume.sh"
@@ -41,7 +44,7 @@ relay oc post "y" --submit >/dev/null
 relay claude approve >/dev/null
 assert_no_file "终态后仍没有 index.json" "$BB/index.json"
 assert_no_file "终态后仍没有 topics/" "$BB/topics"
-# 交柄/终验这一串写投影之后，relay-core.cjs:336 的 `.relay.json.<pid>.<ts>.tmp` 必须已被
+# 交柄/终验这一串写投影之后，relay-core.cjs:656 的 `.relay.json.<pid>.<ts>.<随机段>.tmp` 必须已被
 # rename 掉：崩溃或锁残留把它留在黑板根，就是 §四 禁止的越界垃圾，这里用 ls -A 抓住。
 assert_eq "终态时黑板根无 tmp/pid 残留" "$(_shape "$BB")" "relay relay.json "
 relay claude wipe >/dev/null

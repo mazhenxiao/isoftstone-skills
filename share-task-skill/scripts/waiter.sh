@@ -323,8 +323,12 @@ _judge() { # <判据行前缀> <必填键清单（空格分隔）> <外部输出
 # 现在两边都只经由这两个函数改状态：失败 → PROBE_FAILS+1、REASON=check_unavailable、
 # 轮次比保持上一轮；成功 → 计数清零、只有拿到合法值才落盘。
 # PROBE_FAILS 的读取处只有一个：_withhold 的那一行 WARN（评审 Minor-1）。修订前这里是"只写不读"：
-# WARN 报的是 DROPPED（拦下的行数），探测失败的轮数攒着却一个字都不露，反死循环最需要人看见的
-# 那件事反而看不见。现在 WARN 行同时报两个由我们自己算出的数字：行数 DROPPED、轮数 PROBE_FAILS。
+# WARN 只报 DROPPED（拦下的行数），探测失败这件事在诊断行上连个数字都没有。现在 WARN 行同时报两个
+# 由我们自己算出的数字：累计行数 DROPPED、本轮轮数 PROBE_FAILS。
+# 终审 M③（把注释改成与代码同形）：WARN 那一行的"判据不可用 N 轮"**不是累计值**。UNTRUSTED_WARNED
+# 是一次性闩锁，第一次 _withhold 就消费掉它，而那一次 PROBE_FAILS 恰好是 1（上一轮成功时被 _probe_ok
+# 归零，本轮 _probe_failed 加一），失败行自己又绝不重复报——所以现场里这个数恒为 1。跨轮的失败次数
+# 要给人看只有两条路：判据行的 REASON=check_unavailable 每轮都在，宿主侧按 §八 自己数连续 3 次。
 # 计数**不**接进判据：§八 的"连续 <3 次可重启"仍是宿主/AI 侧的跨进程计数，waiter 不在此擅自
 # 加闸改退码（0/4/5/6/7/8 的含义是契约），也不新增 REASON 词。
 PROBE_FAILS=0

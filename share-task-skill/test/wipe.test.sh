@@ -584,6 +584,59 @@ assert_eq "ghost 的角色按 peer（不是 owner）" "$(_get relays.report.part
 assert_contains "ghost 持柄时它确实能动起来（登记不是装饰）" "$(relay ghost check)" "TURN=ghost"
 
 # ============================================================================
+# 终审 I④：保留名（__proto__ / constructor / prototype）做参与方时不再静默丢成员
+# 修复前实测：三条日志（claude / __proto__ / prototype）重放出 `REBUILT=3 PARTICIPANTS=2`，
+# participants 里 hasOwnProperty("__proto__")=false —— 那个成员被 Object.prototype 的 setter
+# 吃掉了，rebuild 交回来的还是个看着正常的数字，没人能发现条目少了一方。
+# 收口两道：① 参与方容器改 Object.create(null)（名字永远是自己的键）；② 写侧与重放侧共用一份
+# 保留名判定，命中就响亮失败（写侧走参数错误档 rc 2，重放侧走业务拒绝档 rc 1）。
+# ============================================================================
+setup_bb
+out="$(relay constructor join 2>"$BB/i4a.err")"; rc=$?
+assert_eq "node 入口拒保留名 platform（bash 白名单放行的 constructor 在这层被拦）" "$rc" "2"
+assert_contains "拒因点名 JS 对象保留名" "$(cat "$BB/i4a.err")" "platform 用了 JS 对象保留名 [constructor]"
+assert_eq "stderr 恰好一行（不塌成多行、不带 V8 栈）" "$(wc -l < "$BB/i4a.err" | tr -d ' ')" "1"
+assert_eq "拒绝时 stdout 一个键都不出" "$out" ""
+assert_no_file "拒绝即零副作用：投影没被建出来" "$BB/relay.json"
+assert_eq "__proto__ 仍由 bash 白名单先拦（口径没被改动）" "$(relay __proto__ join 2>&1 >/dev/null | head -1)" "ERROR: token/platform 非法（空 / 以点开头 / __proto__）: [__proto__]"
+# 重放侧：写侧闸门管不住被人改写过的流痕，rebuild 必须失败而不是复原出少一个成员的条目
+setup_bb; relay claude join >/dev/null
+node -e '
+  const fs = require("fs");
+  const first = JSON.parse(fs.readFileSync(process.argv[1] + "/relay/report/log/000000001.json", "utf8"));
+  fs.writeFileSync(process.argv[1] + "/relay/report/log/000000002.json", JSON.stringify(
+    Object.assign({}, first, { seq: 2, actor: "__proto__", to: "__proto__", turn: "__proto__" }), null, 2) + "\n");
+' "$BB"
+printf '{"version":1,"relays":{},"tombstones":[]}\n' > "$BB/relay.json"
+out="$(relay claude rebuild 2>"$BB/i4b.err")"; rc=$?
+assert_eq "含保留名 actor 的日志拒绝复原（不再静默少一个成员）" "$rc" "1"
+assert_contains "吵的内容点名非法参与方名与条号" "$(cat "$BB/i4b.err")" "日志含非法参与方名 __proto__（#2）"
+assert_eq "重放侧 stderr 也只有一行" "$(wc -l < "$BB/i4b.err" | tr -d ' ')" "1"
+assert_not_contains "不再给出 REBUILT= 的假成功" "$out" "REBUILT="
+assert_not_contains "那个骗人的 PARTICIPANTS 计数一并没了" "$out" "PARTICIPANTS="
+assert_eq "拒绝即不写投影（relays 仍是空对象）" "$(_get relays)" "{}"
+setup_bb; relay claude join >/dev/null
+node -e '
+  const fs = require("fs");
+  const first = JSON.parse(fs.readFileSync(process.argv[1] + "/relay/report/log/000000001.json", "utf8"));
+  fs.writeFileSync(process.argv[1] + "/relay/report/log/000000002.json", JSON.stringify(
+    Object.assign({}, first, { seq: 2, actor: "claude", kind: "msg", to: "prototype", turn: "prototype",
+      from: "running", to_status: "handoff", round: 2, text: "交柄给保留名" }), null, 2) + "\n");
+' "$BB"
+printf '{"version":1,"relays":{},"tombstones":[]}\n' > "$BB/relay.json"
+out="$(relay claude rebuild 2>"$BB/i4c.err")"; rc=$?
+assert_eq "交柄目标是保留名同样拒绝复原（to 位也在闸门内）" "$rc" "1"
+assert_contains "报错指向那条 msg 痕的 to" "$(cat "$BB/i4c.err")" "日志含非法参与方名 prototype（#2）"
+assert_eq "ghost 登记路径也拿不到写权限（不产出带病投影）" "$out" ""
+# 容器换成无原型对象之后，正常参与方的登记/计数/角色/水位一个都不能变
+setup_bb; relay claude join >/dev/null; relay bob join >/dev/null
+printf '{"version":1,"relays":{},"tombstones":[]}\n' > "$BB/relay.json"
+assert_contains "无原型容器不影响重放计数" "$(relay claude rebuild)" "REBUILT=2 PARTICIPANTS=2"
+assert_eq "owner 仍是 owner" "$(_get relays.report.participants.claude.role)" "owner"
+assert_eq "peer 仍是 peer" "$(_get relays.report.participants.bob.role)" "peer"
+assert_contains "重建后对端照样读到判据行" "$(relay bob check)" "PENDING=0 REASON=no_new"
+
+# ============================================================================
 # 注入加固波 2 · P1-2：confirm_required 的 LAST= 是契约里唯一承载正文的键
 # 现场：最后一条流痕的正文里塞伪造判据行 + 制表符 + 双引号。口径：stdout 上"以 PENDING= 开头的行
 # 恰好零条"（确认行本身不是 PENDING 行），正文只能以字面 \n / \t / \" 的形态出现。

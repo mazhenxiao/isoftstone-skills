@@ -90,7 +90,7 @@
 | `.participants.<p>.joinedAt` / `.updatedAt` | string | `join` | 重复 join 只 bump `updatedAt`，不落痕、不重置 phase、不推水位 |
 | `tombstones[]` | array | `wipe` | `{ token, wipedAt, wipedBy, rounds, finalStatus }`，上限 20 条滚动淘汰；用来拦住迟到 `join` 复活已擦的任务（§九） |
 
-**入参名字的口径（token 与 platform 共用一套，第三方实现必须同锁）**：字符集白名单 `[A-Za-z0-9._-]`，不匹配一律拒绝，**口径以 `relay.sh` 的校验为准**；脏名有**两个退码档**，见本节末"两个退码档"。白名单之外还要单独排除会撞系统名的值：`.` 开头的名字（`relay/{token}/.lock`、`.waiter-<p>.pid` 就在同一层目录里）和 `__proto__`（会破坏投影里的对象键）。这段不是洁癖而是 §4.3 读侧模板成立的前提：**白名单字符集里没有空白，所以判据行保证"一行一键、键值内绝不含空白"**。判据行只有三类：① `check` 的那 10 个键（§5.1）；② 写侧 `ERR=` 拒绝行连同它附带的 `TURN=` / `STATUS=` / `ROUND=` / `PARTICIPANTS=`（§6.1）；③ waiter 摘要行里由 ① 折出来的 `REASON=` / `ROUND=`（§七；同一行的 `TOKEN=` / `PLATFORM=` 是调用方原样传进来的名字，`waiter.sh` 的入参校验比这份白名单松，实测 `PLATFORM=oc evil` 会带着空格出现在摘要里——按位置取键值而不是按空格切词）。这三类按第一个 `=` 切一次就能拿到完整值；**这条保证的范围就到这三类，不是"任何 `KEY=VALUE` 输出"**——两个有意例外见下。反过来，只要名字里允许出现空格、`[`、`$(`，`check` 那 10 个键就成了攻击者可控的自由文本，"键值 = 数字"这种假设会在算术上下文里被执行（实测见 §4.3 的算术展开注记）。同理，别把 token / platform 直接当文件名拼进 `{blackboard}/{token}/{platform}/` 而不先过这层校验。
+**入参名字的口径（token 与 platform 共用一套，第三方实现必须同锁）**：字符集白名单 `[A-Za-z0-9._-]`，不匹配一律拒绝，**口径以 `relay.sh` 的校验为准**；脏名有**两个退码档**，见本节末"两个退码档"。白名单之外还要单独排除会撞系统名的值：`.` 开头的名字（`relay/{token}/.lock`、`.waiter-<p>.pid` 就在同一层目录里）和 JS 对象保留名 `__proto__` / `constructor` / `prototype`（会破坏投影里的对象键，`relay.sh` 只拦 `__proto__`、另外两个由 `relay-core.cjs` 入口拦，见本节末第三条退码档）。这段不是洁癖而是 §4.3 读侧模板成立的前提：**白名单字符集里没有空白，所以判据行保证"一行一键、键值内绝不含空白"**。判据行只有三类：① `check` 的那 10 个键（§5.1）；② 写侧 `ERR=` 拒绝行连同它附带的 `TURN=` / `STATUS=` / `ROUND=` / `PARTICIPANTS=`（§6.1）；③ waiter 摘要行里由 ① 折出来的 `REASON=` / `ROUND=`（§七；同一行的 `TOKEN=` / `PLATFORM=` 是调用方原样传进来的名字，`waiter.sh` 的入参校验比这份白名单松，实测 `PLATFORM=oc evil` 会带着空格出现在摘要里——按位置取键值而不是按空格切词）。这三类按第一个 `=` 切一次就能拿到完整值；**这条保证的范围就到这三类，不是"任何 `KEY=VALUE` 输出"**——两个有意例外见下。反过来，只要名字里允许出现空格、`[`、`$(`，`check` 那 10 个键就成了攻击者可控的自由文本，"键值 = 数字"这种假设会在算术上下文里被执行（实测见 §4.3 的算术展开注记）。同理，别把 token / platform 直接当文件名拼进 `{blackboard}/{token}/{platform}/` 而不先过这层校验。
 
 **判据行之外的两个有意例外**（形状不同、读法也不同，别按"键值内无空白"去解析）：
 
@@ -107,6 +107,8 @@
   ```
   实测 `relay.sh "$BB" "bad token" claude join` → `rc=2` + 第一条文案，跑完 `find "$BB"` 仍是空的；三条都是 `rc=2` + stdout 0 字节 + 黑板零写入（另实测 `a=b` / `a*b` / `a[$(touch${IFS}PWN)]` 全部落第一条，哨兵零落地），`platform` 位同理，`/bin/bash` 3.2.57 与 bash 5.3.0 输出逐字一致。
 - **进单行契约的其他名字位**：`--to` / `--verifier`，以及从日志或投影里重放出来的参与方名，走 `relay-core.cjs` 的 `nm()`（`function nm`）→ **退码 1**（不是 2）+ stderr 一行 `ERROR: <槽位名> 含空白或 =（含 C0/DEL 控制字符同样拒绝），拒绝拼进单行 KEY=VALUE 契约（名字位请只用字母数字 . _ -；黑板里出现这种值说明是老数据或被改写的投影/流痕，请核对 relay/ 后跑 rebuild）: [<原值>]`，同样 stdout 空、日志与投影零写入（实测 `post --to "oc evil"` 前后 `log/` 条数与 `relay.json` 指纹都不变）。实测四种成因同一个形状，槽位名分别是 `--to`、`--verifier`、`TURN`（手工把投影 `turn` 改成 `oc evil` 后 `check`）、`TAIL_TO`（手工把 `log/000000002.json` 的 `to` 改成 `oc evil` 后 `check`）；**终审 I①（对裁决 C-3 的边界修正）**把 C0 与 DEL（`[\u0000-\u001f\u007f]`）也并进拒绝条件——此前 `TURN=a\u001b]0;pwn\u0007b` 这种"只脏在控制字符上"的值会原样爬上 `check` 的十键判据行（实测改前 stdout 一行里 ESC=1、BEL=1，`post --to bob` 的拒绝行走同一条通道同样带出），而这条通道**只过 `nm()`、不过 `oneLine()`**；改后同一现场 `check` 与 `post` 都是退码 1、stdout 零字节。`[<原值>]` 里的回显走 `safe()`：先按 §二 把 CR/LF/TAB 落成字面量 `\r`/`\n`/`\t`，再把其余 C0 与 DEL 落成 `\u00XX`，最后截 40 字符（改前是"CR/LF/TAB 折成 `\s`、其余控制字符裸着出来"）。实测 `--to` 传"oc + 真换行 + tab + evilvalue" → 实测回显 `…: [oc\nevil\tvalue]`；实测 `--to` 传 `a<ESC>b` → `[a\u001bb]`，既不伪判据也不送控制字符。仍然**不给** `[` / `$(` / 反引号 / `;` / `|` / `&` 加黑名单（维持 C-3 原裁决）：它们作为被引号包裹的数据惰性无害，加了会误杀真实任务名；被拒的是**终端**要消费的字符，终端不做引号语义。**这一档故意不是 2**：同一条通道要同时覆盖"调用方传了脏值"和"黑板里本来就是老数据 / 被改写的投影"，后者按 §6.1 的业务拒绝处置（交人核对、必要时 `rebuild`），不该被当成参数错误去改命令行。分诊口径：`rc=2` → 参数错，改参数重跑；`rc=1` 且 stderr 首词 `ERROR: … 含空白或 =` → 现场脏，停手交人（与 §5.3 那条"stderr 上的 `ERROR: …` 不等于退码 2"同理）。
+
+- **JS 对象保留名 `__proto__` / `constructor` / `prototype`（终审 I④）**：这三个名字要进 `relays.{token}.participants` 的**键位**，落在普通 `{}` 上会走 `Object.prototype` 的 setter——成员静默蒸发，`rebuild` 还回一个看着正常的 `PARTICIPANTS` 数字（修复前实测：三条日志 `claude / __proto__ / prototype` 重放出 `REBUILT=3 PARTICIPANTS=2`，`hasOwnProperty("__proto__")=false`）。现在两道一起收：① 参与方容器一律 `Object.create(null)`；② **写侧**在 `relay-core.cjs` 入口拒收（`platform` 位与两处 `--to` 位），走 `rc=2` + 单行 `ERROR: platform 用了 JS 对象保留名 [constructor]：它会和 Object.prototype 撞名，投影里静默丢成员或改写原型（平台名请只用字母数字 . _ -）`、stdout 零字节、`relay.json` 都不建出来；**重放侧**（`replayInto` 对日志里的 `actor` 与 `to`）走 `rc=1` + 单行 `ERROR: 日志含非法参与方名 __proto__（#2）：它是 JS 对象保留名，重放会静默丢成员或改写原型，拒绝复原该条目（请核对 relay/report/log 后重试）`，不给 `REBUILT=` 也不给 `PARTICIPANTS=`。写侧与重放侧共用同一份判定，所以正常写下的日志永远不会在 `rebuild` 时被这道闸拒掉——命中重放档就说明流痕被人改写过。注意 `__proto__` 在 `relay.sh` 那一层就先拦（上面第 ① 条文案），`constructor` / `prototype` 要走到 node 这层才被拒：第三方实现不能只抄 bash 的四种形状。
 
 参与者记录里**没有 waiter 进程号**（§五 修订）：唯一的 waiter 真相是 `relay/{token}/.waiter-<platform>.pid`，由 waiter 自己用 `trap EXIT` 维护。外平台实现者不要往投影里塞 pid。
 
@@ -229,13 +231,13 @@ PENDING=1 REASON=new_msg MAX_SEQ=4 MY_SEQ=2 TURN=oc STATUS=handoff TAIL_KIND=joi
   case "$my"  in ""|*[!0-9]*) my=0 ;; esac        # 形状闸门：非纯数字一律归零
   case "$max" in ""|*[!0-9]*) max=0 ;; esac
   n=$((10#$max - 10#$my))                         # 10# 前缀：绝不让 08/09 撞八进制
-  [ "$n" -gt 0 ] || { echo "无可读区间"; exit 0; } # 空窗口（含脏值算出的负数）到此为止：0 绝不能喂 log
-  bash "$R" "$BB" report oc log "$n"              # 走到这里 N 恒为正整数
+  [ "$n" -gt 0 ] || { echo "无可读区间"; exit 0; } # 空窗口（含脏值算出的负数）到此为止，不为一次无意义调用发命令
+  bash "$R" "$BB" report oc log "$n"              # 走到这里 N 恒为正整数（0 也合法，只是只会回头部行）
   # MY_SEQ=4 MAX_SEQ=5 现场（上面这段新代码实测）→ 流痕 report  共 5 条  显示 1 条 / 5 claude → oc | msg | msg-C
   # MY_SEQ=2 MAX_SEQ=2 现场（同一段实测）→ 无可读区间（一条 log 命令都没发）
   ```
 
-  为什么必须在进 `log` 之前退出：`log` 只接受**正整数**条数或 `--all`，`0` 是参数错误而不是空结果（实测 `relay.sh "$BB" lg oc log 0` → 退码 **2** + stdout 0 字节 + stderr `ERROR: log 条数需正整数（或 --all）: [0]`，`log abc` 同文案）。空窗口的正常形状是"本轮没有痕要读"，不是往输出里打一条像参数错的 `ERROR:`——那会让人（和照抄这段的脚本）把一次正常的无事可做读成调用失败。
+  这里提前退出是为了**少发一条命令**，不是为了绕开报错：终审 M① 之后 `log 0` 是合法调用（实测 `relay.sh "$BB" lg oc log 0` → 退码 **0** + stdout 只有头部行 `流痕 lg  共 0 条  显示 0 条`、stderr 0 字节），空窗口与"参数写错"两种现场从退码上就分得开；`log abc` / `log -1` 仍是退码 **2** + `ERROR: log 条数需非负整数（或 --all）: [...]`。改之前 `0` 落在退码 2 那一档，照抄上面这段的人算出 `n=0` 就会把一次正常的"本轮无事可读"读成调用失败。
 
   **这段的形状是安全边界，不是风格问题**（照抄旧写法 = 把执行权交给一条远端留言）。旧模板是
   `for kv in $out` + `bash … log $(( max - my ))`：未引号的 `$out` 先做词法切分，`my` 于是可能拿到
@@ -312,7 +314,7 @@ $ relay.sh "$BB" report claude log 3
 4 oc → claude | msg | 接口就绪
 ```
 
-`log` 的 `N` 是**条数**不是 seq：缺省 20 条、倒序，`log --all` 全给；传多个数字时**后一个覆盖前一个**（实测 `log 2 3` → `共 5 条  显示 3 条`），非法值 → `ERROR: log 条数需正整数（或 --all）: [abc]` + 退码 **2**（实测）。无条目时 `status` 单行 `自动任务 ghost  |  无条目（未发起或已 wipe）` + 退码 **0**（实测，读侧只降级）。★ 标当前持柄方。
+`log` 的 `N` 是**条数**不是 seq：缺省 20 条、倒序，`log --all` 全给；传多个数字时**后一个覆盖前一个**（实测 `log 2 3` → `共 5 条  显示 3 条`），非法值（`abc` / `-1`）→ `ERROR: log 条数需非负整数（或 --all）: [...]` + 退码 **2**（实测）；`0` 自终审 M① 起合法（退码 **0**，只出头部行）。无条目时 `status` 单行 `自动任务 ghost  |  无条目（未发起或已 wipe）` + 退码 **0**（实测，读侧只降级）。★ 标当前持柄方。
 
 ### 5.3 参数细节（外平台会踩的）
 
@@ -335,17 +337,17 @@ $ relay.sh "$BB" report claude log 3
 | 保护对象 | 同一个 token 的"写痕 + 改投影"整次调用 | `relay.json` 的**读→改→写回**整段（它是全局单文件，按 token 的锁防不住跨 token 的丢更新） |
 | 取锁点 | `needs_lock` 命中的 **10 个 verb**：`join / post / submit / ack / approve / reject / phase / stop / wipe / rebuild` | `readProjection()` 一处（函数首行 `acquireProjLock()`，源码注释标 `C1-SEAM`），调用者正是上面那 10 个 verb 的 9 个 handler |
 | 不取锁 | `check / status / log`（纯只读，不建目录、不写盘） | 同左：读侧走 `readProjectionForRead()`，**两把锁都不碰**，所以 waiter 的轮询不会被写者排队拖住 |
-| 自旋 | 最多 `200` 次，每次 `sleep 0.1s`（`LOCK_RETRIES=200` / `LOCK_RETRY_SEC=0.1`）——**名义 20s 只是 sleep 下限**：每轮还要跑 `date`、`_dir_mtime` 的 `stat`、`_lock_owner_state` 的 `cat`/`ps`，实测白等 **28s（bash 3.2.57）/ 29s（bash 5.3.0）**，合并复审在另一台机器上测到 **41s**，量级按 **30–40s** 估 | 有界等待 `15000ms`（`PROJ_LOCK_WAIT_MS`）；前 50 轮每轮 `20ms`，之后退避到 `100ms` |
-| 陈旧抢占 | **两个条件都要满足**：锁目录 mtime 距今 **≥ 10s**（`LOCK_STALE_SEC=10`）**且** `_lock_owner_state` 探到 `.lock/owner` 里的进程**已死**（`dead`）→ 才 `rm -rf -- "$LOCK_DIR"` 后重试。owner 是活着的别人（`alive`）、或文件缺失/非数字（`unknown`）→ **不抢占**，继续自旋。`stat -f %m` 失败退 `stat -c %Y`，都拿不到则 mtime 视为 0（不抢占）。实测两条（双引擎同果）：owner 写一个**已退出**的 pid + mtime 拨到过去 → **0s** 抢到并 `JOINED=…` 退码 0；owner 写一个**活着**的 pid + 同样陈旧的 mtime → 一路自旋到超时（见上一行） | 两个条件**任一**：`.lock/pid` 里的进程已死（`kill(pid,0)` 抛非 EPERM；EPERM = 进程在但不属于本用户），或锁目录 mtime 距今 **≥ 10000ms**——**mtime 那一档不看进程是否活着**。实测：持有方活着且不再刷新 mtime → **10s** 后锁被抢占、调用直接成功（退码 0）；只有持有方持续刷新 mtime（实测用 0.5s 一次 `touch` 循环）才走到下面那条 15s 超时出口。**这是当前实现的实测形状，不是"活着也不许抢"的设计承诺**：两把锁的抢占条件并不对称（bash 侧多要求 owner 已死），后果见本表末的"两条实测推论" |
+| 自旋 | 最多 `200` 次，每次 `sleep 0.1s`（`LOCK_RETRIES=200` / `LOCK_RETRY_SEC=0.1`）——**名义 20s 只是 sleep 下限**：每轮还要跑 `date`、`_dir_mtime` 的 `stat`、`_lock_owner_state` 的 `cat`/`ps`，所以白等时长**与引擎无关，取决于持有者状态与持锁时长**，实测量级按 **20–41s** 估（多次复跑落在 28s / 29s / 41s，差异来自机器负载与 `ps` 快慢，不是 bash 版本） | 有界等待 `15000ms`（`PROJ_LOCK_WAIT_MS`）；前 50 轮每轮 `20ms`，之后退避到 `100ms` |
+| 陈旧抢占 | **两个条件都要满足**：锁目录 mtime 距今 **≥ 10s**（`LOCK_STALE_SEC=10`）**且** `_lock_owner_state` 探到 `.lock/owner` 里的进程**已死**（`dead`）→ 才 `rm -rf -- "$LOCK_DIR"` 后重试。owner 是活着的别人（`alive`）、或文件缺失/非数字（`unknown`）→ **不抢占**，继续自旋。`stat -f %m` 失败退 `stat -c %Y`，都拿不到则 mtime 视为 0（不抢占）。实测两条（双引擎同果）：owner 写一个**已退出**的 pid + mtime 拨到过去 → **0s** 抢到并 `JOINED=…` 退码 0；owner 写一个**活着**的 pid + 同样陈旧的 mtime → 一路自旋到超时（见上一行） | **与左列同构（终审 I③ 统一后的规则）**：`.lock/pid` 里的进程**已死**（`kill(pid,0)` 抛非 EPERM；EPERM = 进程在但不属于本用户）→ 抢占；pid **读不出来**（缺失/非数字，例如刚 `mkdir` 完还没写 pid、或锁被手工损坏）时才退到 mtime 兜底档（距今 **≥ 10000ms** → 抢占）。**主人活着就绝不抢，mtime 再旧也不抢** —— 旧实现里 mtime 那一档不看进程死活，一个"活着但慢"的持有者会在 10s 被偷，双方各做一次 read-modify-write 后把对方的条目静默盖掉。持锁方在每次实质进展（写投影前）用 `utimesSync` 刷新锁目录 mtime 当心跳。实测三条（双引擎同果）：主人是活的 `sleep` + mtime 拨到 2020 → 竞争者一路等到 **15s** 以退码 1 失败（**不再退码 0**）；主人 pid 已回收 → **0s** 接管并 `ACKED=` 退码 0；只建目录不写 pid + mtime 拨到 2020 → **1s 内**按兜底档接管 |
 | 锁身份标记 | `.lock/owner` = 持锁 shell 的 `$$` | `.lock/pid` = 持锁 node 的 `process.pid` |
 | 释放 | `trap EXIT/INT/TERM` → `release_lock`，且**只删自己那一把**（`owner` 为空或等于 `$$` 才 `rm -rf`；被抢占后 owner 已是别人，不碰）；INT/TERM 放锁后显式 `exit 130/143` | `process.on("exit")` + `SIGINT`→`exit 130` + `SIGTERM`→`exit 143` 都调 `releaseProjLock`；同样只删自己的（`pid` 读不出来时按"自己的"处理，避免一次写失败把锁挂满 10s） |
-| 超时出口 | stderr `ERROR: 获取 relay 锁超时（对端进程可能卡死）: relay/{token}/.lock` + **退码 1**，stdout 0 字节（实测：活着不释放的持有者下 28s / 29s 复现，双引擎各一次；复审另一次 41s） | stderr `ERROR: 等待全局投影锁超时（15s，持锁进程可能卡死）: relay/.lock（当前主人 pid=<n>）` + **退码 1**，stdout 0 字节、**没有 `ERR=` 码**（实测 15s 复现，复审另一次 16s；**可达前提是持有方持续刷新 mtime**，见上一行） |
+| 超时出口 | stderr `ERROR: 获取 relay 锁超时（对端进程可能卡死）: relay/{token}/.lock` + **退码 1**，stdout 0 字节（实测：活着不释放的持有者下 28s / 29s 复现，双引擎各一次；复审另一次 41s） | stderr `ERROR: 等待全局投影锁超时（15s，持锁进程可能卡死）: relay/.lock（当前主人 pid=<n>）` + **退码 1**，stdout 0 字节、**没有 `ERR=` 码**（终审 I③ 之后这条在**最典型的卡死场景**下就可达：持有方进程活着但不再前进 → 实测 15s 命中、退码 1） |
 
 **两条实测推论**（把上面两行连起来读，别只读一半）：
 
-1. **token 锁不是"最多等 20s"**：一个**活着但不再前进**的写者能让同 token 的竞争者白等 30–40s 才拿到退码 1（`_lock_owner_state` 探到 `alive` 就不抢占）。所以 §十一 第 5 步 / §6.1 `lock_taken` 那类"锁被别人拿着"的现场，等待时间按这个量级估，不要按 20s。
-2. **全局锁那条 15s 超时出口在最典型的卡死场景下不可达**：持有方进程还活着、但已经不再刷新 `relay/.lock` 的 mtime 时，10s 陈旧抢占先命中，调用方**直接成功**（实测 10s + 退码 0），走不到"等待全局投影锁超时"。真要在文档里复现这条出口，得让持有方持续刷新 mtime（实测 `touch` 循环）。
-> 这两条是**对当前实现行为的实测描述**，不是"设计如此"的背书：两把锁的抢占条件本来就不对称（bash 侧多要求 owner 已死、node 侧不看 liveness），本文把它们如实记下来，代码侧是否要统一由评审裁定（见全支评审台账）。第三方实现时若照抄，请连同这两条一起抄，别只抄"10s 自动抢占"那半句。
+1. **token 锁不是"最多等 20s"**：一个**活着但不再前进**的写者能让同 token 的竞争者白等 20–41s 才拿到退码 1（`_lock_owner_state` 探到 `alive` 就不抢占）。所以 §十一 第 5 步 / §6.1 `lock_taken` 那类"锁被别人拿着"的现场，等待时间按这个量级估，不要按 20s。
+2. **全局锁同样"宁可失败也不偷活人的锁"**：一个 stalled 的活持有者会把同黑板的**写类动词**阻塞满 `PROJ_LOCK_WAIT_MS=15s`，然后以退码 1 大声失败（不是退码 0 的"成功但丢痕"）。这是终审 I③ 有意选定的代价——静默丢一条接力痕迹比一次可重试的失败更难查。只读动词（`check / status / log`）不取锁，waiter 的轮询不受影响（`guard.test.sh` 有"别人持锁时 check 照常出判据"的钉子）。
+> 上面两行是**对当前实现行为的实测描述**。两把锁的接管规则在终审 I③ 之后已经同构（都要求"主人确认已死"，mtime 只在判不出主人时兜底），第三方实现时若要照抄，请连同"活着就不许抢、代价是等满超时"这一取向一起抄，别只抄"10s 自动抢占"那半句。
 
 配套的两条断言也要照抄：`appendLog()` 开头检查 `relay/{token}/.lock` 是否存在，不在就 `ERROR: 内部错误：未持锁即写流痕（该动词未登记进 needs_lock？）` + 退码 1（新加写动词却漏登记 `needs_lock` 时响亮失败，而不是静默无锁写）；`wipe` 删目录前核对 `.lock/owner`，主人是活着的别人就停在删目录之前，回 `ERR=lock_taken`（§6.1）。
 
