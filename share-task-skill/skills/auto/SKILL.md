@@ -85,7 +85,7 @@ CLI 是位置参数（`relay.sh <blackboard> <token> <platform> <verb> [args]`�
 
 动词共 13 个：`join / post / submit / check / ack / approve / reject / phase / stop / wipe / rebuild / status / log`。未知子命令退码 2（实测：`ERROR: 未知子命令: [frobnicate]（当前支持: …）`）。
 
-`submit` 是 `post --submit` 的别名，**收件人恒为 verifier**：给它 `--to` 只会 WARN 后忽略（实测 `WARN: --submit 的收件人恒为 verifier(claude)，本次忽略 --to=bob`）。verifier 已持柄时再 submit 会被拒（`ERR=verifying_use_reject`）——那时该 `--approve`/`--reject`，不是再交一次柄。
+`submit` 是 `post --submit` 的别名，**收件人恒为 verifier**：给它 `--to` 只会 WARN 后忽略（实测 `WARN=submit_verifier_only --submit 的收件人恒为 verifier(claude)，本次忽略 --to=bob`）。verifier 已持柄时再 submit 会被拒（`ERR=verifying_use_reject`）——那时该 `--approve`/`--reject`，不是再交一次柄。
 
 正文本身以 `--` 开头时写成 `post -- "<正文>"`（实测可行）。注意此时**不能再带 `--to`**：`post -- "正文" --to oc` 退码 2（`多余参数: --to`），所以既要字面 `--` 开头又要显式收件人时，请改写正文措辞（两方场景本就可省 `--to`）。
 
@@ -132,7 +132,7 @@ rebuild REBUILT=3 PARTICIPANTS=2 TURN=oc STATUS=handoff ROUND=1 OWNER=claude VER
    幂等；已存在条目上重复 join 只登记自己，**不夺柄**。
 3. `--verifier` / `--max-rounds` 只在"首次建条目"那次 join 生效。后入者带这两个参数会被忽略并打一行 WARN（实测）：
    ```
-   WARN: 条目已存在，--verifier / --max-rounds 只在发起时生效，本次忽略
+   WARN=join_flags_ignored 条目已存在，--verifier / --max-rounds 只在发起时生效，本次忽略
    JOINED=oc SEQ=2 PARTICIPANTS=2 TURN=claude STATUS=running
    ```
    要改轮次上限没有运行期出口——`--wipe` 收尾后重新发起。
@@ -249,8 +249,8 @@ RELAY_EXIT=4 TOKEN=cf PLATFORM=claude REASON=check_unavailable ROUND=0/12 # 探�
 | `not_terminal` | `wipe` 时 status 还是 `idle/running/handoff/verifying` | 不许擦进行中的活（`--force` **越不过**这道闸）。先把接力推到 `approved`/`blocked` |
 | `confirm_required` | `blocked` 上 `wipe` 没带 `--force`（同行回显 `ROUNDS=` / `STATUS=blocked` / `LAST="<最后流痕正文>"`） | 把这一行的现场原样复述给用户（轮次 + 最后一条流痕），**得到确认后**再执行 `wipe --force`；未经确认不得自行补 `--force` |
 | `no_log` | `rebuild` 时 `relay/{token}/log/` 不存在或一条痕都没有 | 没有真相可复原，**绝不建空条目**。改走 `auto {token}.{platform}` 显式重开或交人 |
-| `rebuild_damaged` | `rebuild` 时**首条流痕** `relay/{token}/log/000000001.json` 读不出，或读得出但不含条目事实（`actor`/`maxRounds`）——条目事实只有它带。脚本拒绝凭空兜底：兜默认会把 owner/verifier 判给**此刻跑 rebuild 的这个平台**、把 `maxRounds` 抬回默认 12 = **闸 3 就此失效（等于允许死循环）** | 人工核对日志后**显式补齐**再跑：`rebuild --owner <发起方> --max-rounds <n>`（`--verifier` 缺省 = owner）。两个都得给：实测只给 `--owner` 仍然同一拒绝。无参数实测 → stderr `rebuild 拒绝：首条流痕 relay/dm/log/000000001.json 读不出（或不含条目事实），而条目事实只有它带。凭空兜底会把 owner/verifier 判给此刻跑 rebuild 的平台、把 maxRounds 抬回默认 12（闸 3 就此失效 = 允许死循环），所以不猜。请核对日志后显式补齐：rebuild --owner --max-rounds（--verifier 缺省 = owner）` + 首行 `ERR=rebuild_damaged` + 退码 1、零写入。补齐后实测成功：`WARN=rebuild_facts_from_args 条目事实来自命令行人工输入（日志首条读不出）：owner=claude verifier= maxRounds=4` + `WARN=rebuild_unreadable #1 读不出（JSON 坏了/文件被删），按一次交柄保守计轮（round +1），其余照常复原` + `REBUILT=3 PARTICIPANTS=2 TURN=oc STATUS=handoff ROUND=2 OWNER=claude VERIFIER=claude MAX_ROUNDS=4`（退码 0；**首条读不出会保守多计一轮**，闸 3 宁可提前撞上限）。带未知 flag 是参数错误、退码 2：`ERROR: rebuild 不接受参数: --force（可选 --owner <p> / --verifier <p> / --max-rounds <n>，仅在首条流痕读不出时用来补齐条目事实）` |
-| `resurrect_denied` | **两个语境**：① `join` 命中 tombstone——该 token 已被 wipe（实测附一行 `WARN: token pp 已于 2026-12-04T14:26:27+0800 被 claude wipe，请换新 token，或人工从 relay.json 的 tombstones 里删掉这条`）；② `rebuild` 命中"投影里已无条目、有案底，但 `relay/{token}/log/` 还在"——那是 **wipe 写完投影、还没删掉目录**的崩溃残骸（实测 `relay.sh "$BB" rep bob rebuild` → stderr `rebuild 拒绝：relay.json 里已有 token rep 于 2026-12-04T14:21:18+0800 被 claude wipe 的案底，而 relay/rep/log 还在 —— 这是 wipe 没收尾干净的残骸。请跑 <platform> wipe 把它擦掉（要重开这个活就换新 token，或人工删掉 relay.json 里那条 tombstone）` + 首行 `ERR=resurrect_denied` + 退码 1） | **`rebuild` 不会复活已结束的活**，拿到它不是"换个姿势再试"的信号。语境①：**换新 token 重开**；确实要复用旧 token 必须由人手工删掉 `relay.json` 里那条 tombstone。语境②：正确动作是**继续擦**而不是复原——跑一次 `wipe` 走 §6.3 的残留清理（实测 `WIPED=rep DELETED=relay/rep/.lock relay/rep/log NOTE=residue_cleaned`，退码 0）；复原回去的话下一次 `post` 就让结案的活重新跑起来，tombstone 白写 |
+| `rebuild_damaged` | `rebuild` 时**首条流痕** `relay/{token}/log/000000001.json` 读不出，或读得出但不含条目事实（`actor`/`maxRounds`）——条目事实只有它带。脚本拒绝凭空兜底：兜默认会把 owner/verifier 判给**此刻跑 rebuild 的这个平台**、把 `maxRounds` 抬回默认 12 = **闸 3 就此失效（等于允许死循环）** | 人工核对日志后**显式补齐**再跑：`rebuild --owner <发起方> --max-rounds <n>`（`--verifier` 缺省 = owner）。两个都得给：实测只给 `--owner` 仍然同一拒绝。无参数实测 → stderr `ERROR: rebuild 拒绝：首条流痕 relay/dm/log/000000001.json 读不出（或不含条目事实），而条目事实只有它带。凭空兜底会把 owner/verifier 判给此刻跑 rebuild 的平台、把 maxRounds 抬回默认 12（闸 3 就此失效 = 允许死循环），所以不猜。请核对日志后显式补齐：rebuild --owner --max-rounds（--verifier 缺省 = owner）` + 首行 `ERR=rebuild_damaged` + 退码 1、零写入。补齐后实测成功：`WARN=rebuild_facts_from_args 条目事实来自命令行人工输入（日志首条读不出）：owner=claude verifier= maxRounds=4` + `WARN=rebuild_unreadable #1 读不出（JSON 坏了/文件被删），按一次交柄保守计轮（round +1），其余照常复原` + `REBUILT=3 PARTICIPANTS=2 TURN=oc STATUS=handoff ROUND=2 OWNER=claude VERIFIER=claude MAX_ROUNDS=4`（退码 0；**首条读不出会保守多计一轮**，闸 3 宁可提前撞上限）。带未知 flag 是参数错误、退码 2：`ERROR: rebuild 不接受参数: --force（可选 --owner <p> / --verifier <p> / --max-rounds <n>，仅在首条流痕读不出时用来补齐条目事实）` |
+| `resurrect_denied` | **两个语境**：① `join` 命中 tombstone——该 token 已被 wipe（实测附一行 `WARN=resurrect_denied token pp 已于 2026-12-04T14:26:27+0800 被 claude wipe，请换新 token，或人工从 relay.json 的 tombstones 里删掉这条`）；② `rebuild` 命中"投影里已无条目、有案底，但 `relay/{token}/log/` 还在"——那是 **wipe 写完投影、还没删掉目录**的崩溃残骸（实测 `relay.sh "$BB" rep bob rebuild` → stderr `ERROR: rebuild 拒绝：relay.json 里已有 token rep 于 2026-12-04T14:21:18+0800 被 claude wipe 的案底，而 relay/rep/log 还在 —— 这是 wipe 没收尾干净的残骸。请跑 <platform> wipe 把它擦掉（要重开这个活就换新 token，或人工删掉 relay.json 里那条 tombstone）` + 首行 `ERR=resurrect_denied` + 退码 1） | **`rebuild` 不会复活已结束的活**，拿到它不是"换个姿势再试"的信号。语境①：**换新 token 重开**；确实要复用旧 token 必须由人手工删掉 `relay.json` 里那条 tombstone。语境②：正确动作是**继续擦**而不是复原——跑一次 `wipe` 走 §6.3 的残留清理（实测 `WIPED=rep DELETED=relay/rep/.lock relay/rep/log NOTE=residue_cleaned`，退码 0）；复原回去的话下一次 `post` 就让结案的活重新跑起来，tombstone 白写 |
 | `reserved_token` | `wipe --all` 的删侧围栏命中：token 撞上黑板根保留名（`relay`/`relay.json`/`index.json`/`topics`/任意 `.json` 结尾）、或摘要区不是目录、或路径解析后不在黑板根内。拒绝排在读投影**之前** → 退码 1 且连条目都没摘（真零写）。同一个名单也在 `join` 入口生效，那次是**退码 2 + stderr 一行 `ERROR: token 与黑板根保留名冲突: [<token>]` + 一个文件都不建**（实测：`join` 用 `index.json` 当 token 拿到的就是这个，随后 `relay/` 与 `relay.json` 都不存在） | 说明这个 token 名被黑板自身占用了：**换名字重开**，不要试图绕开围栏、更不要手工把条目塞回 `relay.json`；确认要清那块路径由人核对后自己删 |
 
 参数/环境错误（不是守卫拒绝）走 **stderr `ERROR: …` + 退出码 2**，且一个文件都不写：blackboard 为空或不存在、token/platform **不匹配白名单 `[A-Za-z0-9._-]`**（口径与 §1.4 前提一、`references/relay-protocol.md` §二 同一句话：白名单之外一律退码 2；旧口径那四种形状——空 / 以点开头 / `__proto__` / 含 `/`——都只是它的子集，实测三条同退码的文案分别是 `ERROR: token/platform 非法（空 / 以点开头 / __proto__）: []`、`ERROR: token/platform 不能含路径分隔符: [a/b]`、`ERROR: token/platform 非法（只允许字母数字 . _ -）: [bad token]`，含空白与 `=`、`*`、`[$(…)]` 的名字落第三条）、未知子命令、verb 参数个数不对、`relay-core.cjs` 缺失（退码 1）。
@@ -291,7 +291,7 @@ RELAY_EXIT=4 TOKEN=cf PLATFORM=claude REASON=check_unavailable ROUND=0/12 # 探�
 
 "只有 owner 动手"**一半是脚本守卫、一半仍是模板纪律**（评审轮 2 按 d805b54 的身份闸门校准）：
 
-- **非参与方——脚本层已守**，`--force` 也拿不到擦除。实测在 `approved` 条目上用一个从没 join 过的平台执行 `relay.sh "$BB" t2 bob wipe --force` → stderr `wipe 拒绝：平台 bob 既不是 token t2 的 owner/verifier，也不在参与表里（owner=claude verifier=claude 参与方=claude,oc）。擦黑板请由参与方动手`，stdout 首行 `ERR=no_such_participant:bob TURN=claude STATUS=approved ROUND=2 PARTICIPANTS=2` + 退码 1，**零写入**（`relay.json` md5 前后相同、`log/` 仍 5 条、条目仍在）。首轮文档写的"照样成功、没有任何东西会替你挡住"已经作废。
+- **非参与方——脚本层已守**，`--force` 也拿不到擦除。实测在 `approved` 条目上用一个从没 join 过的平台执行 `relay.sh "$BB" t2 bob wipe --force` → stderr `ERROR: wipe 拒绝：平台 bob 既不是 token t2 的 owner/verifier，也不在参与表里（owner=claude verifier=claude 参与方=claude,oc）。擦黑板请由参与方动手`，stdout 首行 `ERR=no_such_participant:bob TURN=claude STATUS=approved ROUND=2 PARTICIPANTS=2` + 退码 1，**零写入**（`relay.json` md5 前后相同、`log/` 仍 5 条、条目仍在）。首轮文档写的"照样成功、没有任何东西会替你挡住"已经作废。
 - **参与方之间——没有守卫**，纪律照旧。实测同一 `approved` 条目上，一个只是 peer、既不是 owner 也不是 verifier 的平台跑 `relay.sh "$BB" pd oc wipe` → `WIPED=pd DELETED=relay.json#relays.pd relay/pd/.lock relay/pd/log` + 退码 0，tombstone 里 `wipedBy` 记成 `oc`。也就是说：**擦得动人的人，仍然只有"该不该擦"这一条自律**。非 owner 的参与方不许自己补这一刀——写错一次就把别人的收尾现场连根删掉，而且案底上会留下你的名字。
 
 wipe 实测输出（删了什么必须看得见）：
@@ -367,7 +367,7 @@ bash {plugin-dir}/scripts/relay.sh "$BB" report claude wipe --force
 $ relay.sh "$BB" report claude join
 JOINED=claude SEQ=1 PARTICIPANTS=1 TURN=claude STATUS=running
 $ relay.sh "$BB" report oc join --verifier claude --max-rounds 4
-WARN: 条目已存在，--verifier / --max-rounds 只在发起时生效，本次忽略
+WARN=join_flags_ignored 条目已存在，--verifier / --max-rounds 只在发起时生效，本次忽略
 JOINED=oc SEQ=2 PARTICIPANTS=2 TURN=claude STATUS=running
 $ relay.sh "$BB" report claude post "前端已改，需 GET /api/list?kw= 支持前缀匹配，返回 items[]"
 POSTED=3 TURN=oc ROUND=1 STATUS=handoff

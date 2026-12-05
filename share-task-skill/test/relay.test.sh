@@ -131,7 +131,9 @@ assert_contains "终态拒绝优先于持柄校验" "$(relay claude post "复活
 assert_eq "terminal 零流痕" "$(_log_count)" "3"
 _set_status running
 out="$(relay oc post "接口就绪" --submit --to qoder 2>"$BB/warn.err")"
-assert_contains "submit 带 --to 只 WARN" "$(cat "$BB/warn.err")" "WARN: --submit 的收件人恒为 verifier(claude)"
+# 终审 C② 改前这里是冒号式裸行 `WARN: --submit 的收件人恒为 …`（不带码位、不可被前缀解析器认领）。
+# 新形状必须是 `WARN=<码> `，正文一字未动 —— 钉子钉的是旧前缀，不是旧行为。
+assert_contains "submit 带 --to 只 WARN" "$(cat "$BB/warn.err")" "WARN=submit_verifier_only --submit 的收件人恒为 verifier(claude)"
 assert_contains "submit 带 --to 仍交给 verifier" "$out" "TURN=claude"
 assert_contains "submit 带 --to 仍进 verifying" "$out" "STATUS=verifying"
 assert_eq "submit 带 --to 不多产流痕" "$(_log_count)" "4"

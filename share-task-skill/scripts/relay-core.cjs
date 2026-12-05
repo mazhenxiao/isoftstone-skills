@@ -35,7 +35,7 @@ const at = argv[4];
 const rest = argv.slice(5);
 
 function die(msg, code) {
-  process.stderr.write("ERROR: " + msg + "\n");
+  werr("ERROR: " + msg + "\n");
   process.exit(code);
 }
 
@@ -64,17 +64,59 @@ function oneLine(value) {
     .replace(/"/g, '\\"');
 }
 
+// safe(<外部值>)：终审 C② 的写侧收口。oneLine() 已经把 \n / \r / \t 落成字面量、把 C0 兜成
+// \u00XX，但它按 §二:97 的既定契约**故意保留空格与 0x7F（DEL）**——对 LAST= 这种"给人读的引文
+// 窗口"这是对的，对 stderr 诊断行不够：DEL 会让某些终端吃掉后续字符。safe() = oneLine() 之后再
+// 逃 [\u0000-\u001f\u007f]，用于"黑板里取出来的任何原文"（投影字段、tombstone 字段、日志里的名字、
+// 底层错误消息里的路径）。判据见 guard.test.sh 的 C② 块：带 ESC + 真换行的 wipedBy 改前能把
+// stderr 撑成 2 行并伪造出一条 `WARN=fake_peer ERROR=…`，改后 stderr 恰 1 行且以 WARN=/ERROR: 开头。
+function safe(value) {
+  return oneLine(value).replace(/[\u0000-\u001f\u007f]/g, function (c) {
+    return "\\u00" + ("0" + c.charCodeAt(0).toString(16)).slice(-2);
+  });
+}
+
+// werr(<整行>)：**本文件唯一的 stderr 出口**。终审 C② 的另一半——"照 WARN=/ERROR: 前缀解析
+// stderr"的接入方（宿主 AI / 第三方脚本）必须能信任这个通道只承载自家诊断。它不新增折行规则
+// （外部值已在各处过 safe()），只做**漏网兜底**：任何残留的 C0/DEL 都转成 \u00XX，因此黑板原文
+// 无论来自哪个没被点名的插值（e.message、ps 输出、日志里的名字）都无法在 stderr 上凭空多出一行。
+// 只兜控制字符、不动引号与反斜杠：stderr 不是 KEY=VALUE 通道，转义 " 只会让人读不懂。
+// 行尾那个真换行是**调用方给的结束符**，不属于"外部原文"：先摘掉再折叠、写完再补回去。
+// 否则整条诊断只剩一个字面量 \n、stderr 上永远没有真换行（`wc -l` 恒为 0、`grep -c ''` 恒为 1，
+// "恰 N 行"的钉子会全部假绿），而且多条诊断会黏在同一行上被前缀解析器吃掉后面那条。
+function oneErr(value) {
+  return String(value == null ? "" : value)
+    .replace(/\n/g, "\\n")
+    .replace(/\r/g, "\\r")
+    .replace(/[\u0000-\u001f\u007f]/g, function (c) {
+      return "\\u00" + ("0" + c.charCodeAt(0).toString(16)).slice(-2);
+    });
+}
+function werr(line) {
+  var s = line == null ? "" : String(line);
+  var tail = "";
+  while (/[\r\n]+$/.test(s)) { tail = "\n"; s = s.replace(/[\r\n]+$/, ""); }
+  process.stderr.write(oneErr(s) + tail);
+}
+
 // nm(<键名>, <名字位>)：纵深断言。relay.sh 的 token/platform 白名单（P1-1）只管**入口**，
 // 黑板里还躺着白名单落地之前写下的老数据、以及手工损坏/越权改写的投影与流痕。所以拼行前对
 // turn / owner / verifier / to / status / kind 这些名字位再判一次：一旦含空白或 =，走既有 die
 // 响亮报错（码 1、stdout 一个键都不出），绝不静默把会被下游切错的那行打出去。
+// 终审 I①（对既有裁决 C-3 的边界修正）：拒绝条件再加 C0 与 DEL（[\u0000-\u001f\u007f]）。
+// 根因是这条通道**只过 nm、不过 oneLine**：`check` 的 10 键判据行与 `rejectWith` 的 ERR= 行都
+// 直接拼 nm() 的返回值，于是投影 `turn="a\u001b]0;pwn\u0007b"` 能把裸 ESC/BEL 原样带上 stdout
+// （实测改前：`TURN=a^[]0;pwn^Gb`，判据行是"宿主 AI 唯一被要求逐字信任"的机器通道）。
+// 仍然**不给** `[` / `$(` / 反引号 / `;` / `|` / `&` 加黑名单（维持 C-3 原裁决）：它们作为被引号
+// 包裹的数据惰性无害，加了会误杀真实任务名；而 C0/DEL 的消费者是**终端**，终端不做引号语义。
+// 消息里的脏值仍走 safe() 折叠（终审 C②：拒绝消息本身也不许把控制字符送上终端）。
 // 返回原值（可为空串）：TAIL_* 的空串与 "-"（无持柄方）都是既有契约取值，nm 不做兜底替换。
 function nm(slot, value) {
   const v = value == null ? "" : String(value);
-  if (/[ \t\r\n\f\v=]/.test(v)) {
-    die(slot + " 含空白或 =，拒绝拼进单行 KEY=VALUE 契约（名字位请只用字母数字 . _ -；" +
+  if (/[ \t\r\n\f\v=]/.test(v) || /[\u0000-\u001f\u007f]/.test(v)) {
+    die(slot + " 含空白或 =（含 C0/DEL 控制字符同样拒绝），拒绝拼进单行 KEY=VALUE 契约（名字位请只用字母数字 . _ -；" +
       "黑板里出现这种值说明是老数据或被改写的投影/流痕，请核对 relay/ 后跑 rebuild）: [" +
-      v.replace(/[\r\n\t]+/g, "\\s").slice(0, 40) + "]", 1);
+      safe(v).slice(0, 40) + "]", 1);
   }
   return v;
 }
@@ -301,19 +343,19 @@ function readProjectionForRead() {
     raw = fs.readFileSync(projectionFile, "utf8");
   } catch (e) {
     if (e.code === "ENOENT") return { proj: emptyProjection(), degraded: false };
-    process.stderr.write("WARN=projection_unreadable 读取 relay.json 失败，check 按缺失降级（不重建投影）: " + e.message + "\n");
+    werr("WARN=projection_unreadable 读取 relay.json 失败，check 按缺失降级（不重建投影）: " + safe(e.message) + "\n");
     return { proj: null, degraded: true };
   }
   let proj;
   try {
     proj = JSON.parse(raw);
   } catch (e) {
-    process.stderr.write("WARN=projection_unreadable relay.json 已损坏，check 按缺失降级（复原请跑 rebuild）: " + e.message + "\n");
+    werr("WARN=projection_unreadable relay.json 已损坏，check 按缺失降级（复原请跑 rebuild）: " + safe(e.message) + "\n");
     return { proj: null, degraded: true };
   }
   if (!proj || typeof proj !== "object" || Array.isArray(proj) ||
       !proj.relays || typeof proj.relays !== "object" || Array.isArray(proj.relays)) {
-    process.stderr.write("WARN=projection_unreadable relay.json 形状不对，check 按缺失降级（复原请跑 rebuild）\n");
+    werr("WARN=projection_unreadable relay.json 形状不对，check 按缺失降级（复原请跑 rebuild）\n");
     return { proj: null, degraded: true };
   }
   return { proj: proj, degraded: false };
@@ -454,14 +496,14 @@ function killWaiter(pidFile, via) {
   if (pid <= 0 || pid === process.pid) { unlink(); return "gone"; } // 脏文件/自指：不是要杀的进程
   const kind = classifyProc(pid);
   if (kind === null) {
-    process.stderr.write("WARN=" + via + "_no_ps 找不到 ps，无法核对 waiter pid=" + pid + " 命令行，放弃杀进程（请人工核对该进程）\n");
+    werr("WARN=" + via + "_no_ps 找不到 ps，无法核对 waiter pid=" + pid + " 命令行，放弃杀进程（请人工核对该进程）\n");
     return "skip";
   }
   if (kind === "dead") { unlink(); return "gone"; }
   if (kind === "stranger") {
     // 文件里的 pid 不属于"本黑板 + 本 token"的 waiter：要么我们的 waiter 早死了（pid 被回收给
     // 别人的进程），要么这文件是手工/串号写歪的。两种都不能杀，但一定要吵出来。
-    process.stderr.write("WARN=skip_kill pid=" + pid + " 不是本 token 的 waiter（命令行里找不到 waiter.sh + 黑板 + token=" +
+    werr("WARN=skip_kill pid=" + pid + " 不是本 token 的 waiter（命令行里找不到 waiter.sh + 黑板 + token=" +
       token + " 三要素，可能已 pid 回收），未杀进程、已清 pid 文件\n");
     unlink();
     return "skip";
@@ -473,7 +515,7 @@ function killWaiter(pidFile, via) {
     if (e.code === "ESRCH") { unlink(); return "gone"; } // 探活与 kill 之间它自己退了
     // EPERM：pid 属于别的用户（多机共用账号才会遇到）。它没有证明我们的 waiter 已停，所以既不删
     // 文件也不装作没事——留下证据让人核对（约束 2 的兜底面）。
-    process.stderr.write("WARN=" + via + "_kill_" + (e.code || "UNKNOWN") + " waiterPid=" + pid + " 未确认停止（请人工核对该进程）\n");
+    werr("WARN=" + via + "_kill_" + (e.code || "UNKNOWN") + " waiterPid=" + pid + " 未确认停止（请人工核对该进程）\n");
     return "denied";
   }
 }
@@ -733,8 +775,8 @@ function doJoin() {
     // 只在新建条目这一条路上拦（已存在的条目说明没被擦过，重复 join 本来就走幂等分支）。
     const grave = tombstoneOf(proj, token);
     if (grave) {
-      process.stderr.write("WARN: token " + token + " 已于 " + (grave.wipedAt || "-") + " 被 " +
-        (grave.wipedBy || "-") + " wipe，请换新 token，或人工从 relay.json 的 tombstones 里删掉这条\n");
+      werr("WARN=resurrect_denied token " + safe(token) + " 已于 " + safe(grave.wipedAt || "-") + " 被 " +
+        safe(grave.wipedBy || "-") + " wipe，请换新 token，或人工从 relay.json 的 tombstones 里删掉这条\n");
       rejectWith("resurrect_denied");
       return;
     }
@@ -752,7 +794,7 @@ function doJoin() {
     };
     proj.relays[token] = entry;
   } else if (verifier || maxRounds) {
-    process.stderr.write("WARN: 条目已存在，--verifier / --max-rounds 只在发起时生效，本次忽略\n");
+    werr("WARN=join_flags_ignored 条目已存在，--verifier / --max-rounds 只在发起时生效，本次忽略\n");
   }
   normalizeEntry(entry); // 残缺投影兜底，避免写出 turn=undefined 之类的流痕
 
@@ -842,7 +884,8 @@ function doPost(forceSubmit) {
   if (submit) {
     to = entry.verifier; // §六：--submit = "我这侧做完了，交终验方"，收件人不由 --to 决定
     if (toArg && toArg !== entry.verifier) {
-      process.stderr.write("WARN: --submit 的收件人恒为 verifier(" + entry.verifier + ")，本次忽略 --to=" + toArg + "\n");
+      werr("WARN=submit_verifier_only --submit 的收件人恒为 verifier(" + safe(entry.verifier) +
+        ")，本次忽略 --to=" + safe(toArg) + "\n");
     }
   } else if (toArg) {
     to = toArg;
@@ -959,14 +1002,14 @@ function doCheck() {
       // 日志区读不出 → 水位无从判定，宁可回答"判不了"，也不让 waiter 误以为该动手或白等超时。
       // 终态仍优先：投影说得出"已经结束了"，比日志读不出更能让 waiter 干净退出。
       view.REASON = "missing";
-      process.stderr.write("WARN=log_unreadable 日志区读不出，check 按缺失降级（复原请跑 rebuild）\n");
+      werr("WARN=log_unreadable 日志区读不出，check 按缺失降级（复原请跑 rebuild）\n");
     } else if (tail.missing) {
       // 评审 I-7：日志区整体消失（rm -rf relay/{token}/log）而投影条目还活着 —— 这是"现场不可信"，
       // 不是"无事可做"。原先这里回 no_new（rc 0、看着完全健康），waiter 却对同一现场给码 5：
       // 两套判据在同一现场吵架，约束 2 要的"无任务时自删定时任务"就永远不发生。
       // 只在条目存在时吵：未发起 / 已 wipe 的现场 has=false，走不到这条（常态必须安静）。
       view.REASON = "missing";
-      process.stderr.write("WARN=log_missing 投影里有 " + token + " 的条目但日志区读不到（relay/" + token +
+      werr("WARN=log_missing 投影里有 " + safe(token) + " 的条目但日志区读不到（relay/" + safe(token) +
         "/log 不存在？），check 按缺失降级（waiter 据此退出并自删 job；复原请跑 rebuild）\n");
     } else if (!own(ACTIONABLE_STATUS, entry.status)) {
       view.REASON = "no_new"; // running / idle / 脏 status：不是终态，但也不该动手
@@ -1330,9 +1373,9 @@ function peripheryRefusal() {
   return "";
 }
 function refusePeriphery(reason) {
-  process.stderr.write("ERROR: --all 拒绝删 relay/ 之外的路径：" + reason +
+  werr("ERROR: --all 拒绝删 relay/ 之外的路径：" + reason +
     "；该 token 与黑板根条目冲突，未删除任何路径（请人工核对 " + P.join(blackboard, token) +
-    " 后改用不带 --all 的 wipe）: [" + token + "]\n");
+    " 后改用不带 --all 的 wipe）: [" + safe(token) +"]\n");
   rejectWith("reserved_token");
   return true;
 }
@@ -1357,7 +1400,7 @@ function removeTaskPeriphery(deleted) {
     try {
       fs.rmSync(sumDir, { recursive: true, force: true });
     } catch (e) {
-      process.stderr.write("WARN=wipe_summary_dir 删除 " + token + "/ 失败: " + e.message + "（请人工清理）\n");
+      werr("WARN=wipe_summary_dir 删除 " + safe(token) + "/ 失败: " + safe(e.message) + "（请人工清理）\n");
     }
     // M⑤：能走到这里说明围栏②已确认 sumDir 是目录（改前这里是"readdir 抛错 → names=[] →
     // 把删掉的**文件**报成 token/\""），清单是人的审计凭据，斜杠必须与事实一致。
@@ -1391,7 +1434,7 @@ function removeTaskPeriphery(deleted) {
         deleted.push("topics/" + name + (isDir ? "/" : ""));
         for (const k of kids) deleted.push("topics/" + name + "/" + k);
       } catch (e) {
-        process.stderr.write("WARN=wipe_topic_queue 删除 topics/" + name + " 失败: " + e.message + "（请人工清理）\n");
+        werr("WARN=wipe_topic_queue 删除 topics/" + safe(name) + " 失败: " + safe(e.message) + "（请人工清理）\n");
       }
     }
   }
@@ -1440,9 +1483,9 @@ function doWipe() {
   // 拦住了反而没人能收尾（约束 2）。
   const ps = entry.participants && typeof entry.participants === "object" ? entry.participants : {};
   if (entry.owner !== platform && entry.verifier !== platform && !own(ps, platform)) {
-    process.stderr.write("wipe 拒绝：平台 " + platform + " 既不是 token " + token + " 的 owner/verifier，" +
-      "也不在参与表里（owner=" + (entry.owner || "-") + " verifier=" + (entry.verifier || "-") +
-      " 参与方=" + (Object.keys(ps).join(",") || "（空表）") + "）。擦黑板请由参与方动手\n");
+    werr("ERROR: wipe 拒绝：平台 " + safe(platform) + " 既不是 token " + safe(token) + " 的 owner/verifier，" +
+      "也不在参与表里（owner=" + safe(entry.owner || "-") + " verifier=" + safe(entry.verifier || "-") +
+      " 参与方=" + safe(Object.keys(ps).join(",") || "（空表）") + "）。擦黑板请由参与方动手\n");
     rejectWith("no_such_participant:" + platform, entry, Object.keys(ps).length);
     return;
   }
@@ -1465,7 +1508,7 @@ function doWipe() {
       " ROUNDS=" + (typeof entry.round === "number" ? entry.round : 0) +
       " STATUS=" + nm("STATUS", entry.status) +
       " LAST=\"" + oneLine((tail && tail.text) || "") + "\"\n");
-    process.stderr.write("blocked 需二次确认：核对上面现场后用 `wipe --force` 确认擦除\n");
+    werr("WARN=wipe_confirm_required blocked 需二次确认：核对上面现场后用 wipe --force 确认擦除\n");
     process.exitCode = 1;
     return;
   }
@@ -1498,9 +1541,9 @@ function doWipe() {
 // 的事必须停手。此刻现场正好是"条目已摘 + 日志区还在"的崩溃残骸形状，主人散场后重跑 wipe 会走
 // residue_cleaned 分支收尾（wipe.test.sh 钉的就是这条链）。
 function refuseForeignLock() {
-  process.stderr.write("wipe 停在删目录之前：relay/" + token + "/.lock 的主人还活着且不是本次调用，" +
+  werr("ERROR: wipe 停在删目录之前：relay/" + safe(token) + "/.lock 的主人还活着且不是本次调用，" +
     "rm -rf 会连它的锁一起抹掉（那位的写入就此失去保护）。条目已摘、tombstone 已落，" +
-    "请等那一位收尾后重跑 wipe（会走残留清理），或人工核对 .lock/owner 后 rm -rf " + tokenDir + "\n");
+    "请等那一位收尾后重跑 wipe（会走残留清理），或人工核对 .lock/owner 后 rm -rf " + safe(tokenDir) + "\n");
   rejectWith("lock_taken");
 }
 
@@ -1538,7 +1581,7 @@ function replayInto(entry, rec) {
         // 评审 T-4：脏日志里出现过、却从没 join 过的平台。登记它是取证（turn 指着它时 status/check
         // 才看得见"该谁动"），但参与方数会因此虚高 —— 必须吵，否则 rebuild 的 PARTICIPANTS 没法信。
         registerParticipant(entry, rec.to, stamp);
-        process.stderr.write("WARN=rebuild_ghost_participant " + rec.to + " 在 #" + seq + " 里被交柄却没有 join 痕，" +
+        werr("WARN=rebuild_ghost_participant " + safe(rec.to) + " 在 #" + seq + " 里被交柄却没有 join 痕，" +
           "已按 peer 登记（水位 0，不算已读）\n");
       }
     }
@@ -1557,7 +1600,7 @@ function replayInto(entry, rec) {
     if (me && rec.text) me.phase = rec.text;
     return; // 关键：不推水位（Task 4 裁定）——自己的痕算"已读"会遮蔽别人更早发给我的留言
   }
-  process.stderr.write("WARN=rebuild_skip_record #" + seq + " kind=" + JSON.stringify(rec.kind) + " 不在 §五 的 8 种之内，已跳过\n");
+  werr("WARN=rebuild_skip_record #" + seq + " kind=" + JSON.stringify(rec.kind) + " 不在 §五 的 8 种之内，已跳过\n");
 }
 
 function doRebuild() {
@@ -1594,8 +1637,8 @@ function doRebuild() {
   // 就会让一个已经结束的活重新跑起来，§十 的 tombstone 白写。
   const grave = tombstoneOf(proj, token);
   if (grave) {
-    process.stderr.write("rebuild 拒绝：relay.json 里已有 token " + token + " 于 " + (grave.wipedAt || "-") +
-      " 被 " + (grave.wipedBy || "-") + " wipe 的案底，而 relay/" + token + "/log 还在 —— 这是 wipe 没收尾干净的残骸。" +
+    werr("ERROR: rebuild 拒绝：relay.json 里已有 token " + safe(token) + " 于 " + safe(grave.wipedAt || "-") +
+      " 被 " + safe(grave.wipedBy || "-") + " wipe 的案底，而 relay/" + safe(token) + "/log 还在 —— 这是 wipe 没收尾干净的残骸。" +
       "请跑 <platform> wipe 把它擦掉（要重开这个活就换新 token，或人工删掉 relay.json 里那条 tombstone）\n");
     rejectWith("resurrect_denied");
     return;
@@ -1613,10 +1656,10 @@ function doRebuild() {
   if (!facts.maxRounds) invented.push("--max-rounds");
   if (invented.length) {
     if (!opt.owner || !opt.maxRounds) {
-      process.stderr.write("rebuild 拒绝：首条流痕 relay/" + token + "/log/000000001.json 读不出（或不含条目事实），" +
+      werr("ERROR: rebuild 拒绝：首条流痕 relay/" + safe(token) + "/log/000000001.json 读不出（或不含条目事实），" +
         "而条目事实只有它带。凭空兜底会把 owner/verifier 判给此刻跑 rebuild 的平台、把 maxRounds 抬回默认 " +
         DEFAULT_MAX_ROUNDS + "（闸 3 就此失效 = 允许死循环），所以不猜。" +
-        "请核对日志后显式补齐：rebuild " + invented.join(" ") + "（--verifier 缺省 = owner）\n");
+        "请核对日志后显式补齐：rebuild " + safe(invented.join(" ")) + "（--verifier 缺省 = owner）\n");
       rejectWith("rebuild_damaged");
       return;
     }
@@ -1624,10 +1667,10 @@ function doRebuild() {
     if (!facts.maxRounds) facts.maxRounds = opt.maxRounds;
     if (!facts.verifier && opt.verifier) facts.verifier = opt.verifier;
     if (!facts.turn) facts.turn = facts.owner; // 首条读不出时连初任持柄方都无从得知，按 §十五 发起方兜底
-    process.stderr.write("WARN=rebuild_facts_from_args 条目事实来自命令行人工输入（日志首条读不出）：" +
-      "owner=" + facts.owner + " verifier=" + facts.verifier + " maxRounds=" + facts.maxRounds + "\n");
+    werr("WARN=rebuild_facts_from_args 条目事实来自命令行人工输入（日志首条读不出）：" +
+      "owner=" + safe(facts.owner) + " verifier=" + safe(facts.verifier) + " maxRounds=" + safe(facts.maxRounds) + "\n");
   } else if (opt.owner || opt.verifier || opt.maxRounds) {
-    process.stderr.write("WARN: 首条流痕读得出条目事实，--owner/--verifier/--max-rounds 以日志为准，本次忽略\n");
+    werr("WARN=rebuild_facts_from_log 首条流痕读得出条目事实，--owner/--verifier/--max-rounds 以日志为准，本次忽略\n");
   }
   const entry = {
     status: "running",
@@ -1649,7 +1692,7 @@ function doRebuild() {
       // 保守计一轮（评审 I-2 尾条 msg 损坏少算一轮）：损坏痕最可能是那条会改 round 的交柄痕，
       // 少算等于抬高闸 3；多算的代价只是提前撞上限、把现场交给人看。
       damaged += 1;
-      process.stderr.write("WARN=rebuild_unreadable #" + seq + " 读不出（JSON 坏了/文件被删），" +
+      werr("WARN=rebuild_unreadable #" + seq + " 读不出（JSON 坏了/文件被删），" +
         "按一次交柄保守计轮（round +1），其余照常复原\n");
       continue;
     }

@@ -106,7 +106,7 @@
   ERROR: token/platform 非法（空 / 以点开头 / __proto__）: []       ← ① 空串（.hidden、__proto__ 同条）
   ```
   实测 `relay.sh "$BB" "bad token" claude join` → `rc=2` + 第一条文案，跑完 `find "$BB"` 仍是空的；三条都是 `rc=2` + stdout 0 字节 + 黑板零写入（另实测 `a=b` / `a*b` / `a[$(touch${IFS}PWN)]` 全部落第一条，哨兵零落地），`platform` 位同理，`/bin/bash` 3.2.57 与 bash 5.3.0 输出逐字一致。
-- **进单行契约的其他名字位**：`--to` / `--verifier`，以及从日志或投影里重放出来的参与方名，走 `relay-core.cjs` 的 `nm()`（`function nm`）→ **退码 1**（不是 2）+ stderr 一行 `ERROR: <槽位名> 含空白或 =，拒绝拼进单行 KEY=VALUE 契约（名字位请只用字母数字 . _ -；黑板里出现这种值说明是老数据或被改写的投影/流痕，请核对 relay/ 后跑 rebuild）: [<原值>]`，同样 stdout 空、日志与投影零写入（实测 `post --to "oc evil"` 前后 `log/` 条数与 `relay.json` 指纹都不变）。实测四种成因同一个形状，槽位名分别是 `--to`、`--verifier`、`TURN`（手工把投影 `turn` 改成 `oc evil` 后 `check`）、`TAIL_TO`（手工把 `log/000000002.json` 的 `to` 改成 `oc evil` 后 `check`）；`[<原值>]` 里的 CR/LF/TAB 折成 `\s` 并截 40 字符，实测 `--to` 传"oc + 真换行 + PENDING=1 REASON=new_msg" → `…契约…: [oc\sPENDING=1 REASON=new_msg]`，伪造不出一条判据。**这一档故意不是 2**：同一条通道要同时覆盖"调用方传了脏值"和"黑板里本来就是老数据 / 被改写的投影"，后者按 §6.1 的业务拒绝处置（交人核对、必要时 `rebuild`），不该被当成参数错误去改命令行。分诊口径：`rc=2` → 参数错，改参数重跑；`rc=1` 且 stderr 首词 `ERROR: … 含空白或 =` → 现场脏，停手交人（与 §5.3 那条"stderr 上的 `ERROR: …` 不等于退码 2"同理）。
+- **进单行契约的其他名字位**：`--to` / `--verifier`，以及从日志或投影里重放出来的参与方名，走 `relay-core.cjs` 的 `nm()`（`function nm`）→ **退码 1**（不是 2）+ stderr 一行 `ERROR: <槽位名> 含空白或 =（含 C0/DEL 控制字符同样拒绝），拒绝拼进单行 KEY=VALUE 契约（名字位请只用字母数字 . _ -；黑板里出现这种值说明是老数据或被改写的投影/流痕，请核对 relay/ 后跑 rebuild）: [<原值>]`，同样 stdout 空、日志与投影零写入（实测 `post --to "oc evil"` 前后 `log/` 条数与 `relay.json` 指纹都不变）。实测四种成因同一个形状，槽位名分别是 `--to`、`--verifier`、`TURN`（手工把投影 `turn` 改成 `oc evil` 后 `check`）、`TAIL_TO`（手工把 `log/000000002.json` 的 `to` 改成 `oc evil` 后 `check`）；**终审 I①（对裁决 C-3 的边界修正）**把 C0 与 DEL（`[\u0000-\u001f\u007f]`）也并进拒绝条件——此前 `TURN=a\u001b]0;pwn\u0007b` 这种"只脏在控制字符上"的值会原样爬上 `check` 的十键判据行（实测改前 stdout 一行里 ESC=1、BEL=1，`post --to bob` 的拒绝行走同一条通道同样带出），而这条通道**只过 `nm()`、不过 `oneLine()`**；改后同一现场 `check` 与 `post` 都是退码 1、stdout 零字节。`[<原值>]` 里的回显走 `safe()`：先按 §二 把 CR/LF/TAB 落成字面量 `\r`/`\n`/`\t`，再把其余 C0 与 DEL 落成 `\u00XX`，最后截 40 字符（改前是"CR/LF/TAB 折成 `\s`、其余控制字符裸着出来"）。实测 `--to` 传"oc + 真换行 + tab + evilvalue" → 实测回显 `…: [oc\nevil\tvalue]`；实测 `--to` 传 `a<ESC>b` → `[a\u001bb]`，既不伪判据也不送控制字符。仍然**不给** `[` / `$(` / 反引号 / `;` / `|` / `&` 加黑名单（维持 C-3 原裁决）：它们作为被引号包裹的数据惰性无害，加了会误杀真实任务名；被拒的是**终端**要消费的字符，终端不做引号语义。**这一档故意不是 2**：同一条通道要同时覆盖"调用方传了脏值"和"黑板里本来就是老数据 / 被改写的投影"，后者按 §6.1 的业务拒绝处置（交人核对、必要时 `rebuild`），不该被当成参数错误去改命令行。分诊口径：`rc=2` → 参数错，改参数重跑；`rc=1` 且 stderr 首词 `ERROR: … 含空白或 =` → 现场脏，停手交人（与 §5.3 那条"stderr 上的 `ERROR: …` 不等于退码 2"同理）。
 
 参与者记录里**没有 waiter 进程号**（§五 修订）：唯一的 waiter 真相是 `relay/{token}/.waiter-<platform>.pid`，由 waiter 自己用 `trap EXIT` 维护。外平台实现者不要往投影里塞 pid。
 
@@ -254,7 +254,7 @@ PENDING=1 REASON=new_msg MAX_SEQ=4 MY_SEQ=2 TURN=oc STATUS=handoff TAIL_KIND=joi
 `log/*.json` 写完不可变，是**唯一真相**；`relay.json` 只是投影。投影可疑就 `rebuild`，但它**不是无损操作**，边界照 `replayInto` / `doRebuild` 说清：
 
 - **重放复原得到的**：`TURN` / `STATUS` / `ROUND` / `PARTICIPANTS`（含各方 `phase`）/ `CREATEDAT` 由痕序列推出，实测与"没崩过的现场"逐字段一致（`REBUILT=3 PARTICIPANTS=2 TURN=oc STATUS=handoff ROUND=1 OWNER=claude VERIFIER=claude MAX_ROUNDS=5`——注意 `MAX_ROUNDS=5` 是原值，没被抬回默认 12）。
-- **`OWNER` / `VERIFIER` / `MAX_ROUNDS` 只由"首次建条目那条 `join` 痕"携带**（`turn` / `verifier` / `maxRounds` 三键）。那条痕（`log/000000001.json`）读不出时 rebuild **拒绝兜底**：`ERR=rebuild_damaged` + 退码 1，绝不凭空把 `maxRounds` 抬回 12（那等于拆掉闸 3）。此时必须人工补参数：`rebuild --owner <p> --max-rounds <n> [--verifier <p>]`（`--verifier` 缺省 = owner），补了才落 `WARN=rebuild_facts_from_args`；反过来首条读得出时给这三个 flag 会被忽略（`WARN: 首条流痕读得出条目事实…以日志为准`）。
+- **`OWNER` / `VERIFIER` / `MAX_ROUNDS` 只由"首次建条目那条 `join` 痕"携带**（`turn` / `verifier` / `maxRounds` 三键）。那条痕（`log/000000001.json`）读不出时 rebuild **拒绝兜底**：`ERR=rebuild_damaged` + 退码 1，绝不凭空把 `maxRounds` 抬回 12（那等于拆掉闸 3）。此时必须人工补参数：`rebuild --owner <p> --max-rounds <n> [--verifier <p>]`（`--verifier` 缺省 = owner），补了才落 `WARN=rebuild_facts_from_args`；反过来首条读得出时给这三个 flag 会被忽略（`WARN=rebuild_facts_from_log 首条流痕读得出条目事实…以日志为准`）。
 - **`lastSeenSeq`（水位）只前进于"带痕的读"**：`join` / `msg` / `reject` / `approve` / `blocked` / `timeout` 会把作者的 `lastSeenSeq` 推到那条痕的 seq，`phase` / `exit` 不推。**纯由 `ack` 前进的水位复原不回来**——`ack` 一条痕都不落（§3.2），重放器无从得知。实测：`oc ack` 后 `MY_SEQ=3 REASON=no_new`，删掉 `relay.json` 再 `rebuild` → `MY_SEQ=2 PENDING=1 REASON=new_msg`，即**水位回退一格、下一次唤醒会重复**。所以把 rebuild 当修复手段之前先记好水位，或接受一次重复唤醒（这正是 §4.3 "读痕之前不 ack" 警告的反面现场）。
 - **`relay.json` 整份读不出时 rebuild 自己也跑不动**：它第一步就要读这份文件，实测 `rc=1` + `ERROR: relay.json 已损坏，拒绝按空投影覆盖（其他 token 的条目会静默丢失）。恢复三步：① `mv relay.json relay.json.broken` 留住证据 ② 对每个还在跑的 token 逐个 `rebuild` ③ 与 `relay.json.broken` 核对后再删。
 - 该区日志还在但 tombstone 已有案底 → `ERR=resurrect_denied`（那是 wipe 没收尾干净的残骸，正确动作是再跑一次 `wipe` 走 `NOTE=residue_cleaned`，不是把条目复原回去）。
@@ -318,7 +318,7 @@ $ relay.sh "$BB" report claude log 3
 
 - `post` 正文是**第一个位置参数**：`post "正文" [--to <p>] [--submit]`
 - 正文本身以 `--` 开头时写 `post -- "--max-rounds 没透传"`（实测可行）；此时**不能再带 `--to`**：`post -- "带收件人" --to claude` → `ERROR: post 只接受一条留言正文，多余参数: --to` + 退码 2（实测）
-- `submit` 的收件人**恒为 verifier**，给 `--to` 只会 WARN 后忽略（实测：`WARN: --submit 的收件人恒为 verifier(claude)，本次忽略 --to=bob`）
+- `submit` 的收件人**恒为 verifier**，给 `--to` 只会 WARN 后忽略（实测：`WARN=submit_verifier_only --submit 的收件人恒为 verifier(claude)，本次忽略 --to=bob`）
 - `reject` 缺省打回给"最近一次把柄交给我的人"（倒扫日志得出，投影里没有这个字段）
 - 两方场景 `post` 可省 `--to`（自动给对方）；**≥3 方必须显式 `--to`**，否则 `ERR=to_required`（实测）
 - 参数/环境错误走 **stderr `ERROR: …` + 退码 2**，且一个文件都不写：blackboard 为空/不存在、token/platform 非法（**仅入口那两个位置参数**）、未知子命令、verb 参数个数不对、非法 phase 值（实测 `ERROR: phase 需要一个阶段值（idle|working|waiting|done|exited）: sprinting`）、`relay-core.cjs` 缺失（退码 1）、无 node（退码 1）
@@ -375,14 +375,14 @@ $ relay.sh "$BB" report claude log 3
 | `no_recipient` | `reject` 找不到"最近把柄交给我的人"（手工改坏投影才会出现） | 显式带 `--to <p>` 重发，不要猜 |
 | `solo_relay` | `participants < 2` 就 `submit`（检查点排在 `self_delivery` 之前） | 单人接力是 v1 非目标：`stop` 或 `wipe --force` 收尾，叫同伴 join 后重开 |
 | `not_terminal` | `wipe` 时 status 还是 `idle/running/handoff/verifying` | `--force` **也越不过**这道闸（实测）；先把接力推到终态 |
-| `confirm_required` | `blocked` 上 `wipe` 没带 `--force`（同行回显 `ROUNDS=` / `STATUS=blocked` / `LAST="<最后流痕正文>"`，实测其后还有一行中文提示） | 把现场原样复述给人，**得到确认后**再 `wipe --force`；未经确认不得自行补 `--force` |
+| `confirm_required` | `blocked` 上 `wipe` 没带 `--force`（同行回显 `ROUNDS=` / `STATUS=blocked` / `LAST="<最后流痕正文>"`，实测其后还有一行 `WARN=wipe_confirm_required blocked 需二次确认…` 的中文提示；`LAST=` 只按 §二 折叠 C0（0x7F 与空格是 §二 明文保留的取值），而 stderr 那一行过 `safe()`，C0 与 DEL 都不可能出现） | 把现场原样复述给人，**得到确认后**再 `wipe --force`；未经确认不得自行补 `--force` |
 | `no_log` | `rebuild` 时 `log/` 不存在或一条痕都没有 | 没有真相可复原，**绝不建空条目**；改走显式重开或交人 |
-| `resurrect_denied` | `join` 命中 tombstone（实测附一行 `WARN: token all 已于 … 被 claude wipe，请换新 token，或人工从 relay.json 的 tombstones 里删掉这条`） | 换新 token 重开；复用旧 token 必须由人手工删 tombstone（§九） |
+| `resurrect_denied` | `join` 命中 tombstone（实测附一行 `WARN=resurrect_denied token all 已于 … 被 claude wipe，请换新 token，或人工从 relay.json 的 tombstones 里删掉这条`） | 换新 token 重开；复用旧 token 必须由人手工删 tombstone（§九） |
 | `rebuild_damaged` | `rebuild` 时首条流痕（`log/000000001.json`，条目事实 `owner`/`verifier`/`maxRounds` 的唯一载体）读不出，且没同时给 `--owner` 与 `--max-rounds`（实测 rc 1 + 一行说明"凭空兜底会把 maxRounds 抬回默认 12（闸 3 就此失效）"；此时日志与投影零写入） | 先 `log --all` 核对现场，再显式补：`rebuild --owner <p> --max-rounds <n>`（`--verifier` 缺省 = owner）；**不要**为了跑通而随便填一个 |
 | `lock_taken` | `wipe` 走到删目录那一步时发现 `relay/{token}/.lock/owner` 是**活着的别的进程**（§5.4 的锁身份核对）。此刻投影条目已摘、tombstone 已落，但**不删目录**——`rm -rf` 会连那位竞争者的锁一起抹掉，它还以为自己持锁 | 等那一位收尾后**重跑同一条 wipe**，会走残骸清理并回显 `NOTE=residue_cleaned`；急了就人工核对 `.lock/owner` 再删 |
 | `reserved_token` | `wipe --all` 的删侧围栏命中（§十一 item 7）：token 撞上黑板根保留名（`relay` / `relay.json` / `index.json` / `topics` / 任意 `.json` 结尾）、或 `{blackboard}/{token}` 不是目录、或解析后不在黑板根内。**排在读投影之前**，所以是 `ERR=` + 退码 1 + 真零写（连条目与 tombstone 都没落） | 这个 token 名字本身不安全：**换个不带保留名含义的 token 重开**，别去手改 `relay.json` 绕过围栏；确实要清那块路径由人工核对后自己删 |
 
-**stderr 上还有一条独立的 `WARN` 通道**——既不是 §6.1 的 `ERR=`，也不是 §6.2 的 `REASON=`。前 13 行从 `relay-core.cjs` 的出口数出来，最后一行来自 `waiter.sh` 自己的 stderr（不是 node 侧）。它们都只是一行 `stderr.write` / `printf … >&2`，**不参与退出码**，所以出现时退码仍是该动词／该轮自己的正常值。下表标 ★ 的是本轮在临时黑板里实跑复现过的，其余是源码读出的（触发条件要 `ps` 缺失 / 跨用户 pid / 权限异常，本机构不出来，**未实测**）：
+**stderr 上还有一条独立的 `WARN` 通道**——既不是 §6.1 的 `ERR=`，也不是 §6.2 的 `REASON=`。前 15 行从 `relay-core.cjs` 的出口数出来，最后一行来自 `waiter.sh` 自己的 stderr（不是 node 侧）。它们都只是一行 `werr(...)` / `printf … >&2`，**不参与退出码**，所以出现时退码仍是该动词／该轮自己的正常值。下表标 ★ 的是本轮在临时黑板里实跑复现过的，其余是源码读出的（触发条件要 `ps` 缺失 / 跨用户 pid / 权限异常，本机构不出来，**未实测**）：
 
 | WARN | 出处 | 触发条件（一句话） |
 |---|---|---|
@@ -398,7 +398,11 @@ $ relay.sh "$BB" report claude log 3
 | ★ `rebuild_skip_record` | `replayInto()` 里 `WARN=rebuild_skip_record` 那一处 |  痕的 `kind` 不在 §3.2 的 8 种之内 → 跳过该条继续重放，不中断 |
 | ★ `rebuild_unreadable` | `doRebuild()` 里 `WARN=rebuild_unreadable` 那一处 |  重放途中某条痕读不出 → **保守计一轮**（`round +1`）其余照常，所以复原出来的 `ROUND` 可能偏大（宁可提前撞闸 3，不可抬高它） |
 | ★ `rebuild_facts_from_args` | `doRebuild()` 里 `WARN=rebuild_facts_from_args` 那一处 |  `rebuild_damaged` 的解除回执：`owner`/`maxRounds` 来自命令行人工输入而非日志 |
-| ★ `WARN: `（冒号式，非码） | `doJoin`/`doPost`/`doRebuild` | 三种软忽略：重复 join 带 `--verifier`/`--max-rounds`、`--submit` 带 `--to`、首条读得出却仍给 `--owner/--max-rounds` —— 一律以日志/条目为准，本次忽略 |
+| ★ `join_flags_ignored` / `submit_verifier_only` / `rebuild_facts_from_log` | `doJoin`/`doPost`/`doRebuild` | 三种软忽略：重复 join 带 `--verifier`/`--max-rounds`、`--submit` 带 `--to`、首条读得出却仍给 `--owner/--max-rounds` —— 一律以日志/条目为准，本次忽略。**终审 C② 之前这三行是冒号式裸行 `WARN: …`**（不带码位、按前缀解析的接入方认领不到），现已收口成 `WARN=<码> `，正文一字未改 |
+| ★ `resurrect_denied` | `doJoin()` 里 tombstone 命中处 | `join` 一个已被 wipe 的 token：stdout 同时回 `ERR=resurrect_denied`（§6.1），stderr 这行补作案底（何时、被谁 wipe）。案底两个字段都来自 `relay.json`，可被手写污染 → 走 `safe()`，所以行里不会出现裸 ESC 或第二条伪诊断 |
+| ★ `wipe_confirm_required` | `doWipe()` 的 blocked 二次确认处 | `blocked` 条目上不带 `--force` 的 `wipe`：stdout 回 `ERR=confirm_required` + 现场键，stderr 这一行中文提示（**终审 C② 之前是不带任何前缀的裸行**）。退码仍是 1 |
+
+**stderr 的形状契约（终审 C②）**：`relay-core.cjs` 里**只有一个** stderr 出口（`werr()`），每一行必然以 `WARN=<码> ` 或 `ERROR: ` 开头，正文里来自黑板的任何原文（投影字段、tombstone 的 `wipedAt`/`wipedBy`、日志里的名字、底层异常消息与路径）都先过 `safe()` —— `\n`/`\r`/`\t` 落成字面量、其余 C0 与 DEL 落成 `\u00XX`。因此"照行首前缀解析 stderr"的接入方**不可能**被黑板原文凭空喂出第二行、也拿不到一条伪造的诊断。表里 `ERR=` 行对应的中文说明同样收进 `ERROR: ` 前缀（此前 `wipe 拒绝：…`、`rebuild 拒绝：…`、`blocked 需二次确认…` 是不带前缀的裸行）。
 | ★ `check_untrusted_output` | `waiter.sh` 的 `_withhold()`（**不是 node 侧**；同函数里那一行 `printf 'WARN=check_untrusted_output 已拦下 %s 行非判据输出、判据不可用 %s 轮（黑板原文不转给人，判据按不可信处理）\n' "$DROPPED" "$PROBE_FAILS" >&2`） | waiter 这一轮把 `check`／探针的 stdout 判成"不可采信"并且拦下过非判据行时打，两个数字都是 waiter 自己算的（拦下行数 `DROPPED`、判据不可用轮数 `PROBE_FAILS`），**一个进程生命周期内只报一次**。实测（给 `relay.sh` 套一层"check 之后多打一行 `JUNK=1 fixture-extra-line`"的壳）：waiter stdout **恰好一行** `RELAY_EXIT=4 TOKEN=ut PLATFORM=oc REASON=check_unavailable ROUND=0/12` + 退码 4，stderr 恰好这 140 字节一行 `WARN=check_untrusted_output 已拦下 1 行非判据输出、判据不可用 1 轮（黑板原文不转给人，判据按不可信处理）`，被拦下的原文在 stderr 上出现 **0 次**（`/bin/bash` 3.2.57 实测，bash 5.3.0 同） |
 
 ### 6.2 读侧 `REASON=`
@@ -610,7 +614,7 @@ relay.sh "$BB" <token> <p> wipe [--force] [--all]
 
 ```
 $ relay.sh "$BB" all oc join          # 该 token 已 wipe
-WARN: token all 已于 2026-12-04T11:15:45+0800 被 claude wipe，请换新 token，或人工从 relay.json 的 tombstones 里删掉这条
+WARN=resurrect_denied token all 已于 2026-12-04T11:15:45+0800 被 claude wipe，请换新 token，或人工从 relay.json 的 tombstones 里删掉这条
 ERR=resurrect_denied                  # 退出码 1
 $ relay.sh "$BB" all oc check
 PENDING=0 REASON=missing …            # 退出码 0（读侧只降级、永不重建）
