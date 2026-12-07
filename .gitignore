@@ -1,0 +1,9 @@
+# macOS 目录元数据（实测曾占黑板 56% 字节，仓库里同样只造噪声）
+.DS_Store
+
+# Qoder 本地产物：.qoder/worktrees/ 下是本仓库的 linked worktree，
+# 属于其他会话的工作区副本，误 add 会把整棵树塞进 main 的历史
+.qoder/
+
+# 依赖目录（当前三个 skill 包都声明零依赖，出现即说明有人在仓库里装了东西）
+node_modules/
