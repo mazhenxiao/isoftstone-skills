@@ -204,6 +204,7 @@ oc 下次会话/任务开始时自动消费注入；之后再循环第 4 步或�
 - `/share-task:clear report.oc`：删除该条目摘要 + index 记录 + 对应 topic 队列整目录（**不动 relay 区**：平台粒度 ≠ token 粒度，接力收尾走 `auto --wipe`）
 - `/share-task:clear`：清空黑板全部任务（含 topics/ 与接力区 relay.json + relay/，保留 index.json 骨架），需二次确认
 - `/share-task:clear --compact`：仅清理各 topic 的 done/、failed/ 归档，**不动 queue**
+- `/share-task:clear --reap`：按保留期分级回收（done/ 14d、failed/ 90d、无引用摘要 90d、全空 topic 30d、临时残留 1h），同样**不动 queue**；差别是它连摘要区与空骨架一起管，且反复跑都幂等
 
 **auto** — 自动接力（详见 §5.5）。带地址即"登记参与"（幂等，不夺柄）；免参是严格只读的状态视图。写动作走 `--post` / `--submit` / `--approve` / `--reject`，只读动作是 `--check` / `--log` / `--status`；收尾 `--stop`（转 blocked）与 `--wipe`（只认终态，blocked 需 `--force` 二次确认）。
 
@@ -320,10 +321,11 @@ bash '<PLUGIN_ROOT>/scripts/consume.sh' --list
 **Q4：done/failed 归档越攒越多？**
 
 ```text
-/share-task:clear --compact
+/share-task:clear --compact   # 立刻清空各 topic 的 done/ 与 failed/
+/share-task:clear --reap      # 只回收过了保留期的：done/14d、failed/90d、无引用摘要 90d、空 topic 30d
 ```
 
-只清归档、不动 queue，安全。
+两者都**不动 queue**（未读消息是别人的信）。`--reap` 另管摘要区与空骨架，想先看它打算删什么：`bash '<PLUGIN_ROOT>/scripts/reaper.sh' <blackboard> --dry-run`（计划走 stderr，一字节不改）。
 
 **Q5：人不在任何 AI 会话里，也想被提醒有新消息？**
 
@@ -365,7 +367,8 @@ share-task-skill/
 │   ├── sync-index.sh  # index.json 原子写入
 │   ├── relay.sh       # 接力 CLI 外壳：参数解析、mkdir 锁、信号与退出码
 │   ├── relay-core.cjs # 接力状态机（node）：relay.json 与 log/ 的唯一写者
-│   └── waiter.sh      # 接力唤醒器：带退出条件的只读轮询，退出码即指令
+│   ├── waiter.sh      # 接力唤醒器：带退出条件的只读轮询，退出码即指令
+│   └── reaper.sh      # 定长回收：done/failed/无引用摘要/空 topic 骨架；默认不碰 queue
 ├── references/
 │   ├── log-template.md            # 摘要模板（set 遵循）
 │   ├── cross-platform-protocol.md # oc/qodercli 完整接入协议（push/pull）

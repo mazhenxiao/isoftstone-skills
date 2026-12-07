@@ -420,10 +420,10 @@ assert_contains "__proto__/.hidden 计入非法收件人（同一 WARN 通道）
 assert_not_contains "全拒时不再谎称已投递（N-2）" "$proto_out" "已投递 →"
 assert_contains "全拒诊断与无对端注册可区分（N-2）" "$proto_out" "对端已注册但收件人名全部非法"
 # 快照断言（**不是** §四 的永久定律，只是本 task 落地当天的形状）：scripts/ 下除既有 4 个脚本外，
-# 只多了 relay 的 3 个新文件；用 ls -A 是为了连 dotfile（备份/临时文件）一起抓住。
+# 只多了 relay 的 3 个新文件 + 回收的 reaper.sh；用 ls -A 是为了连 dotfile（备份/临时文件）一起抓住。
 # 将来正当新增脚本时，在这串常量里补上文件名即可 —— 换这行不违反 §四.1，也不涉及基线值豁免流程。
-assert_eq "scripts/ 文件清单快照 = 既有 4 + 接力 3" \
+assert_eq "scripts/ 文件清单快照 = 既有 4 + 接力 3 + 回收 1" \
   "$(ls -A "$ROOT/scripts" | sort | tr '\n' ' ')" \
-  "consume.sh produce.sh relay-core.cjs relay.sh sync-index.sh waiter.sh watcher.sh "
+  "consume.sh produce.sh reaper.sh relay-core.cjs relay.sh sync-index.sh waiter.sh watcher.sh "
 
 done_testing

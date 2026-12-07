@@ -1,11 +1,11 @@
 ---
 name: clear
-description: "清除共享黑板上的指定任务或全部任务。当用户提到'share-task:clear'、'清除任务'、'清空黑板'时触发。"
+description: "清除共享黑板上的指定任务或全部任务，也可压缩归档（--compact）或按保留期回收残留（--reap）。当用户提到'share-task:clear'、'清除任务'、'清空黑板'、'回收残留'、'清理归档'时触发。"
 ---
 
 # share-task:clear — 清除任务
 
-清除黑板上的指定条目或全部任务数据，并同步清理对应的消息队列（topics/）；全量模式另清接力区（relay.json + relay/）；`--compact` 模式仅压缩队列归档。
+清除黑板上的指定条目或全部任务数据，并同步清理对应的消息队列（topics/）；全量模式另清接力区（relay.json + relay/）；`--compact` 模式仅压缩队列归档；`--reap` 模式按保留期分级回收归档、死信、无引用摘要与空 topic 骨架。
 
 ## 参数格式
 
@@ -13,6 +13,7 @@ description: "清除共享黑板上的指定任务或全部任务。当用户提
 - `share-task:clear {token} {platform}` — 清除指定条目（旧两参格式）
 - `share-task:clear` — 清除全部（需二次确认）
 - `share-task:clear --compact` — 仅压缩消息队列：清除各 topic 的 done/ 与 failed/，保留 queue
+- `share-task:clear --reap` — 按保留期回收：done/ 超 14d、failed/ 超 90d、无引用摘要超 90d、全空 topic 超 30d、崩溃临时残留超 1h；**queue 未读消息一律不动**
 
 参数解析规则（四个命令统一）：
 
@@ -22,7 +23,7 @@ description: "清除共享黑板上的指定任务或全部任务。当用户提
 | 2 个参数 | 旧格式：token=$1, platform=$2 |
 | 0 个参数 | 进入全量清除流程（Phase 2B，需二次确认） |
 
-点号示例：`share-task:clear report.oc` 等价于 `share-task:clear report oc`。`--compact` 为模式开关，不带地址单独使用。
+点号示例：`share-task:clear report.oc` 等价于 `share-task:clear report oc`。`--compact` 与 `--reap` 为模式开关，不带地址单独使用。
 
 ## 执行流程
 
@@ -83,6 +84,25 @@ rm -rf "{blackboard}/topics/{token}.{platform}/"
 3. **保留全部 `queue/`（待消费消息不动）**；不涉及摘要区（`{token}/{platform}/`）与 index.json
 4. 输出确认：`消息队列已压缩 — done/failed 归档已清理，queue 保留`
 
+### Phase 2D: reap 模式（--reap）
+
+`--compact` 是"现在就清空归档"，`--reap` 是"按保留期分级回收"——它同时管摘要区与骨架目录，且**默认不碰 queue**，所以可以在任何会话里安全重复执行。
+
+1. 先看计划再动手（`--dry-run` 一字节不改，计划走 stderr）：
+   ```bash
+   bash "{plugin-dir}/scripts/reaper.sh" "{blackboard}" --dry-run
+   ```
+2. 用户确认要回收后真实执行（阈值要改就在这一条上加 `--archive-days/--dlq-days/--summary-days/--topic-days/--tmp-hours/--queue-days`）：
+   ```bash
+   bash "{plugin-dir}/scripts/reaper.sh" "{blackboard}"
+   ```
+3. 把脚本 stderr 的最后汇总行转述给用户（`回收完成：动作 N 项，跳过 M 项`）；stdout 是干净的，**不要**把回收输出注入任何会话上下文——`consume.sh` 的 stdout 才是注入通道。
+4. 边界（脚本自身已保证，这里只是别绕开它）：
+   - 号头保护：一个 topic 里 id 最大的消息文件永不**单独**删（`produce.sh` 的 maxId 是现扫三目录得出的，删掉号头会让号回退、之后新投递可与滞留文件撞名 = 静默丢消息）。整目录回收不受此限。
+   - 要清 queue 必须显式给 `--queue-days N`（0 = 关闭）；到期也只是移入 `failed/` 并标注 `deadReason: ttl-expired`，不是直接删——未读消息是别人的信。
+   - 永不写 `index.json` / `relay.json` / `relay/`。摘要只有在"不被 index.logs 与任何 queue/done/failed 引用"且超期时才删；有消息体 JSON 读不出时，引用面证不全，本轮跳过摘要回收并 WARN。
+   - 需要立刻彻底清归档时用 `--compact`，别拿 `--reap` 当它用。
+
 ## 错误处理
 
 | 场景 | 处理 |
@@ -91,3 +111,5 @@ rm -rf "{blackboard}/topics/{token}.{platform}/"
 | 黑板目录不存在 | 提示未初始化 |
 | 用户取消全部清除 | 不执行，静默返回 |
 | topics/ 不存在 | 静默跳过队列清理（幂等操作） |
+| `--reap` 时环境无 node | reaper.sh 退 1 并 `ERROR: 未找到 node`；不动任何文件，改用 `--compact` 的 find 路径 |
+| `--reap` 时黑板目录不存在 | reaper.sh 报 WARN 退 0（未初始化不算失败） |

@@ -391,9 +391,13 @@ tombstone 只含元信息、不含留言正文，不算污染黑板。
 | `package.json` | 版本号 | 1.1.0 → 1.2.0（`.claude-plugin/plugin.json` 没有 version 字段，不动） |
 | `install.sh` | **P0-6（自动补）** | 注册进 `installed_plugins.json` 的 `version` 从硬编码 `1.1.0` 改为读 `package.json`，否则升版后装出来的插件被登记成旧版本 |
 | `scripts/sync-index.sh` | **追加放行（2026-12-07，不属于接力实施）** | 入参 `$#` 检查 + 内容闸门（空/非法 JSON/缺对象 `tasks` 一律拒写）+ 覆盖前 `.index.bak`；落盘手法与 schema 未变。基线换值见 `test/isolation.test.sh` 豁免记录 9 |
+| `scripts/reaper.sh` | **新增（2026-12-07 需求方指令，不属于接力实施）** | 黑板定长回收：done/ 14d、failed/ 90d、无引用摘要 90d、全空 topic 骨架 30d、崩溃临时残留 1h。三条硬判据——号头保护（id 最大的消息永不单独删，否则 `produce.sh` 现扫取号会回退重号）、queue 默认不动（`--queue-days` 显式开启也只是移入 failed/ 标注死因，不直接删）、消息体读不出时本轮跳过摘要回收（证不出"无引用"就不删）。永不出黑板根目录、永不写 index.json/relay |
+| `test/reaper.test.sh` | 新增 | 34 条断言钉上述判据：`--dry-run` 用整树 sha256 指纹证零副作用；index/relay 隔离；幂等；非法 topic 名只 WARN；夹具形状对齐 `produce.sh` 真实产物（数字 id + 相对黑板的 summaryFile + 无冒号时区） |
+| `skills/clear/SKILL.md` | 追加 `--reap` 模式（Phase 2D） | 用的正是 §四.1 预先放行的那个文件；`--compact` 的既有语义（一刀切删归档、不动 queue）一字未改，`--reap` 是它的分级版本 |
+| `package.json` | 版本号 | 1.2.0 → 1.3.0（reaper 与 sync-index 闸门都是向后兼容的新增能力） |
 
 **改到现有文件的地方只有两处**：`clear/SKILL.md` 全量模式加删 relay 命名空间的说明（+2 行），以及 `install.sh` 的 P0-6 版本号取值（仅这一行来源变更，hook 注册与其余逻辑不动）。其余 4 个 SKILL.md（start/set/get/consume）与 4 个既有脚本严格零 diff——`test/isolation.test.sh` 的 (d) 块按内容 md5 + mode 钉住它们，`install.sh` 的基线改值走该文件里记录的豁免流程。
-> 上句在 2026-12-07 之后有一条例外：`sync-index.sh` 按上表追加放行（豁免记录 9），守的是 v2 资产安全而非接力需求；`produce.sh` / `consume.sh` / `watcher.sh` 与四个 SKILL.md 仍是零 diff。
+> 上句在 2026-12-07 之后有一条例外：`sync-index.sh` 按上表追加放行（豁免记录 9），守的是 v2 资产安全而非接力需求；`produce.sh` / `consume.sh` / `watcher.sh` 与四个 SKILL.md 仍是零 diff。同日的回收工作没有触碰冻结面：`reaper.sh` 与 `reaper.test.sh` 是新文件，挂载点 `clear/SKILL.md` 本就是唯一被放行的那个。
 
 ### 已拍板项
 
