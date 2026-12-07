@@ -67,7 +67,8 @@
 需求方的核心诉求。四条：
 
 1. **现有实现零 diff**——`produce.sh` / `consume.sh` / `sync-index.sh` / `watcher.sh` 与 start/set/get/consume 四个 SKILL.md 全部不改（`clear/SKILL.md` 是唯一被放行的，见 §十一）；`install.sh` 不新增 hook，内容只被 P0-6 放行一处（注册版本号改取 `package.json`）。新逻辑全在新文件。
-2. **不写 index.json**——`sync-index.sh` 是整文件盲目覆盖写（`printf > tmp; mv`，无锁无 CAS）。接力若也走"读 index → 改 → 整体写回"，会把 `get`/`clear` 依赖的 index.json 打烂。接力状态独立存 `relay.json`。
+   - 追加放行一处（需求方 2026-12-07 指令，见 §十一 与 `test/isolation.test.sh` 豁免记录 9）：`sync-index.sh` 加"内容闸门 + 上一版 `.index.bak`"。它守的是 v2 自身的资产安全（一次拼串错误就把注册表清成 0 字节），与接力无关；接力依旧不得使用它写 `index.json`。其余三个脚本仍严格零 diff。
+2. **不写 index.json**——`sync-index.sh` 是整文件覆盖写（`printf > tmp; mv`，无锁无 CAS）。豁免记录 9 给它加的是"内容形状闸门 + 上一版备份"，不改变"后写整体覆盖前写"这件事，接力若也走"读 index → 改 → 整体写回"，仍会把 `get`/`clear` 依赖的 index.json 打烂。接力状态独立存 `relay.json`。
 3. **不走 topics 队列**——接力指令若写进 `topics/{token}.{platform}/queue/`，claude 的 UserPromptSubmit hook 会把"请修改 /api/x"当对端摘要注入用户正在进行的**无关会话**。这条不是洁癖，是正确性要求。
 4. **原有 pull / push 模式互不感知**，可并行使用。
 
@@ -389,8 +390,10 @@ tombstone 只含元信息、不含留言正文，不算污染黑板。
 | `skills/clear/SKILL.md` | **+2 行** | 全量清除时顺带删 relay 命名空间（已拍板：加）+ 首段范围句同步 |
 | `package.json` | 版本号 | 1.1.0 → 1.2.0（`.claude-plugin/plugin.json` 没有 version 字段，不动） |
 | `install.sh` | **P0-6（自动补）** | 注册进 `installed_plugins.json` 的 `version` 从硬编码 `1.1.0` 改为读 `package.json`，否则升版后装出来的插件被登记成旧版本 |
+| `scripts/sync-index.sh` | **追加放行（2026-12-07，不属于接力实施）** | 入参 `$#` 检查 + 内容闸门（空/非法 JSON/缺对象 `tasks` 一律拒写）+ 覆盖前 `.index.bak`；落盘手法与 schema 未变。基线换值见 `test/isolation.test.sh` 豁免记录 9 |
 
 **改到现有文件的地方只有两处**：`clear/SKILL.md` 全量模式加删 relay 命名空间的说明（+2 行），以及 `install.sh` 的 P0-6 版本号取值（仅这一行来源变更，hook 注册与其余逻辑不动）。其余 4 个 SKILL.md（start/set/get/consume）与 4 个既有脚本严格零 diff——`test/isolation.test.sh` 的 (d) 块按内容 md5 + mode 钉住它们，`install.sh` 的基线改值走该文件里记录的豁免流程。
+> 上句在 2026-12-07 之后有一条例外：`sync-index.sh` 按上表追加放行（豁免记录 9），守的是 v2 资产安全而非接力需求；`produce.sh` / `consume.sh` / `watcher.sh` 与四个 SKILL.md 仍是零 diff。
 
 ### 已拍板项
 

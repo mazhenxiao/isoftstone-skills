@@ -2,12 +2,53 @@
 # sync-index.sh — 原子写入 index.json，防止写入中断导致文件损坏
 # 用法：sync-index.sh <blackboard-path> <json-content>
 # 示例：sync-index.sh /path/to/blackboard '{"blackboard":"/path","tasks":{}}'
+# 入参闸门：空内容 / 非法 JSON / 缺对象形态的 tasks 一律拒绝写入（exit 1，原文件不动），
+#          覆盖已存在的 index.json 前留一份 .index.bak。用例见 test/index-guard.test.sh。
 
 set -euo pipefail
+
+if [ "$#" -ne 2 ]; then
+    echo "用法: sync-index.sh <blackboard-path> <json-content>" >&2
+    exit 1
+fi
 
 BLACKBOARD="$1"
 JSON_CONTENT="$2"
 INDEX_FILE="${BLACKBOARD}/index.json"
+
+# 没有 node 就没有校验能力。宁可不写也不盲写：本脚本是整文件覆盖，放行一次坏内容 = 注册表报废
+# （produce/consume 早已硬依赖 node，此处不是新增依赖，只是把失败点提前到写入之前）。
+command -v node >/dev/null 2>&1 || {
+    echo "ERROR: 未找到 node，无法校验 index.json 内容，拒绝写入: ${INDEX_FILE}" >&2
+    exit 1
+}
+
+# 内容闸门：调用方的 JSON 全部由上游拼接而来（SKILL.md 里的 node 片段、AI 生成的整份覆盖），
+# 拼参出错就会送进空串或半截文档；index.tasks 是 produce.sh 推导收件人与 get/clear 的读取根，
+# 缺它的文档合法但无用，落盘后表现为"板子还在，所有条目凭空消失"。
+# 路径经 env 传入：node -e 的 process.argv[1] 是脚本位而非业务参数，按位置取会取错（本次事故的形状）。
+printf '%s' "$JSON_CONTENT" | IDX_PATH="$INDEX_FILE" node -e '
+    let raw = "";
+    process.stdin.on("data", (c) => { raw += c; });
+    process.stdin.on("end", () => {
+        const where = process.env.IDX_PATH;
+        const die = (m) => { console.error("ERROR: " + m + ": " + where); process.exit(1); };
+        if (!raw.trim()) die("index.json 内容为空（疑似上游拼参失败），拒绝写入");
+        let doc;
+        try {
+            doc = JSON.parse(raw);
+        } catch (e) {
+            die("index.json 内容不是合法 JSON，拒绝写入（" + e.message + "）");
+        }
+        if (doc === null || typeof doc !== "object" || Array.isArray(doc)) {
+            die("index.json 顶层必须是对象，拒绝写入");
+        }
+        if (!Object.prototype.hasOwnProperty.call(doc, "tasks") || doc.tasks === null ||
+            typeof doc.tasks !== "object" || Array.isArray(doc.tasks)) {
+            die("index.json 缺对象形态的 tasks 键，拒绝写入");
+        }
+    });
+'
 
 # 确保黑板目录存在
 mkdir -p "$BLACKBOARD"
@@ -34,6 +75,15 @@ printf '%s' "$JSON_CONTENT" > "$TMP_FILE"
 # 模式对齐失败不许把脚本带崩（包一层 if !），但必须出声：静默退化成 600 比报错更难查
 if ! chmod "$(_target_mode "$INDEX_FILE")" "$TMP_FILE"; then
     echo "WARN: 恢复 index.json 文件模式失败，可能落成 600: ${INDEX_FILE}" >&2
+fi
+
+# 备份上一版：闸门只保证"形状合法"，保证不了"内容正是你想要的"（把整个注册表误写成空 tasks
+# 照样能过闸）。留一份 .index.bak 让这类事故可回滚；首写没有上一版就不造文件。
+# 失败只 WARN 不带崩：备份是保险，不是写入的前提。
+if [ -f "$INDEX_FILE" ]; then
+    if ! cp -p "$INDEX_FILE" "${BLACKBOARD}/.index.bak"; then
+        echo "WARN: 备份上一版 index.json 失败，本次写入继续但不保证可回滚: ${INDEX_FILE}" >&2
+    fi
 fi
 
 # 原子替换；失败必须清理临时文件并报错。

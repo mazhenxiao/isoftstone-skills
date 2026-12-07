@@ -175,7 +175,7 @@ BASE_MD5_PRODUCE=87a1483765b4391564fa74e8263054f2
 #   理由：按 pid 预测的临时名可被抢先占位/换成符号链接，把 index.json 内容写进黑板外任意文件；
 #         且 set -e 下的 `$?` 清理分支永远进不去，mv 失败只会留垃圾、没有 ERROR 行。
 #   注：本文件 :181 的钉死循环里 sync-index.sh 一直在集内（brief 说"不在钉死集"与代码不符，故一并换基线）。
-BASE_MD5_SYNC_INDEX=5c15a37bbdbbeea1d3fe4cc010887330
+BASE_MD5_SYNC_INDEX=d986dbd40536bfae4d330d4af4ba3ba0  # 轮 3 再换，见下方豁免记录 9
 # 豁免记录 6（授权出处 = injection-audit.md B-P1-3/B-P2-3 + 需求方 2026-12-04 指令，待修 4/5）：
 #   变更：① notify() 的 osascript 从"把 body/title 拼进 -e 源码"改成 `on run argv` + argv 传数据
 #         （原来只转义 " 不转义 \，topic 目录名里的 `\"` 提前闭合字符串字面量 → 对端文本落进
@@ -237,6 +237,25 @@ BASE_MD5_INSTALL=740202ebc0f377f1d8f2df7c786341e6
 #   理由：mktemp 建的文件是 0600 而 mv 替换 inode，index.json / .watcher-state-* 会被静默压成 600，
 #         共读黑板的其他用户跑 produce.sh 直接 EACCES = 投递功能被打挂；`__proto__` 会以对象键身份
 #         进 node 原型链，`.` 开头名字撞黑板 dotfile，文档 §二 早已要求排除而代码未做。
+# 豁免记录 9（授权出处 = 需求方 2026-12-07 会话指令「sync-index 防护补丁」，事故证据 = 本机真实黑板
+#   /Users/issuser/work/share-tasks/index.json 被写成 0 字节，无 git 跟踪、无副本，只能靠会话记忆里
+#   的旧 cat 手工重建）：
+#   变更：① `$#` -ne 2 时打用法并 exit 1（原来直接取 `$1`/`$2`，set -u 下缺参只吐一行
+#           `unbound variable`，调用方看不出是哪个参数没传）。
+#         ② 写入前加内容闸门：空/纯空白、非法 JSON、顶层非对象、缺对象形态的 `tasks` 四种形状一律
+#           拒绝 —— stderr 一行 ERROR + exit 1，**index.json 与目录状态一字不动**。
+#         ③ 覆盖已存在的 index.json 前 `cp -p` 一份 `{blackboard}/.index.bak`（首写不造文件；cp 失败
+#           只 WARN，不带崩写入）。
+#         ④ 硬依赖 node（缺失即 exit 1 拒写）。produce/consume 早已要求 node，此处只是把失败点提前。
+#       落盘手法（mktemp + 模式对齐 + if ! mv）、退出码语义、index.json 的 schema 一律未变；
+#       start/set/clear 三个调用方现存的形状全部照写（用例里逐个回归）。
+#   旧值 → 新值：5c15a37bbdbbeea1d3fe4cc010887330 → d986dbd40536bfae4d330d4af4ba3ba0
+#   变更 commit：本轮提交（常数与代码同提交；控制器提交后补实号）
+#   理由：本脚本是无锁整文件覆盖写，而调用方的 JSON 全由上游 node 片段拼接 —— 拼参出错就是空串或
+#         半截文档，实测一次 `node -e` 取参写错（process.argv[1] 是脚本位）即把注册表清成 0 字节。
+#         闸门 + 上一版副本是把"一次拼串错误 = 全板报废"降级成"一次非零退出"的最低成本手段。
+#   用例：test/index-guard.test.sh（37 断言，含红→绿前后的空串/空白/非法 JSON/缺 tasks/tasks 非对象
+#         与三个合法形状的回归、.index.bak 首写与覆盖两分支、644 模式回归）
 _md5() {
   # macOS 用 md5，Linux 兜底 md5sum；两边都要给出同一个 32 位十六进制串
   if command -v md5 >/dev/null 2>&1; then
