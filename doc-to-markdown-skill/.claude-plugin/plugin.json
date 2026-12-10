@@ -1,0 +1,7 @@
+{
+  "name": "doc-to-markdown",
+  "description": "把 Word/PPT/Excel/PDF/图片转换为单文件 Markdown：docx 补齐页眉/页脚/脚注/批注/文本框，pptx 保留备注，xlsx 展开合并单元格，图片内联 base64，并校验乱码与中文丢字。",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

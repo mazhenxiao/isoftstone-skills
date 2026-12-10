@@ -1,0 +1,14 @@
+{
+  "name": "doc-to-markdown",
+  "version": "1.0.0",
+  "description": "Document to single-file Markdown with Chinese integrity checks",
+  "type": "module",
+  "scripts": {
+    "test": "bash test/run.sh"
+  },
+  "pi": {
+    "skills": [
+      "./skills"
+    ]
+  }
+}

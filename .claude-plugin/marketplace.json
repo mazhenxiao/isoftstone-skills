@@ -37,6 +37,16 @@
       },
       "description": "将 UI 图片转成语义化 YAML 的 AI 前置视觉中枢：视觉拆解→像素采样校准→三层 YAML→HTML 还原→量化验证闭环，产出可度量的样式事实来源",
       "version": "1.0.0"
+    },
+    {
+      "name": "doc-to-markdown",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "doc-to-markdown-skill"
+      },
+      "description": "文档转单文件 Markdown：docx/pptx/xlsx/pdf 增强，图片内联 base64，补齐页眉页脚/备注/合并单元格，并校验乱码与中文丢字",
+      "version": "1.0.0"
     }
   ]
 }
