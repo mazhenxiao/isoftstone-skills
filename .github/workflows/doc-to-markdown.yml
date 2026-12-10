@@ -1,0 +1,37 @@
+name: doc-to-markdown
+
+on:
+  push:
+    paths:
+      - "doc-to-markdown-skill/**"
+      - ".github/workflows/doc-to-markdown.yml"
+  pull_request:
+    paths:
+      - "doc-to-markdown-skill/**"
+      - ".github/workflows/doc-to-markdown.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: doc-to-markdown-skill/skills/doc-to-markdown/requirements.txt
+
+      - name: Install dependencies
+        run: python -m pip install -r doc-to-markdown-skill/skills/doc-to-markdown/requirements.txt
+
+      - name: Run fixtures and end-to-end checks
+        run: bash doc-to-markdown-skill/test/run.sh
+
+      - name: Check shell syntax
+        run: |
+          bash -n doc-to-markdown-skill/install.sh
+          bash -n doc-to-markdown-skill/test/run.sh

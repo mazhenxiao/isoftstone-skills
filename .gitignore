@@ -5,5 +5,11 @@
 # 属于其他会话的工作区副本，误 add 会把整棵树塞进 main 的历史
 .qoder/
 
-# 依赖目录（当前三个 skill 包都声明零依赖，出现即说明有人在仓库里装了东西）
+# 依赖目录（出现即说明有人在仓库里装了东西）
 node_modules/
+
+# Python 缓存与本地虚拟环境（doc-to-markdown 的脚本与测试会生成）
+__pycache__/
+*.py[cod]
+.venv/
+doc-to-markdown-skill/test/.tmp/
