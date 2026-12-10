@@ -12,9 +12,11 @@ iSoftStone 共享 Skills 合集，跨 AI CLI 平台使用。
 /plugin install share-task@isoftstone-skills
 /plugin install isoftstone@isoftstone-skills
 /plugin install img2yaml@isoftstone-skills
+/plugin install doc-to-markdown@isoftstone-skills
 ```
 
-也可 clone 本仓库后直接使用：`bash share-task-skill/install.sh install`。
+也可 clone 本仓库后直接使用：`bash share-task-skill/install.sh install` 或
+`bash doc-to-markdown-skill/install.sh install`。
 
 ## 插件列表
 
@@ -79,8 +81,22 @@ Bug 修复编排工作流。以 `debugging-and-error-recovery` 做根因分析�
 
 完整说明：见 [img2yaml-skill/README.md](img2yaml-skill/README.md)。
 
+### doc-to-markdown
+
+把 Word、PPT、Excel、PDF、图片转换成单文件 Markdown。在 MarkItDown 之上补齐 docx 页眉/页脚/脚注/批注/文本框、pptx 演讲者备注、xlsx 合并单元格与嵌入图片，默认图片 base64 内联，并在转换后校验 U+FFFD、乱码特征与中文字符覆盖率。
+
+| 用法 | 说明 |
+|---|---|
+| `/doc-to-markdown:doc-to-markdown <文件路径>` | 手动调用 |
+| "转 Markdown / 提取文档内容 / Word 转 md / 解析 PDF…" | 自然语言自动触发 |
+
+`--strict` 模式下，乱码或中文丢字会返回非零退出码，适合批处理；`--simple` 只看正文，不导出图片与附加章节。
+
+完整说明：见 [doc-to-markdown-skill/README.md](doc-to-markdown-skill/README.md)。
+
 ## 依赖
 
 - share-task：bash + node（JSON 操作，不依赖 jq）
 - img2yaml：Python 3 + Pillow（颜色采样与像素 diff），macOS Vision（文字 OCR，脚本自动编译）
-- 无其他第三方依赖，仅需文件读写权限
+- doc-to-markdown：Python 3.10+，`markitdown>=0.1.10,<0.2`、python-docx、python-pptx、openpyxl、lxml、Pillow；可选 LibreOffice（旧版 doc/xls/ppt）、tesseract+chi_sim 与 poppler（扫描件 OCR）
+- 以上依赖均按需安装；插件本身只读写本地文件，不上传文档内容
