@@ -1,0 +1,7 @@
+{
+  "name": "generate-prd-guide",
+  "description": "根据 PRD（.md/.docx）+ 设计图自动生成全栈开发引导文档：一次产出前端页面指南与后端接口契约、数据模型 DDL、模块级实现指南与测试计划，前后端共享同一份需求事实（feature-spec.json / project-spec.json），字段名与枚举只有一个真相源。触发词：生成开发指南、前端开发文档、根据 PRD 生成、PRD 转开发文档、全栈开发指南、后端开发指南、接口契约、数据模型 DDL、backend guide、API contract。边界：只产出 DDL、SQL、方法签名、注解与实现说明，不产出可编译业务源码。",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

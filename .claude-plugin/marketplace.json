@@ -16,7 +16,7 @@
         "path": "share-task-skill"
       },
       "description": "跨 AI CLI 平台的任务共享工具，通过文件级黑板共享任务上下文和会话摘要",
-      "version": "1.0.0"
+      "version": "1.3.0"
     },
     {
       "name": "isoftstone",
@@ -46,6 +46,16 @@
         "path": "doc-to-markdown-skill"
       },
       "description": "文档转单文件 Markdown：docx/pptx/xlsx/pdf 增强，图片内联 base64，补齐页眉页脚/备注/合并单元格，并校验乱码与中文丢字",
+      "version": "1.0.0"
+    },
+    {
+      "name": "generate-prd-guide",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "generate-prd-guide-skill"
+      },
+      "description": "PRD + 设计图生成全栈开发引导文档：接口契约、数据模型 DDL、模块级实现指南与测试计划，前后端共享同一份需求事实，CK0–CK3 人工闸口 + 确定性脚本校验",
       "version": "1.0.0"
     }
   ]

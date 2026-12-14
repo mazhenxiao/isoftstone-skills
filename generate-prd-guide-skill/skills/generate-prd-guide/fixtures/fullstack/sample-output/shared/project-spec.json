@@ -1,0 +1,46 @@
+{
+  "schemaVersion": "1.0",
+  "projectName": "智慧园区",
+  "source": {
+    "prdPath": "fixtures/fullstack/mini-project/prd.md",
+    "normalizedPath": "temp/prd.normalized.md",
+    "conversionReport": "temp/prd-conversion-report.json"
+  },
+  "modules": [
+    {
+      "moduleId": "device",
+      "moduleName": "设备管理",
+      "prdChapters": [
+        "2"
+      ],
+      "discovery": {
+        "method": "heading",
+        "confidence": "high"
+      },
+      "pages": [
+        "设备列表页",
+        "新增设备"
+      ],
+      "entities": [
+        "Device"
+      ],
+      "dictionaries": [
+        "device_status"
+      ],
+      "permissions": [],
+      "dependsOn": []
+    }
+  ],
+  "shared": {
+    "entities": [
+      "SysDept",
+      "SysUser"
+    ],
+    "dictionaries": [],
+    "permissions": [
+      "system:dict:list"
+    ],
+    "endpoints": []
+  },
+  "gaps": []
+}

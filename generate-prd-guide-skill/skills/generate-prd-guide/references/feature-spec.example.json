@@ -1,0 +1,46 @@
+{
+  "schemaVersion": "1.0",
+  "moduleName": "设备管理",
+  "version": "v1.0",
+  "generatedAt": "2026-12-10T00:00:00Z",
+  "source": { "prdPath": "docs/prd.md", "designPath": "docs/design.yaml", "apiDocPath": null },
+  "pages": [
+    {
+      "pageId": "device-list",
+      "pageName": "园区设备列表页",
+      "route": "/system/device",
+      "pageType": "list",
+      "modules": [
+        {
+          "moduleId": "M1",
+          "moduleName": "筛选查询区",
+          "moduleType": "search",
+          "fields": [
+            {
+              "label": "设备编码",
+              "apiFieldName": "deviceCode",
+              "component": "Input",
+              "required": false,
+              "readonly": false,
+              "type": "string",
+              "dictCode": null,
+              "prdSection": "2.1"
+            }
+          ],
+          "buttons": [{ "name": "查询", "action": "query" }]
+        }
+      ]
+    }
+  ],
+  "dictionaries": [
+    {
+      "dictCode": "device_status",
+      "dictName": "设备状态",
+      "items": [{ "label": "正常", "value": "0" }, { "label": "停用", "value": "1" }]
+    }
+  ],
+  "endpoints": [
+    { "operationId": "devicePage", "method": "GET", "path": "/system/device/page", "summary": "分页查询设备" }
+  ],
+  "gaps": []
+}

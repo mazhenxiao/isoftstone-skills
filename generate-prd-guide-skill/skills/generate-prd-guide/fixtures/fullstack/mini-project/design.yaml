@@ -1,0 +1,56 @@
+# 设计说明（设备管理 · 迷你夹具 design.yaml）
+# 与 prd.md 同形状的最小设计图输入：只描述页面/模块/字段/按钮/弹窗，不含接口事实。
+type: page
+name: 设备列表页
+route: /system/device
+pageType: list
+modules:
+  - name: 搜索区
+    type: search
+    fields:
+      - label: 设备名称
+        component: Input
+        placeholder: 支持模糊匹配
+    buttons:
+      - label: 查询
+  - name: 数据表格
+    type: table
+    columns:
+      - label: 设备编号
+        component: TableColumn
+      - label: 设备名称
+        component: TableColumn
+      - label: 状态
+        component: TableColumn
+        dict: device_status
+    pagination:
+      pageParam: pageNum
+      sizeParam: pageSize
+      defaultSize: 10
+  - name: 工具栏
+    type: action
+    buttons:
+      - label: 新增
+      - label: 导出
+modals:
+  - name: 新增设备
+    trigger: 工具栏「新增」按钮
+    fields:
+      - label: 设备名称
+        component: Input
+        required: Y
+      - label: 状态
+        component: Select
+        dict: device_status
+        default: online
+    buttons:
+      - label: 保存
+      - label: 取消
+dictionaries:
+  - dictCode: device_status
+    dictName: 设备状态
+    items:
+      - label: 在线
+        value: online
+      - label: 离线
+        value: offline
