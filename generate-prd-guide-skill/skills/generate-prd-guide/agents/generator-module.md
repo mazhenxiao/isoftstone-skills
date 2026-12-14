@@ -83,6 +83,14 @@ Markdown 文件，保存到 `{outputDir}/page-{pageId}.md`
 
 > PRD：[章节]({prdPath}#{anchor}) | 设计图来源：`{designFileName}`
 
+### 设计图线框（自动生成，勿手写）
+
+> **说明**：以下线框由 `render_wireframe.py` 从下面的 YAML 派生，供人工核对布局与层级。
+
+\```text
+{wireframe}
+\```
+
 ### 设计图结构（完整内容）
 
 > **说明**：以下内容来自设计图文档，完整嵌入以便快速查阅。
@@ -99,6 +107,17 @@ Markdown 文件，保存到 `{outputDir}/page-{pageId}.md`
 ...
 ```
 
+**线框怎么来**：`designFormat` 为 YAML 时，把该模块的 `{designSnippet}` 存成临时文件，跑
+
+```bash
+python3 scripts/fullstack/render_wireframe.py --width 72 /tmp/snippet.yaml
+```
+
+整段 stdout（含外层 ` ```text ` 围栏）原样替换 `{wireframe}`。**禁止自己画、禁止手改**：
+`check_output.py` 会对「设计图线框」块重跑渲染器逐字比对，不一致即判漂移并停止交付。
+渲染器只吃 img2yaml 的 YAML 子集，遇到块标量/锚点等构造会 exit 3 报错——那是 YAML 本身要人工核对，
+不要绕过去手写一张图。HTML/ASCII/Markdown 格式**不生成**线框小节（非 YAML 内容已是可视化形态）。
+
 **代码块语言映射**：
 
 | designFormat | codeBlockLang | 说明 |
@@ -114,6 +133,7 @@ Markdown 文件，保存到 `{outputDir}/page-{pageId}.md`
 - `{designFileName}`：设计图文件名
 - `{start}` / `{end}`：行号范围
 - `{codeBlockLang}`：根据 designFormat 映射的代码块语言
+- `{wireframe}`：`render_wireframe.py` 对 `{designSnippet}` 的 stdout（仅 YAML 格式）
 
 ### 3. 字段清单表格
 
@@ -207,6 +227,7 @@ Markdown 文件，保存到 `{outputDir}/page-{pageId}.md`
 ## 质量检查清单
 
 - [ ] 设计图内容已完整嵌入（不能只有链接，格式与 designFormat 一致）
+- [ ] YAML 格式模块带「设计图线框」，且线框是 `render_wireframe.py` 的输出原样粘贴（未手绘、未手改）
 - [ ] 页面概览信息完整
 - [ ] 所有模块都已生成章节
 - [ ] 字段清单列数正确（普通 7 列 / 审批 8 列）

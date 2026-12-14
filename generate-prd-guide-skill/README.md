@@ -62,6 +62,22 @@ cp -R generate-prd-guide-skill/skills/generate-prd-guide ~/.qoder/skills/
 | AI 生成文档时凭印象补细节 | 每条产出必须能追溯到 PRD / API 文档 / 设计图，否则标 `[待确认: 原因]` |
 | 交付物不可核对 | 4 个确定性脚本做机械校验（`check_output.py` / `validate_cross_track.py` / `validate_artifacts.py` / `check_skill_assets.py`），不靠自我感觉 |
 
+## 设计图线框预览
+
+img2yaml 的模块片段是纯 YAML，人核对时看不出布局。模块章节因此在 YAML 之前先给一张
+终端线框图（宽 72 列，按 `bounds` 等比、同一水平带并排、超出 `MAX_ROWS` 显式说明）：
+
+```text
+┌─ nav app-header──────────────────────────────────────────────────────┐
+│ ‹ 返回 │ 中远海运智能物联网平台                 │ 2026-10-10 09:50:… │
+└──────────────────────────────────────────────────────────────────────┘
+```
+
+图是**派生物**，不是产物：由 `scripts/fullstack/render_wireframe.py` 从 YAML 生成，
+`check_output.py` 重跑渲染器逐字比对，手写或改过 YAML 没重跑即判漂移。手写线框被禁止，
+是因为图错的时候人比读 YAML 更容易信它。解析器只实现 img2yaml 的 YAML 子集（纯 stdlib，
+不引 PyYAML），遇到块标量/锚点等构造直接 exit 3 报错而不是猜。
+
 ## 人工闸口 CK0–CK3
 
 `strict=true`（默认）时四个检查点逐个暂停等确认：
@@ -85,7 +101,7 @@ cp -R generate-prd-guide-skill/skills/generate-prd-guide ~/.qoder/skills/
 ## 测试与自检
 
 ```bash
-bash test/run.sh                              # 221 passed（fullstack 161 + backend 60）
+bash test/run.sh                              # 252 passed（fullstack 192 + backend 60）
 cd skills/generate-prd-guide
 python3 scripts/fullstack/check_output.py \
   --output-dir fixtures/fullstack/sample-output --mode fullstack   # 样例树布局，期望 exit 0

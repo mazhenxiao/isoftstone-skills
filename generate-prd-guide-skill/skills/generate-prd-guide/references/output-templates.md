@@ -61,6 +61,16 @@ flowchart LR
 
 > PRD：[PRD 章节]({prdPath}#{prdAnchor}) | 设计图来源：`{designFileName}`
 
+### 设计图线框（自动生成，勿手写）
+
+> **说明**：线框是下方 YAML 的派生视图，供人工核对布局比例与层级。必须由脚本生成：
+> `python3 scripts/fullstack/render_wireframe.py --width 72 snippet.yaml`，整段 stdout 原样贴入。
+> `check_output.py` 会重跑渲染器逐字比对，手写或改过 YAML 没重跑都会被判漂移。
+
+```text
+{wireframe}
+```
+
 ### 设计图结构（完整内容）
 
 > **说明**：以下内容来自设计图文档（{designFormat} 格式），完整嵌入以便快速查阅，无需跳转。
@@ -498,10 +508,15 @@ flowchart TD
 | ASCII | `text` | ````text\n┌──────────────────────┐...` |
 | Markdown | `text` | ````text\n## 模块：筛选查询区\n| 字段名 | 组件类型 |...` |
 
+> **「设计图线框」小节只在 `designFormat` 为 YAML 时生成**：非 YAML 格式本身已经是可视化/表格化
+> 内容，且 `render_wireframe.py` 只解析 img2yaml 的 YAML 子集。闸门按「线框块 → 紧跟 yaml 块」
+> 认定派生关系，所以其它格式写了这个标题反而会报「没有紧跟 YAML 块」。
+
 **模板变量**：
 - `{designSnippet}`：通用内容片段（替代原 `{designYamlContent}`）
 - `{designFormat}`：设计图格式
 - `{codeBlockLang}`：映射后的代码块语言
+- `{wireframe}`：`render_wireframe.py` 对 `{designSnippet}` 的 stdout（仅 YAML 格式，含外层 ```text 围栏）
 
 ---
 

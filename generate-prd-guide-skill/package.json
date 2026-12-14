@@ -1,6 +1,6 @@
 {
   "name": "generate-prd-guide",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "description": "PRD + design to fullstack development guides with a single shared requirement fact",
   "scripts": {
     "test": "bash test/run.sh"

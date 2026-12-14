@@ -460,6 +460,9 @@ Scanner → Validator → Indexer（复用前端阶段 0/0.5/1）
    - `{designFormat}`：设计图格式（HTML/YAML/ASCII/Markdown）
    - `{designFileName}`：设计图文件名
    - `{startLine}` / `{endLine}`：对应行号范围
+   - `{wireframe}`：`render_wireframe.py --width 72` 对 `{designSnippet}` 的 stdout，放在
+     「设计图结构」之前供人工核对；**只允许脚本生成**，仅 YAML 格式产出，
+     `check_output.py` 会重跑渲染器逐字比对
 4. **模块导航 + 页面关系图**：每个 `page-*.md` 必须包含：
    - `## 模块导航`：本页所有模块的锚点跳转表
    - `## 页面关系图`：mermaid 图展示本页与其他页面的跳转关系 + 跳转关系说明表

@@ -182,3 +182,5 @@ readiness: {ready|draft|blocked}
 - [ ] 写入顺序符合 §6；`check_output.py` 返回空错误列表。
 - [ ] `backend/` 六类文件由 `backend/agents/assembler.md`（`layout=fullstack`）写出，目录内**不存在**
       `0-backend-validation-report.md` 与 `feature-specs/`。
+- [ ] `### 设计图线框` 块逐字等于对紧随其后的 ```yaml 块重跑 `render_wireframe.py` 的结果
+      （宽度按线框顶边反推）；无「设计图结构」YAML 块的线框、或改过 YAML 没重跑，都算漂移。
