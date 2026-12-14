@@ -7,14 +7,14 @@ PY="${PYTHON:-python3}"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/doc-to-markdown-test.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
-if ! "$PY" -c 'import markitdown, docx, pptx, openpyxl, lxml, PIL' 2>/dev/null; then
+if ! "$PY" -c 'import markitdown, docx, pptx, openpyxl, lxml, PIL, pymupdf' 2>/dev/null; then
   echo "缺少测试依赖，请先执行：" >&2
   echo "  $PY -m pip install -r \"$SKILL/requirements.txt\"" >&2
   exit 1
 fi
 
 "$PY" "$ROOT/test/make_fixtures.py" --out "$TMP/fixtures" >/dev/null
-"$PY" "$ROOT/test/test_pdf_layer.py"
+"$PY" "$ROOT/test/test_pdf_layer.py" -v
 
 run_case() {
   local kind="$1" input="$2" mode="$3"

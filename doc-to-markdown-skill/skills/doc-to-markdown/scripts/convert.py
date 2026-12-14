@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import datetime as dt
 import json
 import mimetypes
@@ -606,12 +607,16 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict) -> tuple[str, str]:
     MarkItDown, _, _, _ = _load_markitdown()
     md = MarkItDown(enable_plugins=False).convert(str(path), keep_data_uris=True).markdown or ""
     doc = pdf_layer.open_pdf(path)
-    report["checks"]["pdf_text_source"] = "pymupdf" if doc is not None else "none"
+    source = ""
     if doc is None:
-        report["warnings"].append(
-            "未安装 PyMuPDF：PDF 中文覆盖校验与视觉模式已跳过，当前仅 markitdown 文本。"
-        )
-    source = pdf_layer.text_layer(doc)
+        label, warning = pdf_layer.text_source(None, "")
+    else:
+        with contextlib.closing(doc):
+            source = pdf_layer.text_layer(doc)
+            label, warning = pdf_layer.text_source(doc, source)
+    report["checks"]["pdf_text_source"] = label
+    if warning:
+        report["warnings"].append(warning)
     visible = DATA_IMAGE_RE.sub("", md)
     sparse = len(re.sub(r"\s", "", visible)) < 20
     langs = _tesseract_langs()

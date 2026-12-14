@@ -61,6 +61,12 @@ class TextLayerTest(unittest.TestCase):
         cls.tmp = tempdir()
         cls.cjk_pdf = cls.tmp / "cjk.pdf"
         make_fixtures.make_cjk_pdf(cls.cjk_pdf)
+        cls.scan_pdf = cls.tmp / "scan.pdf"
+        make_fixtures.make_scan_pdf(cls.scan_pdf)
+        cls.locked_pdf = cls.tmp / "locked.pdf"
+        make_fixtures.make_locked_pdf(cls.locked_pdf)
+        cls.broken_pdf = cls.tmp / "broken.pdf"
+        make_fixtures.make_broken_pdf(cls.broken_pdf)
 
     @classmethod
     def tearDownClass(cls):
@@ -96,6 +102,82 @@ class TextLayerTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("中文覆盖=13/13", result.stderr)
 
+    def test_text_layer_coerces_pages_that_return_none(self):
+        # get_text 返回 None（而不是抛异常）时，拼接必须照做降级，不能抛穿 text_layer 的契约。
+        class NonePage:
+            def get_text(self, *args, **kwargs):
+                return None
+
+        self.assertEqual(pdf_layer.text_layer([NonePage()]), "")
+
+    def test_convert_pdf_closes_the_document(self):
+        # Task 2/3 会在同一进程里反复 open_pdf（profile / 整页渲染），句柄要确定性释放。
+        # 探针只做记录，真实 open_pdf 照常执行，断言打在真 Document 上。
+        opened = []
+        real_open_pdf = pdf_layer.open_pdf
+
+        def spy(path):
+            doc = real_open_pdf(path)
+            opened.append(doc)
+            return doc
+
+        pdf_layer.open_pdf = spy
+        try:
+            convert.convert_pdf(self.cjk_pdf, "off", convert.new_report())
+        finally:
+            pdf_layer.open_pdf = real_open_pdf
+
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].is_closed)
+
+    def test_unreadable_file_is_not_reported_as_missing_dependency(self):
+        # 本机装着 PyMuPDF，只是这份文件它读不开：让用户去 pip install 是指错方向。
+        report = convert.new_report()
+        md, source = convert.convert_pdf(self.broken_pdf, "off", report)
+        self.assertTrue(md.strip())
+        self.assertEqual(source, "")
+        self.assertEqual(report["checks"]["pdf_text_source"], "unreadable")
+        self.assertFalse([w for w in report["warnings"] if "未安装" in w], report["warnings"])
+        self.assertTrue([w for w in report["warnings"] if "PyMuPDF" in w], report["warnings"])
+
+    def test_cli_never_tells_installed_machine_to_install_pymupdf(self):
+        result = run_cli(self.broken_pdf, self.tmp)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("未安装 PyMuPDF", result.stderr)
+        self.assertIn("PyMuPDF", result.stderr)
+
+    def test_opened_document_with_empty_text_layer_warns(self):
+        # 反过来的情形更安静：open 成功、每页都读不出字，过去写成 pymupdf 且一句警告都没有。
+        report = convert.new_report()
+        _, source = convert.convert_pdf(self.scan_pdf, "off", report)
+        self.assertEqual(source, "")
+        self.assertEqual(report["checks"]["pdf_text_source"], "unreadable")
+        self.assertFalse([w for w in report["warnings"] if "未安装" in w], report["warnings"])
+        self.assertTrue([w for w in report["warnings"] if "文本层" in w], report["warnings"])
+
+    def test_locked_document_blames_password_not_install(self):
+        with contextlib.closing(pdf_layer.open_pdf(self.locked_pdf)) as doc:
+            self.assertIsNotNone(doc)  # 加密文档 open 是成功的，坏在读取这一步
+            source = pdf_layer.text_layer(doc)
+            label, warning = pdf_layer.text_source(doc, source)
+        self.assertEqual(source, "")
+        self.assertEqual(label, "unreadable")
+        self.assertIn("密码", warning)
+        self.assertNotIn("未安装", warning)
+
+    def test_readable_document_asks_for_no_warning(self):
+        with contextlib.closing(pdf_layer.open_pdf(self.cjk_pdf)) as doc:
+            source = pdf_layer.text_layer(doc)
+            label, warning = pdf_layer.text_source(doc, source)
+        self.assertEqual(label, "pymupdf")
+        self.assertEqual(warning, "")
+
+    def test_missing_pymupdf_is_the_only_none_case(self):
+        with pymupdf_unavailable():
+            label, warning = pdf_layer.text_source(None, "")
+        self.assertEqual(label, "none")
+        self.assertIn("未安装 PyMuPDF", warning)
+
 
 class DegradationTest(unittest.TestCase):
     """没装 PyMuPDF 的机器：PDF 仍要转换成功，且报告里看得出中文覆盖未校验。"""
@@ -116,6 +198,21 @@ class DegradationTest(unittest.TestCase):
         self.assertEqual(report["checks"]["pdf_text_source"], "none")
         self.assertEqual(report["checks"]["cjk_source_chars"], -1)
         self.assertFalse(convert.has_blocking_issues(report))
+        self.assertTrue(any("未安装 PyMuPDF" in w for w in report["warnings"]))
+
+    def test_broken_file_without_pymupdf_still_reports_none(self):
+        # "none" 的语义必须是且仅是「装不上 PyMuPDF」，Task 2 的 --pdf-mode 与 Task 6 的文档都按它分支。
+        tmp = tempdir()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        broken = tmp / "broken.pdf"
+        make_fixtures.make_broken_pdf(broken)
+
+        report = convert.new_report()
+        with pymupdf_unavailable():
+            _, source = convert.convert_pdf(broken, "off", report)
+
+        self.assertEqual(source, "")
+        self.assertEqual(report["checks"]["pdf_text_source"], "none")
         self.assertTrue(any("未安装 PyMuPDF" in w for w in report["warnings"]))
 
 

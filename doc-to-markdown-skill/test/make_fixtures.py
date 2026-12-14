@@ -206,20 +206,61 @@ def make_pdf(
     path.write_bytes(out.getvalue())
 
 
+def _skip_without_pymupdf() -> bool:
+    """未装 PyMuPDF 的机器：打印 SKIP 后跳过该夹具（不 sys.exit，见计划 R5）。"""
+    print("SKIP: pymupdf 未安装", file=sys.stderr)
+    return False
+
+
 def make_cjk_pdf(path: Path) -> bool:
     """写一个含中文文本层的 PDF（china-s 内置字体，离线可用）。
 
     返回是否真的产出，未装 PyMuPDF 时打印 SKIP 并返回 False。
     """
     if pymupdf is None:
-        print("SKIP: pymupdf 未安装", file=sys.stderr)
-        return False
+        return _skip_without_pymupdf()
     doc = pymupdf.open()
     page = doc.new_page()
     page.insert_text((72, 120), "物流样式与UI规范：中文覆盖校验", fontname="china-s", fontsize=24)
     doc.save(str(path))
     doc.close()
     return True
+
+
+def make_scan_pdf(path: Path) -> bool:
+    """一页位图、零文本层的 PDF（真实扫描件形态）：pymupdf 打得开，但文本层为空。"""
+    if pymupdf is None:
+        return _skip_without_pymupdf()
+    doc = pymupdf.open()
+    page = doc.new_page(width=600, height=200)
+    pixmap = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 20))
+    pixmap.set_rect(pixmap.irect, (200, 10, 10))
+    page.insert_image(page.rect, pixmap=pixmap)
+    doc.save(str(path))
+    doc.close()
+    return True
+
+
+def make_locked_pdf(path: Path) -> bool:
+    """带打开密码的 PDF：pymupdf.open 照样成功，逐页 get_text 才抛异常。"""
+    if pymupdf is None:
+        return _skip_without_pymupdf()
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 120), "机密：中文覆盖校验", fontname="china-s", fontsize=24)
+    doc.save(
+        str(path),
+        encryption=pymupdf.PDF_ENCRYPT_AES_256,
+        owner_pw="owner-pass",
+        user_pw="user-pass",
+    )
+    doc.close()
+    return True
+
+
+def make_broken_pdf(path: Path) -> None:
+    """%PDF 头 + 垃圾字节：markitdown 容忍并产出文本，PyMuPDF 直接拒开。"""
+    path.write_bytes(b"%PDF-1.4\n" + b"\x00 broken \xff body" * 8)
 
 
 def main() -> None:
