@@ -54,7 +54,7 @@ def main() -> None:
     parser.add_argument("--report", required=True, type=Path)
     parser.add_argument("--md", required=True, type=Path)
     parser.add_argument("--format", required=True, choices=["docx", "pptx", "xlsx", "pdf"])
-    parser.add_argument("--mode", required=True, choices=["enhanced", "simple"])
+    parser.add_argument("--mode", required=True, choices=["enhanced", "simple", "cjk", "visual", "assets"])
     args = parser.parse_args()
 
     report = json.loads(args.report.read_text(encoding="utf-8"))
@@ -118,7 +118,17 @@ def main() -> None:
         if report.get("images", 0) < 1:
             fail("xlsx 图片未导出")
     elif args.format == "pdf":
-        expect(md, ["Hello PDF report for doc-to-markdown verification"])
+        checks = report.get("checks", {})
+        if args.mode == "cjk":
+            expect(md, ["物流样式与UI规范：中文覆盖校验"])
+        elif args.mode == "enhanced":
+            expect(md, ["Hello PDF report for doc-to-markdown verification"])
+        if checks.get("pdf_text_source") != "pymupdf":
+            fail(f"PDF 文本层没读出来：{checks.get('pdf_text_source')!r}")
+        if not isinstance(checks.get("ocr_ran"), bool):
+            fail(f"checks.ocr_ran 缺失或不是布尔：{checks.get('ocr_ran')!r}")
+        if args.mode in ("enhanced", "cjk") and report.get("pdf_mode") != "text":
+            fail(f"纯文本夹具被判成视觉主导：pdf_mode={report.get('pdf_mode')!r}")
 
     print(f"OK: {args.format}/{args.mode} -> {args.md}")
 

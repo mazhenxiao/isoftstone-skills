@@ -5,7 +5,8 @@
 - docx：正文用 MarkItDown/mammoth，图片内联；补充页眉、页脚、脚注、尾注、批注、文本框
 - pptx：MarkItDown 原生（表格/图表/备注），图片内联
 - xlsx：openpyxl 逐表渲染，展开合并单元格、转义竖线、保留公式与批注、导出图片
-- pdf：MarkItDown 原生（pdfplumber 表格）；扫描件可选 OCR（pdftoppm + tesseract）
+- pdf：MarkItDown 原生（pdfplumber 表格）+ PyMuPDF 文本层；扫描件可选 OCR（pdftoppm + tesseract）；
+  按页面画像判定文本/视觉主导（--pdf-mode auto|text|visual）
 - doc/xls/ppt：优先用 LibreOffice 转成 OOXML 后走增强管线
 - 图片：内联 base64，可选 OCR
 - 其他：MarkItDown 原生
@@ -603,28 +604,57 @@ def _ocr_pdf(path: Path, langs: list[str]) -> str:
         return "\n\n".join(texts)
 
 
-def convert_pdf(path: Path, ocr_mode: str, report: dict) -> tuple[str, str]:
+def _ocr_ready(langs: list[str]) -> bool:
+    """OCR 能不能真跑：语言包与 pdftoppm 缺一不可。"""
+    return bool(langs and shutil.which("pdftoppm"))
+
+
+def _scan_suspected(source: str, md: str, profile: dict | None) -> bool:
+    """是否疑似扫描件：文本层总字符 < max(20, 40 * 页数)。
+
+    按页数放大，是为了让"每页只有几十字"的多页薄文档也能触发，而单页的正常短文档不会；
+    量文本层而不是量 markitdown 输出——输出短可能只是 markitdown 没提出来，不代表没有文本层。
+    没有画像（没装 PyMuPDF 或这份文档打不开）时退回 markitdown 可见文本口径，不凭空判成扫描件。
+    """
+    if profile is None:
+        return len(re.sub(r"\s", "", DATA_IMAGE_RE.sub("", md))) < 20
+    return len(re.sub(r"\s", "", source)) < max(20, 40 * profile["pages"])
+
+
+def _decide_pdf_mode(requested: str, profile: dict | None, ocr_ran: bool) -> str:
+    """OCR 先、visual 后，二者不叠加；没有画像就没有视觉判定依据，一律走文本。"""
+    if ocr_ran or profile is None:
+        return "text"
+    if requested != "auto":
+        return requested
+    return "visual" if pdf_layer.is_visual(profile) else "text"
+
+
+def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto") -> tuple[str, str]:
     MarkItDown, _, _, _ = _load_markitdown()
     md = MarkItDown(enable_plugins=False).convert(str(path), keep_data_uris=True).markdown or ""
     doc = pdf_layer.open_pdf(path)
     source = ""
+    profile = None
     if doc is None:
         label, warning = pdf_layer.text_source(None, "")
     else:
         with contextlib.closing(doc):
             source = pdf_layer.text_layer(doc)
             label, warning = pdf_layer.text_source(doc, source)
+            profile = pdf_layer.profile(doc)
     report["checks"]["pdf_text_source"] = label
     if warning:
         report["warnings"].append(warning)
-    visible = DATA_IMAGE_RE.sub("", md)
-    sparse = len(re.sub(r"\s", "", visible)) < 20
+    sparse = _scan_suspected(source, md, profile)
     langs = _tesseract_langs()
+    report["checks"]["ocr_ran"] = False
     if ocr_mode != "off" and (ocr_mode == "force" or sparse):
-        if langs and shutil.which("pdftoppm"):
+        if _ocr_ready(langs):
             text = _ocr_pdf(path, langs)
             if text.strip():
                 report["ocr"] = True
+                report["checks"]["ocr_ran"] = True
                 md = text if ocr_mode == "force" or sparse else md + "\n\n## OCR 文本\n\n" + text
         elif ocr_mode == "force":
             report["warnings"].append("未找到 tesseract/pdftoppm，无法执行 OCR。")
@@ -639,6 +669,14 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict) -> tuple[str, str]:
             )
         else:
             report["warnings"].append("PDF 文本极少，可能是扫描件；可用 --ocr force 强制 OCR。")
+
+    report["pdf_mode"] = _decide_pdf_mode(pdf_mode, profile, report["checks"]["ocr_ran"])
+    if report["pdf_mode"] == "visual":
+        report["warnings"].append("视觉主导：整页图与层级还原在 Task 4 落地，当前仍为文本输出")
+    elif pdf_mode == "visual":
+        report["warnings"].append(
+            "已请求 --pdf-mode visual，但本次不能整页截图（OCR 已补齐文本层，或 PyMuPDF 给不出画像），仍按文本模式输出。"
+        )
     return md, source
 
 
@@ -797,7 +835,9 @@ def default_output(path: Path) -> Path:
     return path.with_suffix(".md")
 
 
-def convert(path: Path, kind: str, images: bool, extras: bool, ocr_mode: str, report: dict) -> tuple[str, str]:
+def convert(
+    path: Path, kind: str, images: bool, extras: bool, ocr_mode: str, report: dict, pdf_mode: str = "auto"
+) -> tuple[str, str]:
     if kind == "docx":
         return convert_docx(path, images, extras, report)
     if kind == "pptx":
@@ -805,7 +845,7 @@ def convert(path: Path, kind: str, images: bool, extras: bool, ocr_mode: str, re
     if kind == "xlsx":
         return convert_xlsx(path, images, extras, report)
     if kind == "pdf":
-        return convert_pdf(path, ocr_mode, report)
+        return convert_pdf(path, ocr_mode, report, pdf_mode)
     if kind == "image":
         return convert_image(path, ocr_mode, report)
     if kind == "doc":
@@ -832,6 +872,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-extras", action="store_true", help="不补充页眉/页脚/脚注/批注/文本框")
     parser.add_argument("--simple", action="store_true", help="等价于 --no-images --no-extras")
     parser.add_argument("--ocr", default="auto", choices=["auto", "off", "force"], help="PDF/图片 OCR 策略，默认 auto")
+    parser.add_argument(
+        "--pdf-mode",
+        default="auto",
+        choices=["auto", "text", "visual"],
+        help="PDF 版面策略：auto=按页面画像自动判定文本/视觉主导（默认），text=强制只取文本层，"
+        "visual=强制按视觉主导处理；判定结果写入报告的 pdf_mode",
+    )
     parser.add_argument("--stdout", action="store_true", help="输出到标准输出而不是文件")
     parser.add_argument("--json", action="store_true", help="把转换报告以 JSON 打印到标准输出")
     parser.add_argument("--strict", action="store_true", help="校验发现问题时返回非零退出码")
@@ -881,7 +928,7 @@ def main(argv: list[str] | None = None) -> int:
     report = new_report(str(path), kind, "simple" if args.simple else "enhanced")
 
     try:
-        md, source_text = convert(path, kind, images, extras, args.ocr, report)
+        md, source_text = convert(path, kind, images, extras, args.ocr, report, args.pdf_mode)
     except ConversionError as exc:
         print(f"转换失败：{exc}", file=sys.stderr)
         return 2

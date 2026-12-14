@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""生成测试用文档：复杂 docx、pptx、xlsx、文本 PDF、中文 PDF 与一张 PNG。
+"""生成测试用文档：复杂 docx、pptx、xlsx、文本 PDF、中文 PDF、视觉主导 PDF 与一张 PNG。
 
 只依赖 skill 的运行时依赖（python-docx / python-pptx / openpyxl / Pillow），
 无中文的 PDF 用最小手写文件生成；含中文文本层的 PDF 需要 PyMuPDF，
@@ -258,6 +258,35 @@ def make_locked_pdf(path: Path) -> bool:
     return True
 
 
+def make_visual_pdf(path: Path) -> bool:
+    """视觉主导夹具（设计稿形态）：两页，每页 24 个矢量矩形 + 三档字号（64/28/12）的中文。
+
+    矩形数要压过 VISUAL_DRAWINGS_MIN(20) 才会被判为视觉主导；正文字数刻意超过扫描件阈值
+    （40/页），否则装了 tesseract+pdftoppm 的机器会先跑 OCR 并把整页文本换掉，visual 分支就测不到了。
+    Task 4 的字号分层复用同一份。
+    """
+    if pymupdf is None:
+        return _skip_without_pymupdf()
+    doc = pymupdf.open()
+    for _ in range(2):
+        page = doc.new_page(width=800, height=600)
+        page.insert_text((40, 90), "物流样式规范大标题", fontname="china-s", fontsize=64)
+        page.insert_text((40, 170), "小节标题文字", fontname="china-s", fontsize=28)
+        page.insert_text((40, 210), "正文说明文字：本页用于验证整页图与字号分层的还原效果。",
+                         fontname="china-s", fontsize=12)
+        page.insert_text((40, 235), "标注：间距 8 的倍数，色板取自设计规范色卡。", fontname="china-s", fontsize=12)
+        for index in range(24):
+            top = 260 + 13 * (index % 12)
+            page.draw_rect(
+                pymupdf.Rect(40 + 30 * (index // 12), top, 64 + 30 * (index // 12), top + 10),
+                color=(0.1, 0.2, 0.6),
+                width=1,
+            )
+    doc.save(str(path))
+    doc.close()
+    return True
+
+
 def make_broken_pdf(path: Path) -> None:
     """%PDF 头 + 垃圾字节：markitdown 容忍并产出文本，PyMuPDF 直接拒开。"""
     path.write_bytes(b"%PDF-1.4\n" + b"\x00 broken \xff body" * 8)
@@ -278,6 +307,8 @@ def main() -> None:
     names = ["complex.docx", "demo.pptx", "demo.xlsx", "hello.pdf", "pic.png"]
     if make_cjk_pdf(args.out / "cjk.pdf"):
         names.append("cjk.pdf")
+    if make_visual_pdf(args.out / "visual.pdf"):
+        names.append("visual.pdf")
     for name in names:
         print(args.out / name)
 

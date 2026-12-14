@@ -32,6 +32,9 @@ run_case docx complex.docx enhanced --strict
 run_case pptx demo.pptx enhanced --strict
 run_case xlsx demo.xlsx enhanced --strict
 run_case pdf hello.pdf enhanced --strict
+# cjk 夹具只有 16 个文本层字符，按页数缩放的扫描件阈值(40/页)会触发 OCR；
+# 装了 poppler+tesseract 的机器上 OCR 会整页替换输出，本用例要测的是画像判定，故关掉。
+run_case pdf cjk.pdf cjk --strict --ocr off
 run_case docx complex.docx simple --simple
 
 echo "全部通过"
