@@ -27,6 +27,8 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import pdf_layer
+
 try:
     from lxml import etree as LET
 except ImportError:
@@ -603,6 +605,13 @@ def _ocr_pdf(path: Path, langs: list[str]) -> str:
 def convert_pdf(path: Path, ocr_mode: str, report: dict) -> tuple[str, str]:
     MarkItDown, _, _, _ = _load_markitdown()
     md = MarkItDown(enable_plugins=False).convert(str(path), keep_data_uris=True).markdown or ""
+    doc = pdf_layer.open_pdf(path)
+    report["checks"]["pdf_text_source"] = "pymupdf" if doc is not None else "none"
+    if doc is None:
+        report["warnings"].append(
+            "未安装 PyMuPDF：PDF 中文覆盖校验与视觉模式已跳过，当前仅 markitdown 文本。"
+        )
+    source = pdf_layer.text_layer(doc)
     visible = DATA_IMAGE_RE.sub("", md)
     sparse = len(re.sub(r"\s", "", visible)) < 20
     langs = _tesseract_langs()
@@ -625,7 +634,7 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict) -> tuple[str, str]:
             )
         else:
             report["warnings"].append("PDF 文本极少，可能是扫描件；可用 --ocr force 强制 OCR。")
-    return md, ""
+    return md, source
 
 
 def convert_image(path: Path, ocr_mode: str, report: dict) -> tuple[str, str]:
@@ -737,6 +746,9 @@ def analyze(md: str, source_text: str, report: dict) -> None:
         report["checks"]["cjk_source_chars"] = len(source_cjk)
         report["checks"]["cjk_missing_count"] = len(missing)
         report["checks"]["cjk_missing_sample"] = "".join(missing[:30])
+    elif report.get("format") == "pdf":
+        # -1 表示没有可比对的文本层（扫描件或未装 PyMuPDF），区别于校验通过的 0
+        report["checks"]["cjk_source_chars"] = -1
 
     if not md.strip():
         report["warnings"].append("输出为空，转换可能失败。")
@@ -822,26 +834,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def main(argv: list[str] | None = None) -> int:
-    args = build_parser().parse_args(argv)
-    if args.stdout and args.json:
-        print("--stdout 与 --json 不能同时使用。", file=sys.stderr)
-        return 2
-
-    path = Path(args.input).expanduser()
-    if not path.is_file():
-        print(f"文件不存在：{path}", file=sys.stderr)
-        return 2
-
-    kind = args.format if args.format != "auto" else detect_kind(path)
-    images = not (args.no_images or args.simple)
-    extras = not (args.no_extras or args.simple)
-
-    report = {
-        "input": str(path),
+def new_report(path: str = "", kind: str = "", mode: str = "enhanced") -> dict:
+    """空报告骨架，字段与 main() 的初始状态一致。"""
+    return {
+        "input": path,
         "output": None,
         "format": kind,
-        "mode": "simple" if args.simple else "enhanced",
+        "mode": mode,
         "images": 0,
         "base64_chars": 0,
         "table_lines": 0,
@@ -857,6 +856,24 @@ def main(argv: list[str] | None = None) -> int:
             "cjk_missing_sample": "",
         },
     }
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.stdout and args.json:
+        print("--stdout 与 --json 不能同时使用。", file=sys.stderr)
+        return 2
+
+    path = Path(args.input).expanduser()
+    if not path.is_file():
+        print(f"文件不存在：{path}", file=sys.stderr)
+        return 2
+
+    kind = args.format if args.format != "auto" else detect_kind(path)
+    images = not (args.no_images or args.simple)
+    extras = not (args.no_extras or args.simple)
+
+    report = new_report(str(path), kind, "simple" if args.simple else "enhanced")
 
     try:
         md, source_text = convert(path, kind, images, extras, args.ocr, report)
@@ -896,9 +913,10 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         checks = report["checks"]
+        source_chars = checks["cjk_source_chars"]  # -1 = 无文本层可比对，0 = 源文档无中文
         cjk = (
-            f"{checks['cjk_source_chars'] - checks['cjk_missing_count']}/{checks['cjk_source_chars']}"
-            if checks["cjk_source_chars"]
+            f"{source_chars - checks['cjk_missing_count']}/{source_chars}"
+            if source_chars > 0
             else "未校验"
         )
         print(

@@ -14,6 +14,7 @@ if ! "$PY" -c 'import markitdown, docx, pptx, openpyxl, lxml, PIL' 2>/dev/null; 
 fi
 
 "$PY" "$ROOT/test/make_fixtures.py" --out "$TMP/fixtures" >/dev/null
+"$PY" "$ROOT/test/test_pdf_layer.py"
 
 run_case() {
   local kind="$1" input="$2" mode="$3"

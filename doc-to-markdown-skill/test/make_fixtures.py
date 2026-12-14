@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""生成测试用文档：复杂 docx、pptx、xlsx、文本 PDF 与一张 PNG。
+"""生成测试用文档：复杂 docx、pptx、xlsx、文本 PDF、中文 PDF 与一张 PNG。
 
 只依赖 skill 的运行时依赖（python-docx / python-pptx / openpyxl / Pillow），
-PDF 用最小手写文件生成，避免为测试引入额外包。
+无中文的 PDF 用最小手写文件生成；含中文文本层的 PDF 需要 PyMuPDF，
+未安装时对应夹具打印 SKIP 后跳过。
 """
 
 from __future__ import annotations
@@ -10,10 +11,16 @@ from __future__ import annotations
 import argparse
 import io
 import re
+import sys
 import zipfile
 from pathlib import Path
 
 from PIL import Image
+
+try:
+    import pymupdf
+except ImportError:
+    pymupdf = None
 
 W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 
@@ -166,9 +173,11 @@ def make_xlsx(path: Path, png: Path) -> None:
     wb.save(path)
 
 
-def make_pdf(path: Path) -> None:
-    """手写一个最小文本 PDF，避免测试依赖 reportlab/LibreOffice。"""
-    stream = b"BT /F1 24 Tf 72 720 Td (Hello PDF report for doc-to-markdown verification) Tj ET"
+def make_pdf(
+    path: Path, text: str = "Hello PDF report for doc-to-markdown verification"
+) -> None:
+    """手写一个最小文本 PDF（text="" 即无文本层），避免测试依赖 reportlab/LibreOffice。"""
+    stream = f"BT /F1 24 Tf 72 720 Td ({text}) Tj ET".encode("utf-8")
     objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>",
         b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
@@ -197,6 +206,22 @@ def make_pdf(path: Path) -> None:
     path.write_bytes(out.getvalue())
 
 
+def make_cjk_pdf(path: Path) -> bool:
+    """写一个含中文文本层的 PDF（china-s 内置字体，离线可用）。
+
+    返回是否真的产出，未装 PyMuPDF 时打印 SKIP 并返回 False。
+    """
+    if pymupdf is None:
+        print("SKIP: pymupdf 未安装", file=sys.stderr)
+        return False
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 120), "物流样式与UI规范：中文覆盖校验", fontname="china-s", fontsize=24)
+    doc.save(str(path))
+    doc.close()
+    return True
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--out", required=True, type=Path)
@@ -209,7 +234,10 @@ def main() -> None:
     make_pptx(args.out / "demo.pptx", png)
     make_xlsx(args.out / "demo.xlsx", png)
     make_pdf(args.out / "hello.pdf")
-    for name in ("complex.docx", "demo.pptx", "demo.xlsx", "hello.pdf", "pic.png"):
+    names = ["complex.docx", "demo.pptx", "demo.xlsx", "hello.pdf", "pic.png"]
+    if make_cjk_pdf(args.out / "cjk.pdf"):
+        names.append("cjk.pdf")
+    for name in names:
         print(args.out / name)
 
 
