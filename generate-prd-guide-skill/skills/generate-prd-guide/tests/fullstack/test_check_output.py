@@ -41,6 +41,7 @@ import unittest
 from pathlib import Path
 
 from scripts.fullstack.check_output import check, main
+from scripts.fullstack.render_wireframe import render as render_wireframe
 
 SKILL_ROOT = Path(__file__).resolve().parents[2]
 ASSEMBLER_DOC = SKILL_ROOT / "agents" / "shared" / "fullstack-assembler.md"
@@ -649,6 +650,100 @@ class TestCheckOutput(unittest.TestCase):
         self.assertIn("## 未归类", text)
         self.assertIn("可选第 4 段", text)
         self.assertIn("不得以「只允许三段」拒收", text)
+
+
+class TestWireframeGate(unittest.TestCase):
+    """设计图线框必须是紧随其后 YAML 块的派生结果（手写或改 YAML 没重跑都要报错）。"""
+
+    YAML = (
+        "  - id: basic-card\n"
+        "    role: card\n"
+        "    bounds: { x: 16, y: 372, w: 1200, h: 200 }\n"
+        "    children:\n"
+        '      - { id: f1, role: text, text: "项目名称", bounds: { x: 30, y: 390, w: 90, h: 20 } }\n'
+        '      - { id: f2, role: text, text: "装机容量", bounds: { x: 430, y: 390, w: 90, h: 20 } }\n'
+    )
+
+    @staticmethod
+    def wire(yaml: str, width: int = 60) -> str:
+        body = render_wireframe(yaml, width=width).splitlines()
+        return "\n".join(body[1:-1])  # 去掉外层 ```text 围栏，交给文档模板重新包
+
+    def doc(self, wire: str, yaml: str = None) -> str:
+        yaml = self.YAML if yaml is None else yaml
+        return (
+            "# 页面\n\n"
+            "## 模块M1：基本信息卡\n\n"
+            "### 设计图线框（自动生成，勿手写）\n\n"
+            f"```text\n{wire}\n```\n\n"
+            "### 设计图结构（完整内容）\n\n"
+            f"```yaml\n{yaml}```\n"
+        )
+
+    def pages(self, root: Path, text: str):
+        make_fullstack(root)
+        write(root, "frontend/page-x.md", text)
+
+    def test_derived_wireframe_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.pages(root, self.doc(self.wire(self.YAML)))
+            self.assertEqual(check(root, "fullstack"), [])
+
+    def test_hand_tweaked_wireframe_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            tampered = self.wire(self.YAML).replace("项目名称", "项目名")
+            self.pages(root, self.doc(tampered))
+            errors = check(root, "fullstack")
+            self.assertTrue(any("不一致" in e and "禁止手写" in e for e in errors), errors)
+            self.assertTrue(any("frontend/page-x.md" in e for e in errors), errors)
+
+    def test_yaml_edited_without_rerender_fails(self):
+        # 人工确认阶段往 YAML 里补了一个节点，线框没重跑 —— 图会骗人，正是这道闸门要拦的
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            grown = self.YAML + '      - { id: f3, role: text, text: "业主单位", bounds: { x: 830, y: 390, w: 90, h: 20 } }\n'
+            self.pages(root, self.doc(self.wire(self.YAML), grown))
+            self.assertTrue(any("不一致" in e for e in check(root, "fullstack")), check(root, "fullstack"))
+
+    def test_wireframe_not_followed_by_yaml_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            text = (
+                "# 页面\n\n### 设计图线框\n\n"
+                f"```text\n{self.wire(self.YAML)}\n```\n\n正文里没有任何 YAML 块。\n"
+            )
+            self.pages(root, text)
+            self.assertTrue(
+                any("没有紧跟 YAML 块" in e for e in check(root, "fullstack")),
+                check(root, "fullstack"),
+            )
+
+    def test_other_text_fences_are_left_alone(self):
+        # 文档里常见的 ```text 命令示例没有「设计图线框」标题，不得被当成线框核对
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            make_fullstack(root)
+            write(root, "frontend/page-x.md",
+                  "# 页面\n\n```text\n随便一行和 YAML 无关的示例\n```\n")
+            self.assertEqual(check(root, "fullstack"), [])
+
+    def test_width_difference_is_not_drift(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self.pages(root, self.doc(self.wire(self.YAML, width=48)))
+            self.assertEqual(check(root, "fullstack"), [])
+
+    def test_unparsable_yaml_is_reported_not_swallowed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blocky = self.YAML + "      - id: f9\n        role: text\n        text: |\n          多行\n"
+            self.pages(root, self.doc(self.wire(self.YAML), blocky))
+            self.assertTrue(
+                any("渲染失败" in e for e in check(root, "fullstack")),
+                check(root, "fullstack"),
+            )
 
 
 if __name__ == "__main__":

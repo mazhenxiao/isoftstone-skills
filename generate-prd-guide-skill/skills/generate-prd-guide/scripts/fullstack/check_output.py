@@ -35,6 +35,10 @@ readiness、相对链接断链、绝对 home 路径、`shared/*.json` 可解析�
   mermaid ≤9.x 的 ER 词法只接受 `ALPHANUM`/`ENTITY_NAME`/`WORD` 或引号串，裸中文标签会让整图
   解析失败、前端退化成源码；加引号在 9~11 均可渲染，所以不做版本豁免。非 `erDiagram` 的
   mermaid 块（flowchart / sequenceDiagram 等）与实体属性行不受该规则约束。
+- **``### 设计图线框`` 下的 `` ```text `` 块必须逐字等于对紧随其后的 `` ```yaml `` 块重跑
+  ``render_wireframe.py`` 的结果**（宽度按线框顶边反推，改宽度不算漂移）。线框只为人服务，
+  它唯一的价值是「派生」：手写或改过 YAML 没重跑，图就会和 YAML 一起错，而人恰恰更信图。
+  只核对已存在的线框，不要求必须有，历史交付不受影响。
 
 链接规则：检查 Markdown 链接 ``[text](target)``（图片 ``![...]`` 不检查，交付物
 不含图片资产）；跳过 ``http(s)://``、``mailto:`` 等带 URI scheme 的目标与纯
@@ -55,6 +59,19 @@ import re
 import sys
 from pathlib import Path
 from typing import Optional, Sequence
+
+# render_wireframe 与本文件同目录；脚本可能被直接执行（sys.path[0] 已是本目录），
+# 也可能被当作 scripts.fullstack 包导入，两种入口都要能拿到同一个实现。
+_HERE = Path(__file__).resolve().parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+
+from render_wireframe import (  # noqa: E402
+    DEFAULT_WIDTH,
+    UnsupportedConstruct,
+    display_width,
+)
+from render_wireframe import render as render_wireframe  # noqa: E402
 
 MODES = ("fullstack", "frontend", "backend")
 
@@ -128,6 +145,9 @@ ER_RELATION_RE = re.compile(
     r"\s*:\s*(?P<label>.*?)\s*$"          # 标签
 )
 ER_QUOTED_LABEL_RE = re.compile(r'^"[^"]*"$')
+# 设计图线框小标题（output-templates「设计图线框」小节）：只认这个标题下面的 text 块，
+# 避免把文档里其它 ```text 示例（如命令行片段）当成线框去核对。
+WIREFRAME_HEADING_RE = re.compile(r"^#{2,6}\s*设计图线框")
 
 
 def _norm(rel: Path) -> str:
@@ -365,6 +385,103 @@ def _mermaid_blocks(lines: Sequence[str]) -> list[list[tuple[int, str]]]:
     return blocks
 
 
+def _fenced_blocks(lines: Sequence[str]) -> list[tuple[int, str, list[str]]]:
+    """扫出全部围栏块 ``(开围栏行号, info, 内容行)``，开合规则与 ``_mermaid_blocks`` 一致。"""
+    out: list[tuple[int, str, list[str]]] = []
+    in_fence = False
+    marker = ""
+    info = ""
+    start = 0
+    current: list[str] = []
+    for no, line in enumerate(lines, start=1):
+        fence = FENCE_RE.match(line)
+        if fence:
+            char = fence.group(1)[0]
+            if not in_fence:
+                in_fence = True
+                marker = char
+                info = line[fence.end() :].strip().lower()
+                start = no
+                current = []
+                continue
+            if char == marker:
+                in_fence = False
+                out.append((start, info, current))
+            continue  # 异种标记行仍是块内内容（CommonMark），不得闭合围栏
+        if in_fence:
+            current.append(line)
+    if in_fence:
+        out.append((start, info, current))
+    return out
+
+
+def _block_width(content: Sequence[str]) -> int:
+    """从线框首行（顶边）反推它当初用的宽度，这样改宽度不会触发假告警。"""
+    for line in content:
+        if line.strip():
+            return display_width(line.rstrip())
+    return DEFAULT_WIDTH
+
+
+def _unwrap_fence(block: str) -> list[str]:
+    body = block.splitlines()
+    if body and body[0].startswith("```"):
+        body = body[1:]
+    if body and body[-1].startswith("```"):
+        body = body[:-1]
+    return body
+
+
+def _check_wireframes(root: Path, collector: _Collector) -> None:
+    """``设计图线框`` 块必须等于对紧随其后的 YAML 块重跑渲染器的结果。
+
+    线框的全部价值在于"派生"：一旦允许手写、或 YAML 改过没重跑，图就会和 YAML 一起错，
+    而人恰恰更信图。这里只核对已存在线框的一致性，不检查"必须有"，历史交付不受影响。
+    """
+    for md in _iter_md_files(root):
+        rel = _norm(md.relative_to(root))
+        lines = _read_md_lines(md, rel, collector)
+        if lines is None:
+            continue
+        fences = _fenced_blocks(lines)
+        for idx, (start, info, content) in enumerate(fences):
+            if info != "text":
+                continue
+            if not any(WIREFRAME_HEADING_RE.match(ln) for ln in lines[max(0, start - 3) : start - 1]):
+                continue
+            nxt = fences[idx + 1] if idx + 1 < len(fences) else None
+            if nxt is None or nxt[1] != "yaml":
+                collector.add(
+                    rel,
+                    f"第 {start} 行线框块之后没有紧跟 YAML 块，无从核对派生关系"
+                    "（模板顺序须为 设计图线框 → 设计图结构）",
+                )
+                continue
+            yaml_block = nxt[2]
+            try:
+                rendered = _unwrap_fence(
+                    render_wireframe("\n".join(yaml_block), width=_block_width(content))
+                )
+            except UnsupportedConstruct as exc:
+                collector.add(rel, f"第 {start} 行线框对应的 YAML 渲染失败：{exc}")
+                continue
+            if content != rendered:
+                at = next(
+                    (
+                        i
+                        for i in range(max(len(content), len(rendered)))
+                        if (content[i] if i < len(content) else None)
+                        != (rendered[i] if i < len(rendered) else None)
+                    ),
+                    0,
+                )
+                collector.add(
+                    rel,
+                    f"第 {start} 行线框与 YAML 不一致（块内第 {at + 1} 行起）："
+                    "线框须由 render_wireframe.py 生成，禁止手写；改过 YAML 要重跑",
+                )
+
+
 def _check_er_labels(root: Path, collector: _Collector) -> None:
     """erDiagram 的关系标签必须整体被双引号包裹，否则 mermaid ≤9.x 画不出图。"""
     for md in _iter_md_files(root):
@@ -480,6 +597,7 @@ def check(
         _check_top_index(root, collector)
     _check_frontend_index(root, mode, collector)
     _check_module_guides(root, mode, module_name, collector)
+    _check_wireframes(root, collector)
     _check_er_labels(root, collector)
     _check_absolute_paths(root, collector)
     _check_links(root, collector)
