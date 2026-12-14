@@ -112,7 +112,7 @@ uninstall_plugin() {
     local current
     current="$(readlink "$INSTALL_PATH")"
     if [[ "$current" != "$PLUGIN_ROOT" ]]; then
-      echo "错误: $INSTALL_PATH 指向 $current，不是本插件；已停止。" >&2
+      echo "错误: $INSTALL_PATH 指向 ${current}，不是本插件；已停止。" >&2
       exit 1
     fi
     rm "$INSTALL_PATH"

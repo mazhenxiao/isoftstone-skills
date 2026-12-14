@@ -41,7 +41,7 @@ install_plugin() {
     if [[ -L "$INSTALL_PATH" ]]; then
       echo "软链接已存在: $INSTALL_PATH -> $(readlink "$INSTALL_PATH")"
     elif [[ -d "$INSTALL_PATH" ]]; then
-      echo "目标目录已存在: $INSTALL_PATH（非软链接），将覆盖"
+      echo "目标目录已存在: ${INSTALL_PATH}（非软链接），将覆盖"
       rm -rf "$INSTALL_PATH"
       ln -s "$SCRIPT_DIR" "$INSTALL_PATH"
       echo "已替换为软链接: $INSTALL_PATH -> $SCRIPT_DIR"
