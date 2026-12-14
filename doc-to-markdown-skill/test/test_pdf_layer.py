@@ -368,6 +368,14 @@ class VisualRuleTest(unittest.TestCase):
     def test_quiet_page_without_shapes_stays_text(self):
         self.assertFalse(pdf_layer.is_visual(profile_of(6, 0, 0, 0)))
 
+    def test_shape_thresholds_are_pinned_at_their_values(self):
+        # 两个阈值数字本身是契约：19 根矢量线 / 0 张图不足以撑版面，20 根 / 1 张才够。
+        # 缺这一条时把 VISUAL_DRAWINGS_MIN 改成 1（任何有边框的页都算视觉主导）也能全绿。
+        self.assertFalse(pdf_layer.is_visual(profile_of(8, 120, 19, 0)))
+        self.assertTrue(pdf_layer.is_visual(profile_of(8, 120, 20, 0)))
+        self.assertFalse(pdf_layer.is_visual(profile_of(8, 120, 0, 0)))
+        self.assertTrue(pdf_layer.is_visual(profile_of(8, 120, 0, 1)))
+
 
 class ProfileTest(unittest.TestCase):
     """profile 的算术口径：中位数、非空白字符、12 页采样窗口、坏文档不抛。"""
