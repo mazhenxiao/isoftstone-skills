@@ -188,7 +188,9 @@ CASES = [
 
 - [ ] **Step 3: 实现 `profile` / `is_visual`**
 
-`drawings` 用 `len(page.get_drawings())`、`images` 用 `len(page.get_images(full=True))`；中位数用 `statistics.median`。页数 >12 时只取前 12 页采样（设计稿 17 页全量 `get_drawings()` 明显变慢，采样够用）。
+`drawings` 用 `len(page.get_drawings())`、`images` 用 `len(page.get_images(full=True))`；中位数用 `statistics.median`。页数 >12 时只取前 12 页采样（设计稿 17 页全量 `get_drawings()` 明显变慢，采样够用）。采样窗口必须是**前 12 页连续**并断言到页序号，不是"读到 12 条为止"。
+
+两条硬约束（评审后补，R18/R19）：一页都没读到时 `profile()` 返回 `None`，调用方回落 `text` **并追加警告**，绝不允许"空画像"伪装成"测出来是文本主导"；`profile()` 只在 `pdf_mode == "auto"` 且 OCR 未成功时调用（实测矢量重的设计稿 12 页 `get_drawings()` 约 7.3s），扫描触发条件需要的页数直接取 `doc.page_count`。
 
 - [ ] **Step 4: `convert_pdf` 按 `pdf_mode` 分流**
 
@@ -196,7 +198,7 @@ CASES = [
 
 - [ ] **Step 5: `sparse` 判定改用画像，并钉死 OCR 与 visual 的先后**
 
-`convert.py:607` 的 `sparse = len(visible_nonspace) < 20` 改为：**OCR 触发条件 = 文本层总字符 < `max(20, 40 * pages)`**（扫描件几乎为 0，设计稿/手册不会被误判为扫描件）。既有 `--ocr auto|off|force` 语义不变。
+`convert.py:607` 的 `sparse = len(visible_nonspace) < 20` 改为：**OCR 触发条件 = 文本层可见字符 < `max(SCAN_CHARS_MIN, SCAN_CHARS_PER_PAGE * pages)` 且 markitdown 输出的可见文本同样低于该阈值**（两侧阈值常量与视觉判据一样具名）。只看文本层是单边判据（原 R17 裁定推翻本条旧措辞）：pymupdf 逐页读取失败而 markitdown 正常时，单边规则会用 OCR 整体替换掉一份健康输出。扫描件两侧都接近 0，设计稿/手册两侧都饱满，不会被误判为扫描件。既有 `--ocr auto|off|force` 语义不变。
 
 优先级必须是 **OCR 先、visual 后**，且二者不叠加：文本层为空 → 先跑 OCR；OCR 出了文本 → `pdf_mode="text"`（不再整页截图，否则等于把同一页交两遍）；OCR 关闭/失败/仍为空 → `pdf_mode` 才由画像决定。用例钉这条链：`chars_median == 0 and images_median == 1`（扫描件）→ `pdf_mode` 取决于 OCR 是否可用，断言 `checks["ocr_ran"]` 与 `pdf_mode` 不会同时出现「OCR 成功 + visual」。
 
