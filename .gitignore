@@ -8,8 +8,15 @@
 # 依赖目录（出现即说明有人在仓库里装了东西）
 node_modules/
 
-# Python 缓存与本地虚拟环境（doc-to-markdown 的脚本与测试会生成）
+# Python 缓存与本地虚拟环境（doc-to-markdown、generate-prd-guide 的脚本与测试会生成）
 __pycache__/
 *.py[cod]
 .venv/
+.pytest_cache/
+
+# 测试临时目录与技能运行产物（generate-prd-guide 的 temp/ 与夹具示例里的 out/）。
+# 这些是跑出来的，一旦入库就变成"看起来像基线快照"的假证据
 doc-to-markdown-skill/test/.tmp/
+*-skill/test/.tmp/
+*-skill/**/temp/
+*-skill/**/out/

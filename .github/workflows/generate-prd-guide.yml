@@ -1,0 +1,36 @@
+name: generate-prd-guide
+
+on:
+  push:
+    paths:
+      - "generate-prd-guide-skill/**"
+      - ".github/workflows/generate-prd-guide.yml"
+  pull_request:
+    paths:
+      - "generate-prd-guide-skill/**"
+      - ".github/workflows/generate-prd-guide.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      # 脚本纯 stdlib，唯一外部依赖是测试运行器
+      - name: Install test runner
+        run: python -m pip install pytest
+
+      - name: Run fullstack and backend suites
+        run: bash generate-prd-guide-skill/test/run.sh
+
+      - name: Check shell syntax
+        run: |
+          bash -n generate-prd-guide-skill/install.sh
+          bash -n generate-prd-guide-skill/test/run.sh
