@@ -6,7 +6,7 @@
 - pptx：MarkItDown 原生（表格/图表/备注），图片内联
 - xlsx：openpyxl 逐表渲染，展开合并单元格、转义竖线、保留公式与批注、导出图片
 - pdf：MarkItDown 原生（pdfplumber 表格）+ PyMuPDF 文本层；扫描件可选 OCR（pdftoppm + tesseract）；
-  按页面画像判定文本/视觉主导（--pdf-mode auto|text|visual）
+  按页面画像判定文本/视觉主导（--pdf-mode auto|text|visual）；文本模式下未过质量门槛的假表格降级为文本
 - doc/xls/ppt：优先用 LibreOffice 转成 OOXML 后走增强管线
 - 图片：内联 base64，可选 OCR
 - 其他：MarkItDown 原生
@@ -706,6 +706,15 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto")
             report["warnings"].append(
                 "已请求 --pdf-mode visual，但本次不能整页截图（OCR 已补齐文本层，或 PyMuPDF 打不开这份 PDF），仍按文本模式输出。"
             )
+        # 门槛只过文本分支：visual 分支的表格在 Task 4 的整页图里，没有可降级成文本的对象。
+        report["checks"]["pdf_tables_dropped"] = 0
+        if report["pdf_mode"] == "text":
+            md, dropped = pdf_layer.gate_tables(md)
+            report["checks"]["pdf_tables_dropped"] = dropped
+            if dropped:
+                report["warnings"].append(
+                    f"{dropped} 个表格未通过质量门槛（多为版面网格线被误判成表格线），已降级为普通文本，内容未删减。"
+                )
     return md, source
 
 

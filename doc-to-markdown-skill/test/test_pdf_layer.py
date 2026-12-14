@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""PDF 通道单测（文本层、画像判定、--pdf-mode 分流）。
+"""PDF 通道单测（文本层、画像判定、--pdf-mode 分流、表格质量门槛）。
 
 stdlib unittest：`python3 test/test_pdf_layer.py -v` 直接跑。
 
@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -785,6 +786,214 @@ class ProfileCostTest(unittest.TestCase):
             pdf_layer.profile = real
         self.assertEqual(report["pdf_mode"], "visual")
         self.assertEqual(len(warnings_with(report, "画像")), 0)
+
+
+# 计划 Task 3 Step 1 的四例：GOOD 保留，其余三个各由一条判据拦下。
+GOOD = "| 状态 | 数量 | 占比 |\n| --- | --- | --- |\n| 已发布 | 12 | 40% |\n| 草稿 | 3 | 10% |\n"
+SPLIT = "| 状 | 态 | 数 | 量 |\n| --- | --- | --- | --- |\n| 已 | 发 | 布 | 12 |\n"
+HOLES = "| 名称 |  | 说明 |\n| --- | --- | --- |\n| A |  | ok |\n"
+SPARSE = "| a | b | c |\n| --- | --- | --- |\n| x |  |  |\n"
+
+# 每条判据的"孤例"：另一个维度刻意留在放行侧，删掉该判据用例就会变绿。
+THIN = "| 名称 | 说明 |\n| --- | --- |\n| 甲 |  |\n| 乙 |  |\n"          # fill 2/4=0.50，无空列、无单字列
+DENSE = "| 名称 | 说明 |\n| --- | --- |\n| 甲 | ok |\n| 乙 |  |\n"       # fill 3/4=0.75 → 放行
+VOID = "| 名称 |  | 说明 |\n| --- | --- | --- |\n| A |  | ok |\n| B |  | ok |\n"  # 整列空，fill 4/6=0.67
+FILLED = "| 名称 | 备注 | 说明 |\n| --- | --- | --- |\n| A | 无 | ok |\n| B | 无 | ok |\n"
+HALF = "| 名 | 称 | 说明 | 明细 |\n| --- | --- | --- | --- |\n| 甲 | 乙 | 丙丁 | 戊己 |\n"  # 单字列 2/4=0.50
+MOSTLY = "| 名 | 名称 | 说明 | 明细 |\n| --- | --- | --- | --- |\n| 甲 | 乙丙 | 丁戊 | 己庚 |\n"  # 1/4=0.25
+NUMBERS = "| 1 | 2 | 3 |\n| --- | --- | --- |\n| 4 | 5 | 6 |\n"          # 纯数字列不算单字列
+SHELL = "| 名称 | 说明 |\n| --- | --- |\n"                               # 只有表头 + 分隔行：没有正文
+
+
+def table_lines(md: str) -> list[str]:
+    """analyze() 认定"表格行"的口径（convert.py 里那行同义判据），用于证明降级后不再被计数。"""
+    return [line for line in md.splitlines()
+            if line.strip().startswith("|") and line.strip().endswith("|")]
+
+
+def glyph_counts(text: str) -> Counter:
+    return Counter(ch for ch in text if not ch.isspace())
+
+
+class GateTablesTest(unittest.TestCase):
+    """表格质量门槛：纯字符串进、纯字符串出，不需要 PDF。
+
+    三条判据（填充率 / 整列空 / 单字列）各钉一个边界，降级只动表格语法、不动字符。
+    """
+
+    def assert_characters_kept(self, before: str, after: str) -> None:
+        """门槛的核心承诺：除了竖线与分隔行的破折号，任何非空白字符都不许消失。
+
+        标记行自己带汉字，比对前先摘掉，否则"删了个表的字、加了标记的字"能蒙过计数比较。
+        """
+        after = after.replace(pdf_layer.TABLE_MARKER, "")
+        lost = glyph_counts(before) - glyph_counts(after)
+        self.assertEqual(
+            {ch: n for ch, n in lost.items() if ch not in "|-"}, {},
+            f"降级丢了字符：{lost}",
+        )
+        if after != before:  # 改写过就必须是拿掉表格语法，而不是删内容
+            self.assertLess(glyph_counts(after)["|"], glyph_counts(before)["|"])
+
+    def test_plan_cases(self):
+        for name, md, dropped in (("GOOD", GOOD, 0), ("SPLIT", SPLIT, 1),
+                                  ("HOLES", HOLES, 1), ("SPARSE", SPARSE, 1)):
+            with self.subTest(case=name):
+                after, got = pdf_layer.gate_tables(md)
+                self.assertEqual(got, dropped)
+                self.assert_characters_kept(md, after)
+                if dropped:
+                    self.assertEqual(table_lines(after), [])  # 表格语法没了
+                else:
+                    self.assertEqual(after, md)               # 真表格一字未改
+
+    def test_fill_rate_rejects_on_its_own(self):
+        self.assertEqual(pdf_layer.gate_tables(THIN)[1], 1)
+        self.assertEqual(pdf_layer.gate_tables(DENSE)[1], 0)
+
+    def test_empty_column_rejects_on_its_own(self):
+        self.assertEqual(pdf_layer.gate_tables(VOID)[1], 1)
+        self.assertEqual(pdf_layer.gate_tables(FILLED)[1], 0)
+
+    def test_single_char_columns_reject_on_its_own(self):
+        self.assertEqual(pdf_layer.gate_tables(HALF)[1], 1)    # 恰好 0.5 也算假表格
+        self.assertEqual(pdf_layer.gate_tables(MOSTLY)[1], 0)
+
+    def test_digit_columns_are_not_single_char_columns(self):
+        # 「单字列」只数汉字：序号/数量这类 1 位数字列是真表格的常见形态，
+        # 设计稿里的 1/2/3 分页码由填充率与空列拦下，不靠这条判据。
+        self.assertEqual(pdf_layer.gate_tables(NUMBERS)[1], 0)
+
+    def test_header_only_grid_drops(self):
+        # 设计稿 79 个表块里有 47 个只有"表头 + 分隔行"：没有正文的表格一定是网格线误判。
+        after, dropped = pdf_layer.gate_tables(SHELL)
+        self.assertEqual(dropped, 1)
+        self.assertIn("名称", after)
+        self.assertIn("说明", after)
+        self.assertEqual(table_lines(after), [])
+
+    def test_all_delimiter_block_drops_without_a_lone_marker(self):
+        # 两行都是分隔行的残骸：块里没有任何内容字符，降级后不能留一条指着空段的标记。
+        after, dropped = pdf_layer.gate_tables("| --- | --- |\n| --- | --- |\n")
+        self.assertEqual(dropped, 1)
+        self.assertNotIn(pdf_layer.TABLE_MARKER, after)
+        self.assertEqual(table_lines(after), [])
+
+    def test_degradation_renders_paragraph_lines(self):
+        # 降级写法是契约的一部分：标记行 + 空行 + 每行单元格按空格拼接，分隔行删除。
+        after, dropped = pdf_layer.gate_tables(SPLIT)
+        self.assertEqual(dropped, 1)
+        self.assertEqual(after, pdf_layer.TABLE_MARKER + "\n\n状 态 数 量\n已 发 布 12\n")
+
+    def test_marker_line_is_not_counted_as_table_line(self):
+        # analyze() 的 table_lines 不改计数逻辑，降级后自然不再入账（> 开头，不是 |…|）。
+        after, _ = pdf_layer.gate_tables(SPLIT)
+        self.assertIn(pdf_layer.TABLE_MARKER, after)
+        report = convert.new_report(kind="pdf")
+        convert.analyze(after, "", report)
+        self.assertEqual(report["table_lines"], 0)
+
+    def test_good_tables_stay_next_to_dropped_ones(self):
+        md = GOOD + "\n" + SPLIT + "\n" + HOLES
+        after, dropped = pdf_layer.gate_tables(md)
+        self.assertEqual(dropped, 2)
+        self.assertIn(GOOD, after)
+        self.assertEqual(table_lines(after), ["| 状态 | 数量 | 占比 |", "| --- | --- | --- |",
+                                             "| 已发布 | 12 | 40% |", "| 草稿 | 3 | 10% |"])
+
+    def test_adjacent_dropped_tables_share_one_marker(self):
+        after, dropped = pdf_layer.gate_tables(SPLIT + "\n" + HOLES)
+        self.assertEqual(dropped, 2)
+        self.assertEqual(after.count(pdf_layer.TABLE_MARKER), 1)
+
+    def test_tables_inside_code_fence_are_left_alone(self):
+        md = "```text\n" + SPLIT + "```\n"
+        self.assertEqual(pdf_layer.gate_tables(md), (md, 0))
+
+    def test_non_table_text_and_orphan_pipes_pass_through(self):
+        for md in ("", "# 标题\n\n正文一段。\n", "| 无分隔行 | 不算表格 |\n普通段落\n"):
+            with self.subTest(md=md):
+                self.assertEqual(pdf_layer.gate_tables(md), (md, 0))
+
+    def test_thresholds_and_marker_are_pinned(self):
+        # 与视觉判据同一套纪律（R20）：阈值与提示语具名入库，改判定只改这里。
+        self.assertEqual(pdf_layer.TABLE_FILL_MIN, 0.6)
+        self.assertEqual(pdf_layer.TABLE_SINGLE_COL_MAX, 0.5)
+        self.assertEqual(
+            pdf_layer.TABLE_MARKER,
+            "> ⚠ 以下为表格线推断失败的原始文本，未还原为表格结构。",
+        )
+
+
+@unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：门槛接线用例跳过")
+class GateWiringTest(unittest.TestCase):
+    """Step 4：门槛只接在 pdf 的 text 分支上，visual 分支与 docx/xlsx/pptx 一律不经此门。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempdir()
+        cls.cjk_pdf = cls.tmp / "cjk.pdf"
+        make_fixtures.make_cjk_pdf(cls.cjk_pdf)
+        cls.visual_pdf = cls.tmp / "visual.pdf"
+        make_fixtures.make_visual_pdf(cls.visual_pdf)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @contextlib.contextmanager
+    def stub_gate(self, dropped: int = 0, replacement: str | None = None):
+        """记录 convert_pdf 有没有把 markitdown 的 md 交给门槛，并回填固定的降级数。"""
+        calls = []
+        real = pdf_layer.gate_tables
+
+        def stub(md):
+            calls.append(md)
+            return (md if replacement is None else replacement), dropped
+
+        pdf_layer.gate_tables = stub
+        try:
+            yield calls
+        finally:
+            pdf_layer.gate_tables = real
+
+    def test_text_mode_runs_the_gate(self):
+        with self.stub_gate(dropped=2) as calls:
+            report = convert.new_report(kind="pdf")
+            md, _ = convert.convert_pdf(self.cjk_pdf, "off", report, "text")
+        self.assertEqual(report["pdf_mode"], "text")
+        self.assertEqual(len(calls), 1)
+        self.assertIn("物流样式", calls[0])            # 交给门槛的是 markitdown 原文
+        self.assertEqual(report["checks"]["pdf_tables_dropped"], 2)
+        self.assertTrue(warnings_with(report, "表格"), report["warnings"])
+        self.assertIn("物流样式", md)
+
+    def test_gated_markdown_replaces_the_original(self):
+        with self.stub_gate(dropped=0, replacement="门槛改写后的文本"):
+            report = convert.new_report(kind="pdf")
+            md, _ = convert.convert_pdf(self.cjk_pdf, "off", report, "text")
+        self.assertEqual(md, "门槛改写后的文本")
+
+    def test_nothing_dropped_writes_no_warning(self):
+        with self.stub_gate(dropped=0):
+            report = convert.new_report(kind="pdf")
+            convert.convert_pdf(self.cjk_pdf, "off", report, "text")
+        self.assertEqual(report["checks"]["pdf_tables_dropped"], 0)
+        self.assertEqual(warnings_with(report, "表格"), [])
+
+    def test_visual_mode_does_not_gate(self):
+        with self.stub_gate(dropped=9) as calls:
+            report = convert.new_report(kind="pdf")
+            convert.convert_pdf(self.visual_pdf, "off", report)
+        self.assertEqual(report["pdf_mode"], "visual")
+        self.assertEqual(calls, [])                     # 表格随整页图交付，没有要降级成文本的对象
+        self.assertEqual(report["checks"]["pdf_tables_dropped"], 0)
+
+    def test_real_text_pdf_reports_an_int(self):
+        # 不桩：真实走一遍，checks 里必须有这个整数键（Task 5 的 verify.py 要读它）。
+        report = convert.new_report(kind="pdf")
+        convert.convert_pdf(self.cjk_pdf, "off", report, "text")
+        self.assertIsInstance(report["checks"]["pdf_tables_dropped"], int)
 
 
 class PdfModeCliTest(unittest.TestCase):
