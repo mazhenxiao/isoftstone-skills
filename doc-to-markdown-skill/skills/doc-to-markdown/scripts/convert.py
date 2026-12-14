@@ -43,6 +43,9 @@ MOJIBAKE_HINTS = ("锟斤拷", "ï¿½", "Ã©", "Ã¤", "Ã»", "â€™", "â
 MAX_XML_PART = 64 * 1024 * 1024
 DATA_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(data:[^)]*\)")
 IMAGE_LINK_RE = re.compile(r"!\[[^\]]*\]\((?!https?://)[^)]*\)")
+# 扫描件阈值与 pdf_layer 的视觉判据同一套纪律（R20）：要改判定只改这两个数，用例表钉的就是它们。
+SCAN_CHARS_MIN = 20              # 下界：单页文档至少要有这么多可见字符才算有正文
+SCAN_CHARS_PER_PAGE = 40         # 每页字符数：让"每页几十字"的多页薄文档也判得出来
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".svg"}
 KIND_BY_EXT = {
@@ -609,24 +612,37 @@ def _ocr_ready(langs: list[str]) -> bool:
     return bool(langs and shutil.which("pdftoppm"))
 
 
-def _scan_suspected(source: str, md: str, profile: dict | None) -> bool:
-    """是否疑似扫描件：文本层总字符 < max(20, 40 * 页数)。
+def _visible_chars(text: str) -> int:
+    """可见字符数（去掉空白与内联图片），扫描件判定的统一口径。"""
+    return len(re.sub(r"\s", "", DATA_IMAGE_RE.sub("", text)))
 
-    按页数放大，是为了让"每页只有几十字"的多页薄文档也能触发，而单页的正常短文档不会；
-    量文本层而不是量 markitdown 输出——输出短可能只是 markitdown 没提出来，不代表没有文本层。
-    没有画像（没装 PyMuPDF 或这份文档打不开）时退回 markitdown 可见文本口径，不凭空判成扫描件。
+
+def _scan_suspected(source: str, md: str, pages: int) -> bool:
+    """是否疑似扫描件：**两侧**都 < max(SCAN_CHARS_MIN, SCAN_CHARS_PER_PAGE * 页数)。
+
+    两侧 = PDF 自己的文本层，以及 markitdown 真正吐出来的可见正文（裁决 R17）。
+    只看文本层是单边判据：pymupdf 逐页读失败（损坏、加密、版本差异）而 markitdown 正常时，
+    单边规则会判成扫描件，再用 OCR 文本把一份健康输出整体换掉。真正的扫描件两侧都接近 0，
+    设计稿/手册两侧都饱满，两侧规则下结论不变。
+    pages 取 doc.page_count（不是画像，R19）；不知道页数时（没装 PyMuPDF、文档打不开）阈值为
+    SCAN_CHARS_MIN，此时文本层必然也是空的，判定实际落在 markitdown 输出上 —— 与旧口径一致。
     """
-    if profile is None:
-        return len(re.sub(r"\s", "", DATA_IMAGE_RE.sub("", md))) < 20
-    return len(re.sub(r"\s", "", source)) < max(20, 40 * profile["pages"])
+    threshold = max(SCAN_CHARS_MIN, SCAN_CHARS_PER_PAGE * max(pages, 0))
+    return _visible_chars(source) < threshold and _visible_chars(md) < threshold
 
 
-def _decide_pdf_mode(requested: str, profile: dict | None, ocr_ran: bool) -> str:
-    """OCR 先、visual 后，二者不叠加；没有画像就没有视觉判定依据，一律走文本。"""
-    if ocr_ran or profile is None:
+def _decide_pdf_mode(requested: str, profile: dict | None, visual_possible: bool) -> str:
+    """OCR 先、visual 后，二者不叠加；没有可整页截图的依据就一律走文本。
+
+    visual_possible = 文档打得开（Task 4 要它渲染整页）且本次 OCR 没有补齐文本层。
+    profile 为 None 只可能是 auto 分支：没有画像就没有视觉判定依据，调用方必须已经出过警告。
+    """
+    if not visual_possible or requested == "text":
         return "text"
-    if requested != "auto":
-        return requested
+    if requested == "visual":
+        return "visual"
+    if profile is None:
+        return "text"
     return "visual" if pdf_layer.is_visual(profile) else "text"
 
 
@@ -636,47 +652,60 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto")
     doc = pdf_layer.open_pdf(path)
     source = ""
     profile = None
-    if doc is None:
-        label, warning = pdf_layer.text_source(None, "")
-    else:
-        with contextlib.closing(doc):
+    # 画像要趁文档还开着算，所以整段判定都在 closing() 里；文档没打开时也要照常走完。
+    with contextlib.closing(doc) if doc is not None else contextlib.nullcontext():
+        if doc is None:
+            label, warning = pdf_layer.text_source(None, "")
+            pages = 0
+        else:
             source = pdf_layer.text_layer(doc)
             label, warning = pdf_layer.text_source(doc, source)
-            profile = pdf_layer.profile(doc)
-    report["checks"]["pdf_text_source"] = label
-    if warning:
-        report["warnings"].append(warning)
-    sparse = _scan_suspected(source, md, profile)
-    langs = _tesseract_langs()
-    report["checks"]["ocr_ran"] = False
-    if ocr_mode != "off" and (ocr_mode == "force" or sparse):
-        if _ocr_ready(langs):
-            text = _ocr_pdf(path, langs)
-            if text.strip():
-                report["ocr"] = True
-                report["checks"]["ocr_ran"] = True
-                md = text if ocr_mode == "force" or sparse else md + "\n\n## OCR 文本\n\n" + text
-        elif ocr_mode == "force":
-            report["warnings"].append("未找到 tesseract/pdftoppm，无法执行 OCR。")
-    if sparse and not report.get("ocr"):
-        if not langs:
-            report["warnings"].append(
-                "PDF 文本极少，可能是扫描件；未找到 tesseract。安装 tesseract+chi_sim 与 pdftoppm 后可用 --ocr force。"
-            )
-        elif "chi_sim" not in langs:
-            report["warnings"].append(
-                "PDF 文本极少，可能是扫描件；tesseract 缺少 chi_sim 中文语言包，OCR 可能不准确。"
-            )
-        else:
-            report["warnings"].append("PDF 文本极少，可能是扫描件；可用 --ocr force 强制 OCR。")
+            pages = pdf_layer.page_count(doc)
+        report["checks"]["pdf_text_source"] = label
+        if warning:
+            report["warnings"].append(warning)
+        sparse = _scan_suspected(source, md, pages)
+        langs = _tesseract_langs()
+        if ocr_mode != "off" and (ocr_mode == "force" or sparse):
+            if _ocr_ready(langs):
+                text = _ocr_pdf(path, langs)
+                if text.strip():
+                    report["ocr"] = True
+                    md = text if ocr_mode == "force" or sparse else md + "\n\n## OCR 文本\n\n" + text
+            elif ocr_mode == "force":
+                report["warnings"].append("未找到 tesseract/pdftoppm，无法执行 OCR。")
+        # ocr_ran 由 report["ocr"] 派生（R20）：一次 OCR 只留一处事实来源，Task 5 读报告不会读到矛盾。
+        report["checks"]["ocr_ran"] = bool(report.get("ocr"))
+        if sparse and not report.get("ocr"):
+            if not langs:
+                report["warnings"].append(
+                    "PDF 文本极少，可能是扫描件；未找到 tesseract。安装 tesseract+chi_sim 与 pdftoppm 后可用 --ocr force。"
+                )
+            elif "chi_sim" not in langs:
+                report["warnings"].append(
+                    "PDF 文本极少，可能是扫描件；tesseract 缺少 chi_sim 中文语言包，OCR 可能不准确。"
+                )
+            else:
+                report["warnings"].append("PDF 文本极少，可能是扫描件；可用 --ocr force 强制 OCR。")
 
-    report["pdf_mode"] = _decide_pdf_mode(pdf_mode, profile, report["checks"]["ocr_ran"])
-    if report["pdf_mode"] == "visual":
-        report["warnings"].append("视觉主导：整页图与层级还原在 Task 4 落地，当前仍为文本输出")
-    elif pdf_mode == "visual":
-        report["warnings"].append(
-            "已请求 --pdf-mode visual，但本次不能整页截图（OCR 已补齐文本层，或 PyMuPDF 给不出画像），仍按文本模式输出。"
-        )
+        # 画像只在"要自动判视觉主导"时才算（R19）：实测矢量重的设计稿 12 页 get_drawings() 约 7.3s，
+        # 而 --pdf-mode text / --pdf-mode visual / OCR 已成功的分支根本不用它。
+        visual_possible = doc is not None and not report.get("ocr")
+        if visual_possible and pdf_mode == "auto":
+            profile = pdf_layer.profile(doc)
+            if profile is None:
+                report["warnings"].append(
+                    "PyMuPDF 打开了这份 PDF，但画像采样全部失败"
+                    f"（前 {pdf_layer.PROFILE_SAMPLE_PAGES} 页读不出文本层或图形）："
+                    "无法判定是否视觉模式，本次按文本模式输出。"
+                )
+        report["pdf_mode"] = _decide_pdf_mode(pdf_mode, profile, visual_possible)
+        if report["pdf_mode"] == "visual":
+            report["warnings"].append("视觉主导：整页图与层级还原在 Task 4 落地，当前仍为文本输出")
+        elif pdf_mode == "visual":
+            report["warnings"].append(
+                "已请求 --pdf-mode visual，但本次不能整页截图（OCR 已补齐文本层，或 PyMuPDF 打不开这份 PDF），仍按文本模式输出。"
+            )
     return md, source
 
 

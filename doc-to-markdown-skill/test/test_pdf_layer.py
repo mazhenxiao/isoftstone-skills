@@ -200,6 +200,14 @@ class TextLayerTest(unittest.TestCase):
         self.assertIn("密码", warning)
         self.assertNotIn("未安装", warning)
 
+    def test_locked_document_gives_no_profile(self):
+        # 真实文件上的 None（不是桩）：加密文档 open 成功、page_count 读得出，但逐页读取全失败。
+        # 过去画像会返回全 0 中位数，在调用方看来等于"测出来是文本主导"。
+        with contextlib.closing(pdf_layer.open_pdf(self.locked_pdf)) as doc:
+            self.assertIsNotNone(doc)
+            self.assertEqual(pdf_layer.page_count(doc), 1)
+            self.assertIsNone(pdf_layer.profile(doc))
+
     def test_readable_document_asks_for_no_warning(self):
         with contextlib.closing(pdf_layer.open_pdf(self.cjk_pdf)) as doc:
             source = pdf_layer.text_layer(doc)
@@ -249,6 +257,22 @@ class DegradationTest(unittest.TestCase):
         self.assertEqual(source, "")
         self.assertEqual(report["checks"]["pdf_text_source"], "none")
         self.assertTrue(any("未安装 PyMuPDF" in w for w in report["warnings"]))
+
+    def test_missing_pymupdf_does_not_replace_the_markitdown_text(self):
+        # 没装 PyMuPDF 时 source 恒为空：只看文本层的单边判据会把每份 PDF 都判成扫描件，
+        # 再让 OCR 顶掉本来正常的 markitdown 输出。两侧规则下这条天然不成立（页数也不知道）。
+        tmp = tempdir()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        plain = tmp / "plain.pdf"
+        make_fixtures.make_pdf(plain)
+
+        report = convert.new_report(kind="pdf")
+        with pymupdf_unavailable(), fake_ocr("OCR 顶掉了正常正文"):
+            md, _ = convert.convert_pdf(plain, "auto", report)
+        self.assertIn("Hello PDF report", md)
+        self.assertNotIn("OCR 顶掉了正常正文", md)
+        self.assertFalse(report["checks"]["ocr_ran"])
+        self.assertEqual(report["pdf_mode"], "text")
 
     def test_missing_pymupdf_falls_back_to_text_mode(self):
         # 没有画像就没有视觉判定依据；也不能因为"读不出文本层"就把 markitdown 的正常输出换成 OCR。
@@ -313,28 +337,41 @@ def profile_of(pages: int, chars_median: int, drawings_median: int, images_media
         "chars_median": chars_median,
         "drawings_median": drawings_median,
         "images_median": images_median,
-        "page_px": 1440.0,
+        "page_pt": 1440.0,
     }
 
 
 class FakePage:
-    """只实现 profile() 用到的那一小撮 Page 接口，便于钉住采样口径而不依赖 PyMuPDF。"""
+    """只实现 profile() 用到的那一小撮 Page 接口，便于钉住采样口径而不依赖 PyMuPDF。
 
-    def __init__(self, text: str = "", drawings: int = 0, images: int = 0, width: float = 600.0):
+    fails 里列出的方法（"text"/"drawings"/"images"）改成抛异常，用来模拟
+    「某一页的某一种读取读不出来」——评审 Important #1 的入口条件。
+    """
+
+    def __init__(self, text: str = "", drawings: int = 0, images: int = 0, width: float = 600.0,
+                 fails: tuple[str, ...] = ()):
         self.text = text
         self.rect = SimpleNamespace(width=width)
         self.reads = 0
         self._drawings = list(range(drawings))
         self._images = list(range(images))
+        self._fails = set(fails)
+
+    def _boom(self, name: str) -> None:
+        if name in self._fails:
+            raise RuntimeError(f"page.{name} is not available")
 
     def get_text(self, mode: str = "text") -> str:
         self.reads += 1
+        self._boom("text")
         return self.text
 
     def get_drawings(self) -> list:
+        self._boom("drawings")
         return self._drawings
 
     def get_images(self, full: bool = False) -> list:
+        self._boom("images")
         return self._images
 
 
@@ -378,7 +415,7 @@ class VisualRuleTest(unittest.TestCase):
 
 
 class ProfileTest(unittest.TestCase):
-    """profile 的算术口径：中位数、非空白字符、12 页采样窗口、坏文档不抛。"""
+    """profile 的算术口径：中位数、非空白字符、12 页采样窗口、坏文档不抛、采不到就返回 None。"""
 
     def test_medians_and_total_pages(self):
         doc = FakeDoc([
@@ -393,7 +430,7 @@ class ProfileTest(unittest.TestCase):
             "chars_median": 30,
             "drawings_median": 2,
             "images_median": 1,
-            "page_px": 1000,
+            "page_pt": 1000,
         })
 
     def test_chars_median_ignores_whitespace(self):
@@ -406,19 +443,58 @@ class ProfileTest(unittest.TestCase):
         profile = pdf_layer.profile(FakeDoc(pages))
         self.assertEqual(profile["pages"], 15)          # 总页数按整份文档算，OCR 触发阈值要用它
         self.assertEqual(profile["drawings_median"], 1)  # 后 3 页的巨量矢量线没进样本
-        self.assertEqual(profile["page_px"], 600)
+        self.assertEqual(profile["page_pt"], 600)
         self.assertEqual(sum(page.reads for page in pages), 12)
         self.assertEqual(pages[12].reads, 0)
 
-    def test_unusable_document_profiles_as_empty_without_raising(self):
-        profile = pdf_layer.profile(ExplodingDoc([FakePage() for _ in range(3)]))
-        self.assertEqual(profile["pages"], 3)
-        self.assertEqual(profile["chars_median"], 0)
-        self.assertFalse(pdf_layer.is_visual(profile))
+    def test_drawings_failure_keeps_that_pages_text_count(self):
+        # 评审 Important #1：四种读取共用一个 try 时，get_drawings() 抛异常会连带丢掉这一页的
+        # 字符数。矢量重的设计稿恰好是最容易让 get_drawings() 失败的那一类：失败一次就少一页
+        # 证据，全失败就退化成"全 0 画像"，看着像测出来是文本主导，其实什么都没测到。
+        pages = [
+            FakePage("x" * 30, drawings=40, images=1, fails=("drawings",)),
+            FakePage("x" * 50, drawings=60, images=3, fails=("drawings",)),
+        ]
+        profile = pdf_layer.profile(FakeDoc(pages))
+        self.assertIsNotNone(profile)
+        self.assertEqual(profile["pages"], 2)
+        self.assertEqual(profile["chars_median"], 40)     # 两页的字符数都还在
+        self.assertEqual(profile["images_median"], 2.0)   # 没失败的那一项照常统计
+        self.assertEqual(sum(page.reads for page in pages), 2)
+
+    def test_page_without_text_sample_is_no_profile(self):
+        # 文本维度一个都没读到 → chars_median 会是"空的 0"，逃生阀失效，不许当成测量结果。
+        self.assertIsNone(pdf_layer.profile(FakeDoc([
+            FakePage("x" * 30, drawings=50, fails=("text",)) for _ in range(2)
+        ])))
+
+    def test_page_without_shape_sample_is_no_profile(self):
+        # 反过来只有字符数时同样不够：视觉判据的两个输入都是空的 0，会把矢量稿判成文本。
+        self.assertIsNone(pdf_layer.profile(FakeDoc([
+            FakePage("x" * 30, fails=("drawings", "images")) for _ in range(2)
+        ])))
+
+    def test_page_count_is_readable_without_profiling(self):
+        # R19：扫描件阈值只需要页数，绝不为它付 get_drawings() 的钱。
+        self.assertEqual(pdf_layer.page_count(FakeDoc([FakePage(), FakePage(), FakePage()])), 3)
+        self.assertEqual(pdf_layer.page_count(None), 0)
+        self.assertEqual(pdf_layer.page_count(ExplodingDoc([FakePage()])), 1)  # 迭代坏了也读得出页数
+
+    def test_unreadable_document_has_no_profile(self):
+        # 逐页读取全失败 / 文档根本迭代不了（加密、已关闭）→ None，而不是全 0 画像。
+        self.assertIsNone(pdf_layer.profile(
+            FakeDoc([FakePage("x" * 30, fails=("text", "drawings", "images")) for _ in range(3)])
+        ))
+        self.assertIsNone(pdf_layer.profile(ExplodingDoc([FakePage() for _ in range(3)])))
+        self.assertIsNone(pdf_layer.profile(None))
 
 
 class ScanTriggerTest(unittest.TestCase):
-    """OCR 触发条件 = 文本层总字符 < max(20, 40 * 页数)，量的是 PDF 自己的文本层。"""
+    """OCR 触发条件 = 文本层**和** markitdown 可见文本都 < max(SCAN_CHARS_MIN, SCAN_CHARS_PER_PAGE * 页数)。
+
+    两侧都稀薄才是扫描件（裁决 R17）：只看文本层是单边判据——pymupdf 逐页读失败而 markitdown
+    正常时，单边规则会用 OCR 整体顶掉一份健康输出。页数取 doc.page_count，不依赖画像（R19）。
+    """
 
     TRIGGERS = [
         # pages, layer_chars, md_chars, expect_ocr —— expect_ocr 即"疑似扫描件"
@@ -427,21 +503,30 @@ class ScanTriggerTest(unittest.TestCase):
         (1, 44, 44, False),        # hello.pdf 夹具：短但有完整句
         (1, 16, 16, True),         # 一页只有 16 字 → 可疑
         (5, 100, 100, True),       # 每页 20 字的老口径盲区：按页数放大后才判得出来
-        (1, 0, 900, True),         # 真扫描件：markitdown 输出的长度不该替文本层说话
-        (12, 0, 0, True),          # 全空
+        (12, 0, 0, True),          # 真扫描件：两侧都是 0
+        (1, 0, 900, False),        # 文本层读不出而 markitdown 饱满：该修提取，不该让 OCR 顶掉它
+        (3, 12, 4000, False),      # 多页版同理：单边判据会把 4000 字的正常输出整体换成 OCR 文本
+        (3, 400, 4, False),        # 反向：文本层饱满、markitdown 没提出来 —— 不是扫描件
+        (0, 0, 900, False),        # 没有页数（没装 PyMuPDF）：退回"量 markitdown 输出"的旧口径
+        (0, 0, 5, True),           # 同上，但两侧都空 → 仍然判成扫描件
     ]
 
     def test_trigger_table(self):
         for pages, layer_chars, md_chars, expect in self.TRIGGERS:
             with self.subTest(pages=pages, layer=layer_chars, md=md_chars):
-                profile = profile_of(pages, layer_chars, 0, 0) if pages else None
-                got = convert._scan_suspected("x" * layer_chars, "y" * md_chars, profile)
+                got = convert._scan_suspected("x" * layer_chars, "y" * md_chars, pages)
                 self.assertIs(got, expect)
 
-    def test_no_profile_falls_back_to_markitdown_output(self):
-        # 没装 PyMuPDF 的机器：source 恒为空，不能据此把正常文本 PDF 判成扫描件再让 OCR 顶掉输出。
-        self.assertFalse(convert._scan_suspected("", "y" * 40, None))
-        self.assertTrue(convert._scan_suspected("", "", None))
+    def test_thresholds_are_named_constants(self):
+        # 与视觉判据同一套纪律（R20）：扫描件阈值具名入库，Task 4/5 调阈值时改的就是这两个数。
+        self.assertEqual(convert.SCAN_CHARS_MIN, 20)
+        self.assertEqual(convert.SCAN_CHARS_PER_PAGE, 40)
+
+    def test_missing_page_count_does_not_invent_a_scan(self):
+        # 没装 PyMuPDF 的机器 source 恒为空：只有 markitdown 自己也空才判扫描件，
+        # 否则就是"因为我读不出来所以认定它是图片"，会用 OCR 顶掉正常输出。
+        self.assertFalse(convert._scan_suspected("", "y" * 40, 0))
+        self.assertTrue(convert._scan_suspected("", "", 0))
 
 
 @unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：画像分流用例跳过")
@@ -471,7 +556,7 @@ class PdfModeRoutingTest(unittest.TestCase):
         self.assertEqual(visual["pages"], 2)
         self.assertEqual(visual["images_median"], 0)
         self.assertEqual(visual["drawings_median"], 24)  # 每页 24 个矩形，get_drawings 一比一
-        self.assertEqual(visual["page_px"], 800)
+        self.assertEqual(visual["page_pt"], 800)
         self.assertGreater(visual["chars_median"], 0)
         self.assertTrue(pdf_layer.is_visual(visual))
 
@@ -575,6 +660,131 @@ class PdfModeRoutingTest(unittest.TestCase):
             convert._ocr_pdf, convert._ocr_ready = real_pdf, real_ready
         self.assertEqual(called, [])
         self.assertFalse(report["checks"]["ocr_ran"])
+
+    def test_thin_text_layer_does_not_replace_a_healthy_markitdown_output(self):
+        # 评审 Important #2 的调用方一半：pymupdf 逐页读不出字（文本层损坏/读取失败），
+        # markitdown 却提出了一整篇正文。单边判据会判成扫描件，然后把健康输出整体换成 OCR 文本。
+        real_layer = pdf_layer.text_layer
+        pdf_layer.text_layer = lambda doc: ""
+        try:
+            report = convert.new_report(kind="pdf")
+            with fake_ocr("OCR 顶掉了正常正文"):
+                md, source = convert.convert_pdf(self.visual_pdf, "auto", report)
+        finally:
+            pdf_layer.text_layer = real_layer
+        self.assertEqual(source, "")
+        self.assertFalse(report["checks"]["ocr_ran"])
+        self.assertNotIn("OCR 顶掉了正常正文", md)
+        self.assertIn("物流样式规范大标题", md)  # markitdown 的输出一个字节都没被换掉
+        self.assertEqual(report["pdf_mode"], "visual")  # 该走画像判定，而不是被 OCR 顶掉
+
+    def test_ocr_ran_mirrors_report_ocr(self):
+        # R20：ocr_ran 由 report["ocr"] 派生，不再是各写各的两份事实（Task 5 读报告会撞见矛盾）。
+        for ocr_mode, pdf in (("auto", self.scan_pdf), ("off", self.scan_pdf), ("auto", self.cjk_pdf)):
+            with self.subTest(ocr_mode=ocr_mode, pdf=pdf.name):
+                report = convert.new_report(kind="pdf")
+                with fake_ocr("扫描识别出的中文文本内容"):
+                    convert.convert_pdf(pdf, ocr_mode, report)
+                self.assertIs(report["checks"]["ocr_ran"], bool(report["ocr"]))
+
+
+@unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：画像开销用例跳过")
+class ProfileCostTest(unittest.TestCase):
+    """R19：画像很贵（实测矢量重的设计稿 12 页 get_drawings() 约 7.3s），只给真要用它的人算。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempdir()
+        cls.cjk_pdf = cls.tmp / "cjk.pdf"
+        make_fixtures.make_cjk_pdf(cls.cjk_pdf)
+        cls.scan_pdf = cls.tmp / "scan.pdf"
+        make_fixtures.make_scan_pdf(cls.scan_pdf)
+        cls.visual_pdf = cls.tmp / "visual.pdf"
+        make_fixtures.make_visual_pdf(cls.visual_pdf)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    @contextlib.contextmanager
+    def counting_profile(self):
+        """给 pdf_layer.profile 装计数器：断言的是"这次判定到底有没有付画像的钱"。"""
+        calls = []
+        real = pdf_layer.profile
+
+        def spy(doc):
+            calls.append(doc)
+            return real(doc)
+
+        pdf_layer.profile = spy
+        try:
+            yield calls
+        finally:
+            pdf_layer.profile = real
+
+    def test_auto_mode_pays_for_the_profile(self):
+        with self.counting_profile() as calls:
+            report = convert.new_report(kind="pdf")
+            with ocr_unavailable():
+                convert.convert_pdf(self.visual_pdf, "auto", report)
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(report["pdf_mode"], "visual")
+
+    def test_forced_text_mode_never_profiles(self):
+        with self.counting_profile() as calls:
+            report = convert.new_report(kind="pdf")
+            md, source = convert.convert_pdf(self.visual_pdf, "off", report, "text")
+        self.assertEqual(calls, [])
+        self.assertEqual(report["pdf_mode"], "text")
+        self.assertEqual(warnings_with(report, "视觉主导"), [])
+        self.assertIn("物流样式规范大标题", md)
+        self.assertIn("物流样式规范大标题", source)
+
+    def test_forced_visual_mode_never_profiles(self):
+        # 用户已经替我们做了判定：画像结论会被丢掉，所以那 7 秒也必须省掉。
+        with self.counting_profile() as calls:
+            report = convert.new_report(kind="pdf")
+            convert.convert_pdf(self.cjk_pdf, "off", report, "visual")
+        self.assertEqual(calls, [])
+        self.assertEqual(report["pdf_mode"], "visual")
+        self.assertIn(VISUAL_PENDING, report["warnings"])
+
+    def test_successful_ocr_never_profiles(self):
+        # 页数（doc.page_count）是扫描件阈值唯一的输入（R19）：profile() 不在场也照样判出
+        # scan.pdf 疑似扫描件、跑完 OCR —— 那几秒画像的钱一分钟都不该花。
+        with self.counting_profile() as calls:
+            report = convert.new_report(kind="pdf")
+            with fake_ocr("扫描识别出的中文文本内容"):
+                convert.convert_pdf(self.scan_pdf, "auto", report)
+        self.assertEqual(calls, [])
+        self.assertTrue(report["ocr"])
+        self.assertTrue(report["checks"]["ocr_ran"])
+        self.assertEqual(report["pdf_mode"], "text")
+
+    def test_empty_profile_falls_back_to_text_with_a_warning(self):
+        # 评审 Important #1 的调用方一半：画像 None ≠ 测出来是文本主导，必须说给使用者听。
+        real = pdf_layer.profile
+        pdf_layer.profile = lambda doc: None
+        try:
+            report = convert.new_report(kind="pdf")
+            convert.convert_pdf(self.visual_pdf, "auto", report)
+        finally:
+            pdf_layer.profile = real
+        self.assertEqual(report["pdf_mode"], "text")
+        self.assertTrue(warnings_with(report, "画像"), report["warnings"])
+        self.assertEqual(warnings_with(report, "视觉主导"), [])
+
+    def test_empty_profile_still_honours_forced_visual(self):
+        # 用户显式要 visual 时不给画像也不报错，但"没画像"这条要说清楚（不是静默降级）。
+        real = pdf_layer.profile
+        pdf_layer.profile = lambda doc: None
+        try:
+            report = convert.new_report(kind="pdf")
+            convert.convert_pdf(self.visual_pdf, "off", report, "visual")
+        finally:
+            pdf_layer.profile = real
+        self.assertEqual(report["pdf_mode"], "visual")
+        self.assertEqual(len(warnings_with(report, "画像")), 0)
 
 
 class PdfModeCliTest(unittest.TestCase):

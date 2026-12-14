@@ -165,7 +165,7 @@ git commit -m "fix(doc-to-markdown): PDF 用真实文本层校验中文覆盖，
 **Interfaces:**
 - Consumes: `pdf_layer.open_pdf`
 - Produces:
-  - `pdf_layer.profile(doc) -> dict[str, int|float]`：`pages` / `chars_median` / `drawings_median` / `images_median` / `page_px`
+  - `pdf_layer.profile(doc) -> dict[str, int|float] | None`：`pages` / `chars_median` / `drawings_median` / `images_median` / `page_pt`（PostScript 点，非像素；采不到时返回 `None`，见 R18/R20）
   - `pdf_layer.is_visual(p: dict) -> bool`
   - `report["checks"]["ocr_ran"]: bool`
   - `convert.py` 新增 CLI `--pdf-mode auto|text|visual`（默认 `auto`），`report["pdf_mode"]: "text"|"visual"`

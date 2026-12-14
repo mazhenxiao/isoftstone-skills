@@ -119,17 +119,28 @@ def _median(values: list) -> int | float:
     return statistics.median(values) if values else 0
 
 
-def profile(doc) -> dict[str, int | float]:
+def page_count(doc) -> int:
+    """总页数（读不到就 0）。扫描件阈值只需要它，不必为它付画像的 get_drawings() 成本（R19）。"""
+    try:
+        return int(doc.page_count)
+    except Exception:
+        return 0
+
+
+def profile(doc) -> dict[str, int | float] | None:
     """文档画像：总页数 + 前 PROFILE_SAMPLE_PAGES 页的非空白字符/矢量路径/位图中位数与页宽。
 
     doc 必须是 open_pdf 的返回值且**还开着**（和 text_source 同一个约束）。
-    单页读失败就跳过、整份读不了就返回全 0 中位数，绝不抛异常；
-    但"根本打不开文档"不是画像为 0，调用方必须自己区分（没有画像就没有视觉判定依据）。
+    返回 None 表示「没有画像」：一页都没读到，或判定要用的两个维度（文本层 / 图形位图）
+    有一个完全没测到。**绝不返回全 0 中位数充当测量结果** —— 那在调用方看来等于
+    "测出来是文本主导"，而实际是什么都不知道（裁决 R18）。
+
+    四种读取各自加守卫：get_drawings() 在矢量重的文档上最容易失败，它失败时这一页的
+    字符数仍要计入，否则一份设计稿会被静默降级成"画像全 0"。
+    任何情况下都不抛异常。page_pt 是页面宽度，单位是 PostScript **点**（1pt = 1/72 英寸），
+    不是像素：Task 4 换算 DPI 时要自己乘缩放。
     """
-    try:
-        pages = int(doc.page_count)
-    except Exception:
-        pages = 0
+    pages = page_count(doc)
     chars, drawings, images, widths = [], [], [], []
     try:
         for index, page in enumerate(doc):
@@ -137,23 +148,31 @@ def profile(doc) -> dict[str, int | float]:
                 break
             try:
                 text = page.get_text("text") or ""
-                shapes = len(page.get_drawings())
-                pictures = len(page.get_images(full=True))
-                width = page.rect.width
+                chars.append(len(_WHITESPACE_RE.sub("", text)))
             except Exception:
-                continue
-            chars.append(len(_WHITESPACE_RE.sub("", text)))
-            drawings.append(shapes)
-            images.append(pictures)
-            widths.append(width)
+                pass
+            try:
+                drawings.append(len(page.get_drawings()))
+            except Exception:
+                pass
+            try:
+                images.append(len(page.get_images(full=True)))
+            except Exception:
+                pass
+            try:
+                widths.append(page.rect.width)
+            except Exception:
+                pass
     except Exception:
         pass
+    if not chars or not (drawings or images):
+        return None
     return {
         "pages": pages,
         "chars_median": _median(chars),
         "drawings_median": _median(drawings),
         "images_median": _median(images),
-        "page_px": _median(widths),
+        "page_pt": _median(widths),
     }
 
 
