@@ -1,0 +1,44 @@
+name: repo-hygiene
+
+on:
+  push:
+    paths:
+      - ".claude-plugin/marketplace.json"
+      - "README.md"
+      - ".gitignore"
+      - "docs/adding-a-skill.md"
+      - "scripts/skill_lint.py"
+      - "scripts/skill-lint.sh"
+      - "scripts/test/**"
+      - ".github/workflows/repo-hygiene.yml"
+      - "*-skill/**"
+  pull_request:
+    paths:
+      - ".claude-plugin/marketplace.json"
+      - "README.md"
+      - ".gitignore"
+      - "docs/adding-a-skill.md"
+      - "scripts/skill_lint.py"
+      - "scripts/skill-lint.sh"
+      - "scripts/test/**"
+      - ".github/workflows/repo-hygiene.yml"
+      - "*-skill/**"
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Skill registry consistency self-test
+        run: bash scripts/test/skill-lint.test.sh
+
+      - name: Skill registry consistency
+        run: bash scripts/skill-lint.sh
