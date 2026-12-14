@@ -24,12 +24,7 @@ SKELETON = ("package.json", "install.sh", "test", "docs")
 #: 已知的本机路径残留，按「棘轮」处理：条目只许删不许加。
 #: 每条都要写清为什么可以先欠着，清理掉之后把条目删掉即可。
 LEGACY_HOME_PATHS = {
-    # 2026-12 收录 generate-prd-guide 时已存在。仓库从 work/个人积累 迁到 mazhenxiao 后
-    # 文档没跟上，路径已失效；属 share-task 的独立修复，不在本次范围。
-    "share-task-skill/references/cross-platform-protocol.md": "文档写死已失效的旧仓库路径",
-    # 个人黑板地址被当成默认配置提交，需要改成运行时解析后再摘除
-    "share-task-skill/skills/start/config.json": "个人机器状态入库，待改为运行时解析",
-    # 测试注释里记录的一次事故，无害
+    # 测试注释里记录的一次真实事故（index.json 被写成 0 字节），是史料不是配置，保留
     "share-task-skill/test/isolation.test.sh": "注释中的历史事故记录",
 }
 

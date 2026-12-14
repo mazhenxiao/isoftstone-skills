@@ -338,6 +338,8 @@ bash '<PLUGIN_ROOT>/scripts/watcher.sh' <blackboard绝对路径> claude [间隔�
 **Q6：换了一台机器/目录，配置在哪？**
 黑板路径与本平台身份存于 `<PLUGIN_ROOT>/skills/start/config.json`；任务注册表在 `{blackboard}/index.json`。重新 `/share-task:start` 即可重配。
 
+`config.json` 是**每台机器各自的运行态文件，不在仓库里**（曾经入库过一次，把作者的黑板绝对路径带给了所有安装者，已改为由 `start` 首次运行时生成）。缺它时脚本按"未配置"处理并提示先 `/share-task:start`，不会报错。
+
 **Q7：路径含中文，脚本报错？**
 bash 中引用路径必须用**单引号**包裹：`bash '<PLUGIN_ROOT>/scripts/consume.sh' ...`。
 
@@ -354,7 +356,7 @@ share-task-skill/
 ├── package.json
 ├── .claude-plugin/plugin.json
 ├── skills/
-│   ├── start/    SKILL.md + config.json（黑板路径与本平台身份落盘处）
+│   ├── start/    SKILL.md + config.json（本机运行态，由 start 生成、不入库）
 │   ├── set/      SKILL.md
 │   ├── get/      SKILL.md
 │   ├── consume/  SKILL.md
