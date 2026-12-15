@@ -87,13 +87,13 @@ PyMuPDF 侧画像（取前 12 页采样，与 `profile()` 的采样口径一致�
   - `convert_pdf(path, ocr_mode, report) -> tuple[str, str]` —— 第二个返回值从今起是**真实文本层**（不再固定 `""`）；本任务**不动签名长度**，`pdf_mode` 形参由 Task 2 引入（否则就是一个无人使用的参数）
   - `report["checks"]["pdf_text_source"]`: `"pymupdf" | "none"`
 
-- [ ] **Step 1: 在 `make_fixtures.py` 里加中文 PDF 夹具**
+- [x] **Step 1: 在 `make_fixtures.py` 里加中文 PDF 夹具**
 
 `make_cjk_pdf(path)`：`pymupdf.open()` → `new_page()` → `insert_text((72,120), "物流样式与UI规范：中文覆盖校验", fontname="china-s", fontsize=24)` → `save(path)`。已实测 `china-s` 内置字体可离线写读中文。加入 `make_fixtures.py:211` 附近的产出清单。
 
 夹具落在 `mktemp` 目录里（`run.sh:16` 的 `$TMP/fixtures`），所以单测**不能假定夹具已存在**：`test_pdf_layer.py` 的 `setUpClass` 自己 `sys.path` 挂上 `test/` 与 `scripts/`，调用 `make_fixtures.make_cjk_pdf(tmp/cjk.pdf)` 现造现用，`tearDownClass` 删临时目录。本机没装 PyMuPDF 时 `make_fixtures` 的 PDF 夹具函数打印 `SKIP: pymupdf 未安装` 后直接返回（不 `sys.exit`），单测用 `skipUnless(pdf_layer.HAVE_PYMUPDF)` 显式跳过 —— 跳过要看得见，不能变成静默通过；CI 装了 `requirements.txt`，这两条是实跑的。
 
-- [ ] **Step 2: 写失败单测**
+- [x] **Step 2: 写失败单测**
 
 ```python
 # test/test_pdf_layer.py
@@ -108,31 +108,31 @@ def test_convert_pdf_no_longer_returns_empty_source(self):
     self.assertEqual(report["checks"]["pdf_text_source"], "pymupdf")
 ```
 
-- [ ] **Step 3: 跑单测确认失败**
+- [x] **Step 3: 跑单测确认失败**
 
 Run: `python3 doc-to-markdown-skill/test/test_pdf_layer.py -v`
 Expected: FAIL —— `pdf_layer` 模块不存在（或 `new_report` 未定义），两条用例都跑不起来
 
-- [ ] **Step 4: 实现 `pdf_layer.open_pdf` / `text_layer` / `HAVE_PYMUPDF`**
+- [x] **Step 4: 实现 `pdf_layer.open_pdf` / `text_layer` / `HAVE_PYMUPDF`**
 
 函数内惰性 `import pymupdf`；缺依赖时 `HAVE_PYMUPDF=False`、`open_pdf` 返回 `None`。页序拼接用 `"\n\n"` 分隔，与既有 `sections` 口径一致。同一步把 `main()` 里的报告初始化块抽成 `new_report()`，`main()` 改为调用它（行为不变，纯提取）。
 
-- [ ] **Step 5: `convert_pdf` 返回文本层并如实标注来源**
+- [x] **Step 5: `convert_pdf` 返回文本层并如实标注来源**
 
 `source = pdf_layer.text_layer(doc) if doc else ""`；`report["checks"]["pdf_text_source"] = "pymupdf" if doc else "none"`；`"none"` 时 `report["warnings"].append("未安装 PyMuPDF：PDF 中文覆盖校验与视觉模式已跳过，当前仅 markitdown 文本。")`；返回 `(md, source)` 而非 `(md, "")`。
 
-- [ ] **Step 6: `analyze` 区分「校验跑了且没丢字」与「没得校验」**
+- [x] **Step 6: `analyze` 区分「校验跑了且没丢字」与「没得校验」**
 
 在 `analyze()` 里，当 `source_text` 为空且 `report["format"] == "pdf"` 时置 `report["checks"]["cjk_source_chars"] = -1`（哨兵，表示不适用/未校验）；`main()` 的摘要行据此打印 `中文覆盖=未校验` 而不是 `0/0`。`has_blocking_issues()` 保持只看 `cjk_missing_count`，`-1` 不阻断——阻断条件是"确实丢了字"，不是"没装依赖"。
 
-- [ ] **Step 7: 把单测挂进 `run.sh` 并跑通**
+- [x] **Step 7: 把单测挂进 `run.sh` 并跑通**
 
 `run.sh:16` 生成夹具之后插入一行 `"$PY" "$ROOT/test/test_pdf_layer.py"`（stdlib `unittest`，不引 pytest —— 本插件 CI 只装 `requirements.txt`）。
 
 Run: `python3 doc-to-markdown-skill/test/test_pdf_layer.py -v && bash doc-to-markdown-skill/test/run.sh`
 Expected: 单测全绿；`run.sh` 既有 5 条用例仍 exit 0（`hello.pdf` 无中文 → `cjk_source_chars=-1`，verify.py 的 `allow_missing` 逻辑不受影响）
 
-- [ ] **Step 8: 加真实行为回归（本机有样例才跑）**
+- [x] **Step 8: 加真实行为回归（本机有样例才跑）**
 
 ```python
 @unittest.skipUnless(os.environ.get("DOC2MD_SAMPLE_PDF"), "需要本机设计稿样例")
@@ -144,7 +144,7 @@ def test_design_pdf_coverage_is_measured_not_assumed(self):
 
 Run: `DOC2MD_SAMPLE_PDF=<设计稿.pdf 路径> python3 doc-to-markdown-skill/test/test_pdf_layer.py -v`
 
-- [ ] **Step 9: 提交**
+- [x] **Step 9: 提交**
 
 ```bash
 git add -- doc-to-markdown-skill/skills/doc-to-markdown/scripts/pdf_layer.py \
@@ -170,7 +170,7 @@ git commit -m "fix(doc-to-markdown): PDF 用真实文本层校验中文覆盖，
   - `report["checks"]["ocr_ran"]: bool`
   - `convert.py` 新增 CLI `--pdf-mode auto|text|visual`（默认 `auto`），`report["pdf_mode"]: "text"|"visual"`
 
-- [ ] **Step 1: 写判定表用例（阈值直接钉基线数字）**
+- [x] **Step 1: 写判定表用例（阈值直接钉基线数字）**
 
 ```python
 CASES = [
@@ -184,32 +184,32 @@ CASES = [
 
 规则：`(drawings_median >= 20 or images_median >= 1) and chars_median < 600`。`chars_median` 是**逃生阀**而不是判据：正文已经足够承载信息时不再叠整页图。600 取自基线（前 12 页采样）——设计稿中位 243、手册中位 86，留 2.4 倍余量；报告类通常 >1000。判成文本而确实漏了图，用户显式 `--pdf-mode visual` 兜底（写进 SKILL.md 已知边界）。
 
-- [ ] **Step 2: 跑用例确认失败** → `AttributeError: ... 'profile'`
+- [x] **Step 2: 跑用例确认失败** → `AttributeError: ... 'profile'`
 
-- [ ] **Step 3: 实现 `profile` / `is_visual`**
+- [x] **Step 3: 实现 `profile` / `is_visual`**
 
 `drawings` 用 `len(page.get_drawings())`、`images` 用 `len(page.get_images(full=True))`；中位数用 `statistics.median`。页数 >12 时只取前 12 页采样（设计稿 17 页全量 `get_drawings()` 明显变慢，采样够用）。采样窗口必须是**前 12 页连续**并断言到页序号，不是"读到 12 条为止"。
 
 两条硬约束（评审后补，R18/R19）：一页都没读到时 `profile()` 返回 `None`，调用方回落 `text` **并追加警告**，绝不允许"空画像"伪装成"测出来是文本主导"；`profile()` 只在 `pdf_mode == "auto"` 且 OCR 未成功时调用（实测矢量重的设计稿 12 页 `get_drawings()` 约 7.3s），扫描触发条件需要的页数直接取 `doc.page_count`。
 
-- [ ] **Step 4: `convert_pdf` 按 `pdf_mode` 分流**
+- [x] **Step 4: `convert_pdf` 按 `pdf_mode` 分流**
 
 `auto` → `is_visual(profile)` 决定；结果写 `report["pdf_mode"]`。本任务里 `visual` 分支先只 `report["warnings"].append("视觉主导：整页图与层级还原在 Task 4 落地，当前仍为文本输出")`，把行为变更留给下一个任务，保证本任务可独立验收。
 
-- [ ] **Step 5: `sparse` 判定改用画像，并钉死 OCR 与 visual 的先后**
+- [x] **Step 5: `sparse` 判定改用画像，并钉死 OCR 与 visual 的先后**
 
 `convert.py:607` 的 `sparse = len(visible_nonspace) < 20` 改为：**OCR 触发条件 = 文本层可见字符 < `max(SCAN_CHARS_MIN, SCAN_CHARS_PER_PAGE * pages)` 且 markitdown 输出的可见文本同样低于该阈值**（两侧阈值常量与视觉判据一样具名）。只看文本层是单边判据（原 R17 裁定推翻本条旧措辞）：pymupdf 逐页读取失败而 markitdown 正常时，单边规则会用 OCR 整体替换掉一份健康输出。扫描件两侧都接近 0，设计稿/手册两侧都饱满，不会被误判为扫描件。既有 `--ocr auto|off|force` 语义不变。
 
 优先级必须是 **OCR 先、visual 后**，且二者不叠加：文本层为空 → 先跑 OCR；OCR 出了文本 → `pdf_mode="text"`（不再整页截图，否则等于把同一页交两遍）；OCR 关闭/失败/仍为空 → `pdf_mode` 才由画像决定。用例钉这条链：`chars_median == 0 and images_median == 1`（扫描件）→ `pdf_mode` 取决于 OCR 是否可用，断言 `checks["ocr_ran"]` 与 `pdf_mode` 不会同时出现「OCR 成功 + visual」。
 
-- [ ] **Step 6: 跑单测 + 端到端 + 手工确认**
+- [x] **Step 6: 跑单测 + 端到端 + 手工确认**
 
 `run.sh` 补 1 条 `run_case pdf cjk.pdf cjk --strict`（→ 共 6 条；`verify.py` 的 `--mode` 取值随之扩到 `cjk|visual|assets`，`run_case` 用 `${kind}-${mode}` 命名才不会和 `pdf-enhanced` 撞车），`verify.py` 的 pdf 分支开始断言 `pdf_mode` / `pdf_text_source`。OCR 与视觉的优先级链（Step 5）放在**单测**里、用桩替换 OCR 函数来断言 —— 本机 tesseract 缺 `chi_sim`，端到端不能依赖它。
 
 Run: `bash doc-to-markdown-skill/test/run.sh`
 Expected: 6 条全绿；`--pdf-mode text` 对设计稿输出与今天一致；`--pdf-mode visual` 目前只多一条 warning。
 
-- [ ] **Step 7: 提交** `feat(doc-to-markdown): PDF 画像判定与扫描件口径修正`
+- [x] **Step 7: 提交** `feat(doc-to-markdown): PDF 画像判定与扫描件口径修正`
 
 ---
 
@@ -222,7 +222,7 @@ Expected: 6 条全绿；`--pdf-mode text` 对设计稿输出与今天一致；`-
 **Interfaces:**
 - Produces: `pdf_layer.gate_tables(md: str) -> tuple[str, int]`（返回改写后的 md 与被降级表格数）；`report["checks"]["pdf_tables_dropped"]: int`
 
-- [ ] **Step 1: 写门槛用例**
+- [x] **Step 1: 写门槛用例**
 
 ```python
 GOOD = "| 状态 | 数量 | 占比 |\n| --- | --- | --- |\n| 已发布 | 12 | 40% |\n| 草稿 | 3 | 10% |\n"
@@ -233,20 +233,20 @@ SPARSE = "| a | b | c |\n| --- | --- | --- |\n| x |  |  |\n"
 
 断言：`GOOD` 原样保留、dropped=0；`SPLIT`（列全是单字，即"操作"被切成"操"/"作"）、`HOLES`（整列空）、`SPARSE`（填充率 <0.6）三种均 dropped=1，且降级后**字符一个不少**（转成 `|` 分隔的行内文本），只是不再是表格语法。
 
-- [ ] **Step 2: 跑用例确认失败** → `AttributeError: ... 'gate_tables'`
+- [x] **Step 2: 跑用例确认失败** → `AttributeError: ... 'gate_tables'`
 
-- [ ] **Step 3: 实现门槛**
+- [x] **Step 3: 实现门槛**
 
 逐表计算：填充率 = 非空单元格/总单元格；空列数；单字列占比（列内非空值全为 1 个 CJK 字符）。判据 `fill >= 0.6 and 空列 == 0 and 单字列占比 < 0.5`，否则降级：表头行 + 数据行按 `a b c` 拼接成普通段落行，分隔行删除。降级数计入 `pdf_tables_dropped`，并在 md 里该位置留一行 `> ⚠ 以下为表格线推断失败的原始文本，未还原为表格结构。`
 
-- [ ] **Step 4: 接到 `convert_pdf`**（仅 `report["pdf_mode"] == "text"` 时调用——visual 分支的表格已在整页图里；docx/xlsx 表格不经此门）
+- [x] **Step 4: 接到 `convert_pdf`**（仅 `report["pdf_mode"] == "text"` 时调用——visual 分支的表格已在整页图里；docx/xlsx 表格不经此门）
 
-- [ ] **Step 5: 跑单测 + 基线复测**
+- [x] **Step 5: 跑单测 + 基线复测**
 
 Run: `bash doc-to-markdown-skill/test/run.sh`
 Expected: 设计稿基线 `table_lines` 从 237 降到 **< 40**（其余降级为文本），`verify.py` 的 `cjk_missing_count==0` 仍成立（降级不丢字）。
 
-- [ ] **Step 6: 提交** `feat(doc-to-markdown): PDF 表格质量门槛，未过门槛降级为文本`
+- [x] **Step 6: 提交** `feat(doc-to-markdown): PDF 表格质量门槛，未过门槛降级为文本`
 
 ---
 
@@ -380,3 +380,44 @@ python3 -c "import sys; sys.path.insert(0,'doc-to-markdown-skill/skills/doc-to-m
 ```
 
 - [ ] **Step 8: 提交** `docs(doc-to-markdown): PDF 增强文档、evals 与依赖同步，升 1.1.0`
+
+---
+
+## 剩余任务 TODO（可见清单）
+
+执行方式（用户 2026-12-15 决定）：控制器亲自实现 T3 修复轮与 Task 4/5/6，只在两处叫外部评审 ——
+门禁①（md_post 重构 + Task 3 的 4 条 Important）、门禁②（整分支终评）。
+
+### T3 修复轮（进行中，fix base `e0602da`）
+
+- [ ] 新建 `scripts/md_post.py`：表格原语与 `gate_tables` 迁入，`pdf_layer.py` 回归「只碰 PyMuPDF」（R23）
+- [ ] `convert.py` 的 `_is_table_line`/`_table_cells`/`_is_separator` 改为从 `md_post` 导入；`complex.docx`/`demo.xlsx` 输出逐字节不变
+- [ ] 围栏守卫认 ``` 与 `~~~`（同字符、长度 ≥ 开栏）及 4 空格/Tab 缩进代码块（R25）
+- [ ] 围栏未闭合时出警告，`pdf_tables_dropped` 写 `-1` 而非静默 `0`（R25/R26）
+- [ ] 填充率分母改 `width × 数据行数`（R25）
+- [ ] 断言助手放行 `:` 并补对齐行用例；`assert_characters_kept` 扩到全部降级用例 + 一次真夹具（R26）
+- [ ] 视觉模式下 `pdf_tables_dropped = -1`
+- [ ] 门禁①：scoped re-review（`review-package e0602da..HEAD`）
+
+### Task 4 视觉模式
+
+- [ ] `render_page_png`（DPI 由 `page_pt` 推）+ `heading_level` 字号分层：≥60/37–59→H2、22–36→H3、19–21→加粗导语、15–18→正文、≤14→`<details>`
+- [ ] `visual_md` 用文本层 span 重建正文；显式断言 md 里无 pdfplumber 表格残留（R21）
+- [ ] `sanitize` 落 `md_post.py`，`render_page_png`/`heading_level`/`visual_md` 留 `pdf_layer.py`（R24）
+- [ ] 丢字校验：视觉模式降为 warning，文本模式仍硬阻断（R6）
+- [ ] 顺手收 Task 2 deferred：`pdf_layer.py:168` 单边形状读取失败要判 unmeasured；`page_pt` 采样守卫
+
+### Task 5 图片出口与体积阈值
+
+- [ ] `--assets-dir`：`externalize_images(md, assets_dir, md_path)`，排在 `analyze()` 之后、写文件之前（R3）
+- [ ] `--stdout` + `--assets-dir` 冲突口径（R7）
+- [ ] 体积告警阈值 15MB → 4MB
+
+### Task 6 对外契约与交付物
+
+- [ ] `install.sh` 探测表加 PyMuPDF
+- [ ] `SKILL.md` 四处同步（新 checks 键 / 新参数 / text-visual 判据 / 已知边界）+ `references/format-notes.md:79` 陈旧口径
+- [ ] `evals/evals.json` 第 4 例（设计稿导出型 PDF）
+- [ ] 版本 1.0.0 → 1.1.0（`package.json` + `.claude-plugin/marketplace.json`）
+- [ ] `README.md` 文件树补 `pdf_layer.py`/`md_post.py`/`test_pdf_layer.py`
+- [ ] 门禁②：整分支终评 → `superpowers:finishing-a-development-branch`
