@@ -109,11 +109,12 @@ PDF 通道追加的校验字段（`-1` = 没测，区别于 `0` = 测了且合�
 |---|---|
 | `checks.pdf_text_source` | `pymupdf`；`none`/`unreadable` 表示中文覆盖未校验或读不出文本层（伴随警告） |
 | `checks.pdf_pages` | 与文档实际页数一致；读不到为 `-1` |
+| `checks.ocr_ran` | 本次是否真跑了 OCR（与顶层 `ocr` 同源） |
 | `checks.pdf_tables_dropped` | 文本模式下被降级的假表格数；视觉模式/围栏未闭合为 `-1` |
 | `checks.pdf_cid_tokens` | 清掉的 `(cid:N)` 令牌数（输出里为 0） |
 | `checks.pdf_radical_chars` | 残留的部首区码位数，`0` 才算干净 |
 | `checks.pdf_spaced_cjk` | 合并掉的中文内部空格处数（修掉的个数，不是阈值告警） |
-| `checks.cjk_missing_soft` / `checks.replacement_soft` | 视觉模式下 `true`：文本层缺陷已由整页图承载，降为警告 |
+| `checks.cjk_missing_soft` / `checks.replacement_soft` | **软化真发生时才写入**的 `true`：文本层缺陷已由整页图承载，降为警告；未软化则没有这两个键，读取用 `.get()` |
 
 加 `--strict` 时，只有 `chars` 为 0（空输出）、`replacement_chars`、`mojibake_hints`、`cjk_missing_count`
 四项不合格返回退出码 `3`，适合批处理/CI；其余字段（含 `pdf_radical_chars`、`pdf_tables_dropped`、未闭合围栏

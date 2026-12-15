@@ -73,7 +73,7 @@ PDF 通道另有 8 个字段（值 `-1` 表示“没测”，区别于“测了�
 | `checks.pdf_cid_tokens` | 清掉的 `(cid:N)` 令牌数（字体缺 ToUnicode 映射的产物），清完后输出里为 0 |
 | `checks.pdf_radical_chars` | **残留**的部首区码位（U+2E80–U+2FDF）个数，能 NFKC 归一的已就地归一；0 才算干净 |
 | `checks.pdf_spaced_cjk` | 合并掉的中文内部空格处数（PDF 按字形定位插的空格，不是原文排版） |
-| `checks.cjk_missing_soft` / `checks.replacement_soft` | 视觉模式下为 `true`：丢字/U+FFFD 已由整页图承载，降为警告不阻断 |
+| `checks.cjk_missing_soft` / `checks.replacement_soft` | 视觉模式**真发生软化时才写入**的 `true`：丢字/U+FFFD 已由整页图承载，降为警告不阻断；文本模式与其他格式没有这两个键，读取用 `.get()` |
 
 加 `--strict` 时，只有这四项**不合格才**返回退出码 3：`chars` 为 0（空输出）、`checks.replacement_chars`、
 `checks.mojibake_hints`、`checks.cjk_missing_count`。其余字段（`pdf_radical_chars`、`pdf_tables_dropped`、
