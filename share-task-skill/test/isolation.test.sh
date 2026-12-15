@@ -221,7 +221,7 @@ BASE_MD5_SKILL_CONSUME=21e38b0859b34ad2daa28a35ae6ee2bb
 #         可控数据；拼进 node -e 双引号体即落进 JS 代码位 —— 审计实测"装一次机 = 操作者本机任意命令"
 #         （临时 HOME 下哨兵文件落地），写进 settings.json 的那条是同一 sink 的持久化变体（每会话自动跑）。
 #   红→绿证据与复现脚本：.superpowers/sdd/2026-12-03-auto-relay-plan/install-sh-security-report.md
-BASE_MD5_INSTALL=740202ebc0f377f1d8f2df7c786341e6
+BASE_MD5_INSTALL=b0d1ac8b71ee00675260ab80762dcce1
 # 豁免记录 8（授权出处 = injection-audit.md B-P2-1/B-P2-3 + 控制器 600 回归裁定
 #   + wave4-review-1.md N-1/N-2 + 需求方 2026-12-04 指令，见 wave4-round2-brief.md）：
 #   变更：① sync-index.sh / watcher.sh 在 mktemp 之后、mv 之前把临时文件模式对齐"应有模式"
@@ -256,6 +256,20 @@ BASE_MD5_INSTALL=740202ebc0f377f1d8f2df7c786341e6
 #         闸门 + 上一版副本是把"一次拼串错误 = 全板报废"降级成"一次非零退出"的最低成本手段。
 #   用例：test/index-guard.test.sh（37 断言，含红→绿前后的空串/空白/非法 JSON/缺 tasks/tasks 非对象
 #         与三个合法形状的回归、.index.bak 首写与覆盖两分支、644 模式回归）
+# 豁免记录 10（授权出处 = 需求方 2026-12-14 会话指令「shell 定界全仓清扫」；该规则此后由仓库级 lint
+#   设成 FAIL，见 docs/adding-a-skill.md「shell 写法坑」与 scripts/skill_lint.py check_shell_mangling）：
+#   变更：install.sh 一处 echo 文案把变量引用改成花括号定界（`$INSTALL_PATH` → `${INSTALL_PATH}`），
+#         紧跟其后的是全角「（非软链接）」；分支、退出码、写入路径、node 脚本体形状零改动。
+#         上方 P0-2/P0-6/P0-3 三条独立于 md5 的性质钉子仍为绿。
+#   旧值 → 新值：740202ebc0f377f1d8f2df7c786341e6 → b0d1ac8b71ee00675260ab80762dcce1
+#   变更 commit：代码改动在 fe90f88，本记录与该常数的换值在紧随其后的提交里补齐
+#   理由：`$VAR` 紧跟全角标点时，bash 会把全角标点的高位字节并进变量名，运行到该行才 `unbound variable`
+#         ——`bash -n` 查不出来，且只在走到该分支时暴露。命中的正是"目标目录已存在、将覆盖"这条
+#         只有重复安装才会走到的提示分支，属于装过机的人才会撞上、CI 默认路径又看不见的那类。
+#   欠账说明：按 §四.1「本文件常数与 install.sh 改动在同一次提交里换」，fe90f88 当场就该换值；
+#         那次只跑了仓库 lint 与 generate-prd-guide 套件，没跑 share-task 自己的 7 个测试文件，
+#         所以基线从 fe90f88 起一直是红的（单独 checkout 那个提交跑仍会红，不回改历史，在此留痕）。
+#   用例：scripts/test/skill-lint.test.sh「shell 定界隐患」反例（同类写法此后在提交前就被拦）
 _md5() {
   # macOS 用 md5，Linux 兜底 md5sum；两边都要给出同一个 32 位十六进制串
   if command -v md5 >/dev/null 2>&1; then

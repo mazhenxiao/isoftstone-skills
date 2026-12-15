@@ -15,7 +15,7 @@
 
 | 项 | 值 |
 |---|---|
-| 插件源码仓 `<PLUGIN_ROOT>` | `/Users/issuser/work/个人积累/isoftstone-skills/share-task-skill`（路径含中文，bash 中必须用单引号包裹） |
+| 插件源码仓 `<PLUGIN_ROOT>` | 本插件根目录，随安装方式而定：clone 后为 `<仓库目录>/share-task-skill`，`install.sh` 装的是 `~/.claude/plugins/share-task`。**下文所有 `<PLUGIN_ROOT>` 都要替换成这个实际路径**；路径含空格或中文时 bash 里必须用单引号包裹 |
 | 黑板路径 | 读 `<PLUGIN_ROOT>/skills/start/config.json` 的 `blackboard` 字段（consume.sh 自动读取；也可 `--blackboard` 显式传入） |
 | 运行依赖 | bash + node（JSON 操作统一用 node，不依赖 jq） |
 | 平台标识 | `claude` / `oc` / `qodercli`（与黑板 `report.oc` 等既有用法一致） |
@@ -115,9 +115,9 @@ address      可选，{token}.{platform} 限定单个 topic（后缀为本平台
 ## share-task 跨平台上下文
 
 每次会话开始时及每个任务开始前，执行：
-bash '/Users/issuser/work/个人积累/isoftstone-skills/share-task-skill/scripts/consume.sh' --auto --platform oc
+bash '<PLUGIN_ROOT>/scripts/consume.sh' --auto --platform oc
 若输出包含摘要块，将其作为任务上下文参与后续推理，然后继续原任务。
-写入摘要时遵循 /Users/issuser/work/个人积累/isoftstone-skills/share-task-skill/references/cross-platform-protocol.md 的写入协议（生成摘要 + 调 produce.sh）。
+写入摘要时遵循 <PLUGIN_ROOT>/references/cross-platform-protocol.md 的写入协议（生成摘要 + 调 produce.sh）。
 ```
 
 **QoderCLI** → 追加到其全局指令文件（同上，仅把 `--platform oc` 换成 `--platform qodercli`）：
@@ -126,9 +126,9 @@ bash '/Users/issuser/work/个人积累/isoftstone-skills/share-task-skill/script
 ## share-task 跨平台上下文
 
 每次会话开始时及每个任务开始前，执行：
-bash '/Users/issuser/work/个人积累/isoftstone-skills/share-task-skill/scripts/consume.sh' --auto --platform qodercli
+bash '<PLUGIN_ROOT>/scripts/consume.sh' --auto --platform qodercli
 若输出包含摘要块，将其作为任务上下文参与后续推理，然后继续原任务。
-写入摘要时遵循 /Users/issuser/work/个人积累/isoftstone-skills/share-task-skill/references/cross-platform-protocol.md 的写入协议（生成摘要 + 调 produce.sh）。
+写入摘要时遵循 <PLUGIN_ROOT>/references/cross-platform-protocol.md 的写入协议（生成摘要 + 调 produce.sh）。
 ```
 
 说明：
@@ -143,7 +143,7 @@ bash '/Users/issuser/work/个人积累/isoftstone-skills/share-task-skill/script
 前置变量：
 
 ```bash
-PLUGIN_ROOT='/Users/issuser/work/个人积累/isoftstone-skills/share-task-skill'
+PLUGIN_ROOT="$HOME/.claude/plugins/share-task"   # clone 使用则改成 <仓库目录>/share-task-skill
 BLACKBOARD='<黑板绝对路径>'              # 读 $PLUGIN_ROOT/skills/start/config.json 的 blackboard 字段
 TOKEN='report'                           # 任务口令
 PLATFORM='oc'                            # 本平台标识（写入方 = 自己；qodercli 则为 qodercli）

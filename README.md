@@ -13,10 +13,12 @@ iSoftStone 共享 Skills 合集，跨 AI CLI 平台使用。
 /plugin install isoftstone@isoftstone-skills
 /plugin install img2yaml@isoftstone-skills
 /plugin install doc-to-markdown@isoftstone-skills
+/plugin install generate-prd-guide@isoftstone-skills
 ```
 
-也可 clone 本仓库后直接使用：`bash share-task-skill/install.sh install` 或
-`bash doc-to-markdown-skill/install.sh install`。
+也可 clone 本仓库后直接使用：`bash share-task-skill/install.sh install`、
+`bash doc-to-markdown-skill/install.sh install` 或
+`bash generate-prd-guide-skill/install.sh install`。
 
 ## 插件列表
 
@@ -94,9 +96,39 @@ Bug 修复编排工作流。以 `debugging-and-error-recovery` 做根因分析�
 
 完整说明：见 [doc-to-markdown-skill/README.md](doc-to-markdown-skill/README.md)。
 
+### generate-prd-guide
+
+根据 PRD（`.md`/`.docx`）+ 设计图生成全栈开发引导文档：一次产出前端页面指南与后端接口契约、数据模型 DDL、模块级实现指南、测试计划。前后端共享同一份需求事实（`feature-spec.json` / `project-spec.json`），字段名、枚举、必填性只有一个真相源；每条产出都能追溯到 PRD / API 文档 / 设计图，追溯不到的标 `[待确认: 原因]`。
+
+| 用法 | 说明 |
+|---|---|
+| `/generate-prd-guide:generate-prd-guide mode=fullstack prdPath=@prd.md designPath=@design.yaml outputDir=@output version=v1.0` | 手动调用（默认 fullstack） |
+| `mode=frontend` / `mode=backend` | 单轨回退，沿用各自既有布局 |
+| "生成开发指南 / PRD 转开发文档 / 接口契约 / 数据模型 DDL…" | 自然语言自动触发 |
+
+| 模式 | 必填输入 | 产物布局 |
+|---|---|---|
+| `fullstack`（默认） | `prdPath` 或 `projectSpecPath`，加 `designPath` | `shared/` + `frontend/` + `backend/` |
+| `frontend` | `prdPath` + `designPath` + `moduleName` | v2 前端布局 |
+| `backend` | `prdPath` 或 `projectSpecPath` | 平铺在 `outputDir` 根 |
+
+`strict=true`（默认）时 CK0–CK3 四个检查点逐个暂停等确认；`strict=false` 只降级可选检查点，CK0 模式确认、CK1 契约未覆盖项、CK3 `blocked`/`draft` 始终暂停。fullstack 缺 `designPath` 会终止并提示改用 `mode=backend`，不静默降级。后端轨只产出 DDL、SQL、方法签名与实现说明，**不产出可编译业务源码**；不联网、不连数据库。
+
+`.docx` PRD 的转换依赖同机安装的 [doc-to-markdown](#doc-to-markdown)。
+
+完整说明：见 [generate-prd-guide-skill/README.md](generate-prd-guide-skill/README.md)。
+
 ## 依赖
 
 - share-task：bash + node（JSON 操作，不依赖 jq）
 - img2yaml：Python 3 + Pillow（颜色采样与像素 diff），macOS Vision（文字 OCR，脚本自动编译）
 - doc-to-markdown：Python 3.10+，`markitdown>=0.1.10,<0.2`、python-docx、python-pptx、openpyxl、lxml、Pillow；可选 LibreOffice（旧版 doc/xls/ppt）、tesseract+chi_sim 与 poppler（扫描件 OCR）
+- generate-prd-guide：Python 3（脚本纯 stdlib，无 pip 依赖）；跑测试需 pytest；`.docx` 输入依赖 doc-to-markdown 插件
 - 以上依赖均按需安装；插件本身只读写本地文件，不上传文档内容
+
+## 贡献：新增 / 修改 / 删除 skill
+
+改动任何插件目录前请先读
+[docs/adding-a-skill.md](docs/adding-a-skill.md)，并保证 `bash scripts/skill-lint.sh` 通过——
+该脚本会把"注册面是否同步、骨架是否齐全、缓存与绝对路径是否入库、版本号是否一致"变成机器判定，
+不靠人记住清单。CI 在 `repo-hygiene.yml` 里对全仓库执行它。

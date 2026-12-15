@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+# 提交前闸门：git config core.hooksPath scripts/hooks 后生效
+set -euo pipefail
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+cd "$ROOT"
+
+if ! bash scripts/skill-lint.sh; then
+  echo "" >&2
+  echo "pre-commit 拒绝提交：skill 注册面不一致。" >&2
+  echo "流程见 docs/adding-a-skill.md；确需绕过用 git commit --no-verify（评审会盯）。" >&2
+  exit 1
+fi

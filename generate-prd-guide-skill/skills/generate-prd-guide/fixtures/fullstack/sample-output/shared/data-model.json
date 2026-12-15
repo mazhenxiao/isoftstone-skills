@@ -1,0 +1,67 @@
+{
+  "schemaVersion": "1.0",
+  "tables": [
+    {
+      "tableName": "smart_park_device",
+      "ownerModule": "device",
+      "reuse": "new",
+      "columns": [
+        {
+          "name": "device_no",
+          "type": "varchar(64)",
+          "nullable": false,
+          "comment": "设备编号"
+        },
+        {
+          "name": "device_name",
+          "type": "varchar(100)",
+          "nullable": false,
+          "comment": "设备名称"
+        },
+        {
+          "name": "status",
+          "type": "varchar(16)",
+          "nullable": true,
+          "comment": "状态（字典 device_status：online 在线 / offline 离线）"
+        },
+        {
+          "name": "del_flag",
+          "type": "char(1)",
+          "nullable": false,
+          "comment": "删除标志（0 正常 2 删除）"
+        }
+      ],
+      "indexes": []
+    }
+  ],
+  "dictionaries": [
+    {
+      "dictCode": "device_status",
+      "dictName": "设备状态",
+      "ownerModule": "device",
+      "items": [
+        {
+          "label": "在线",
+          "value": "online",
+          "sort": 1
+        },
+        {
+          "label": "离线",
+          "value": "offline",
+          "sort": 2
+        }
+      ]
+    }
+  ],
+  "permissions": [],
+  "mirrors": [],
+  "gaps": [
+    {
+      "type": "schema-unresolved",
+      "detail": "PRD 3 只写「设备编号的生成规则（手动录入还是自动发号）PRD 未明确」，未给唯一性约束，无法判定 `device_no` 是否建唯一索引，样例未建",
+      "moduleId": "device",
+      "source": "prd:3",
+      "tableName": "smart_park_device"
+    }
+  ]
+}

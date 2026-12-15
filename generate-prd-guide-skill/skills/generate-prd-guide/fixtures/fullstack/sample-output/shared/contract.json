@@ -1,0 +1,115 @@
+{
+  "schemaVersion": "1.0",
+  "projectName": "智慧园区",
+  "source": {
+    "type": "markdown",
+    "ref": "fixtures/fullstack/mini-project/api.md",
+    "resolvedAt": "2026-12-11T00:00:00Z"
+  },
+  "shared": {
+    "basePath": "",
+    "auth": {
+      "login": true,
+      "perms": null
+    },
+    "pagination": {
+      "pageParam": "pageNum",
+      "sizeParam": "pageSize",
+      "defaultSize": 10
+    },
+    "errors": []
+  },
+  "modules": {
+    "device": {
+      "endpoints": [
+        {
+          "operationId": "devicePage",
+          "method": "GET",
+          "path": "/system/device/page",
+          "summary": "分页查询设备",
+          "auth": {
+            "login": true,
+            "perms": null,
+            "suggested": false,
+            "exception": "sys_menu 无 system:device:*，沿用 DeviceController 的 @RequiresLogin 裁定"
+          },
+          "request": {
+            "query": [
+              "DeviceQueryDTO"
+            ],
+            "body": null
+          },
+          "response": {
+            "wrapper": "PageResult<DeviceVO>",
+            "fields": [
+              "DeviceVO"
+            ]
+          },
+          "errors": [],
+          "pagination": {
+            "pageParam": "pageNum",
+            "sizeParam": "pageSize",
+            "defaultSize": 10
+          },
+          "idempotency": "none",
+          "confidence": "high",
+          "derivedFrom": [
+            "apiDoc"
+          ]
+        }
+      ],
+      "schemas": {
+        "DeviceQueryDTO": {
+          "fields": [
+            {
+              "name": "deviceName",
+              "type": "string",
+              "required": false,
+              "source": "apiDoc"
+            }
+          ]
+        },
+        "DeviceVO": {
+          "fields": [
+            {
+              "name": "deviceNo",
+              "type": "string",
+              "required": true,
+              "source": "apiDoc"
+            },
+            {
+              "name": "deviceName",
+              "type": "string",
+              "required": true,
+              "source": "apiDoc"
+            },
+            {
+              "name": "status",
+              "type": "string",
+              "required": false,
+              "source": "apiDoc"
+            }
+          ]
+        }
+      },
+      "enums": {
+        "device_status": {
+          "source": "dict",
+          "dictCode": "device_status",
+          "values": [
+            {
+              "value": "online",
+              "label": "在线"
+            },
+            {
+              "value": "offline",
+              "label": "离线"
+            }
+          ]
+        }
+      }
+    }
+  },
+  "unassigned": [],
+  "gaps": []
+}

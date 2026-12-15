@@ -1,0 +1,116 @@
+{
+  "schemaVersion": "1.0",
+  "moduleName": "设备管理",
+  "version": "v1.0",
+  "generatedAt": "2026-12-11T00:00:00Z",
+  "source": {
+    "prdPath": "fixtures/fullstack/mini-project/prd.md",
+    "designPath": "fixtures/fullstack/mini-project/design.yaml",
+    "apiDocPath": "fixtures/fullstack/mini-project/api.md"
+  },
+  "pages": [
+    {
+      "pageId": "device-list",
+      "pageName": "设备列表页",
+      "route": "/system/device",
+      "pageType": "list",
+      "modules": [
+        {
+          "moduleId": "device",
+          "moduleName": "搜索区",
+          "moduleType": "search",
+          "fields": [
+            {
+              "label": "设备名称",
+              "apiFieldName": "deviceName",
+              "component": "Input",
+              "required": false,
+              "readonly": false,
+              "type": "string",
+              "dictCode": null,
+              "prdSection": "2.1.1"
+            }
+          ],
+          "buttons": [
+            {
+              "name": "查询",
+              "action": "query"
+            }
+          ]
+        },
+        {
+          "moduleId": "device",
+          "moduleName": "数据表格",
+          "moduleType": "table",
+          "fields": [
+            {
+              "label": "设备编号",
+              "apiFieldName": "deviceNo",
+              "component": "TableColumn",
+              "required": false,
+              "readonly": true,
+              "type": "string",
+              "dictCode": null,
+              "prdSection": "2.1.2"
+            },
+            {
+              "label": "设备名称",
+              "apiFieldName": "deviceName",
+              "component": "TableColumn",
+              "required": false,
+              "readonly": true,
+              "type": "string",
+              "dictCode": null,
+              "prdSection": "2.1.2"
+            },
+            {
+              "label": "状态",
+              "apiFieldName": "status",
+              "component": "TableColumn",
+              "required": false,
+              "readonly": true,
+              "type": "string",
+              "dictCode": "device_status",
+              "prdSection": "2.1.2"
+            }
+          ],
+          "buttons": [
+            {
+              "name": "新增",
+              "action": "create"
+            },
+            {
+              "name": "导出",
+              "action": "export"
+            }
+          ]
+        }
+      ]
+    }
+  ],
+  "dictionaries": [
+    {
+      "dictCode": "device_status",
+      "dictName": "设备状态",
+      "items": [
+        {
+          "label": "在线",
+          "value": "online"
+        },
+        {
+          "label": "离线",
+          "value": "offline"
+        }
+      ]
+    }
+  ],
+  "endpoints": [
+    {
+      "operationId": "devicePage",
+      "method": "GET",
+      "path": "/system/device/page",
+      "summary": "分页查询设备"
+    }
+  ],
+  "gaps": []
+}

@@ -8,8 +8,19 @@
 # 依赖目录（出现即说明有人在仓库里装了东西）
 node_modules/
 
-# Python 缓存与本地虚拟环境（doc-to-markdown 的脚本与测试会生成）
+# Python 缓存与本地虚拟环境（doc-to-markdown、generate-prd-guide 的脚本与测试会生成）
 __pycache__/
 *.py[cod]
 .venv/
+.pytest_cache/
+
+# 个人运行态配置：黑板绝对路径 + 本平台身份，由 /share-task:start 在每台机器上生成。
+# 曾经入库过一次，导致别人装完插件默认黑板指向作者的目录
+share-task-skill/skills/start/config.json
+
+# 测试临时目录与技能运行产物（generate-prd-guide 的 temp/ 与夹具示例里的 out/）。
+# 这些是跑出来的，一旦入库就变成"看起来像基线快照"的假证据
 doc-to-markdown-skill/test/.tmp/
+*-skill/test/.tmp/
+*-skill/**/temp/
+*-skill/**/out/

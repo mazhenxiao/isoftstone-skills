@@ -1,0 +1,16 @@
+{
+  "readiness": "draft",
+  "counts": {
+    "P0": 0,
+    "P1": 1,
+    "P2": 0
+  },
+  "findings": [
+    {
+      "rule": "R09",
+      "level": "P1",
+      "message": "字段「状态」缺少 PRD 链接",
+      "evidence": "reconciler-report.warnings[0]@page-device-list.md#M2"
+    }
+  ]
+}
