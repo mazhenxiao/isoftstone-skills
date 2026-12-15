@@ -46,21 +46,24 @@ def is_separator_row(line: str) -> bool:
     return bool(cells) and all(_SEP_CELL_RE.fullmatch(cell) for cell in cells)
 
 
-def is_single_cjk(text: str) -> bool:
-    """单个汉字（码位段与 convert._is_cjk 一致）。
-
-    ASCII 数字/字母刻意**不算**：「序号 1/2/3」这类列是真表格的常见形态，而设计稿里的数字网格
-    由填充率与空列拦下（实测设计稿 79 个表块全靠这两条），不必再放宽这一判据去误伤英文表格。
-    """
-    if len(text) != 1:
-        return False
-    o = ord(text)
+def is_cjk_char(ch: str) -> bool:
+    """汉字码位段。convert.analyze 的中文覆盖统计与下面的"单字列"判据共用同一份口径。"""
+    o = ord(ch)
     return (
         0x3400 <= o <= 0x4DBF
         or 0x4E00 <= o <= 0x9FFF
         or 0xF900 <= o <= 0xFAFF
         or 0x20000 <= o <= 0x2FA1F
     )
+
+
+def is_single_cjk(text: str) -> bool:
+    """单个汉字。
+
+    ASCII 数字/字母刻意**不算**：「序号 1/2/3」这类列是真表格的常见形态，而设计稿里的数字网格
+    由填充率与空列拦下（实测设计稿 79 个表块全靠这两条），不必再放宽这一判据去误伤英文表格。
+    """
+    return len(text) == 1 and is_cjk_char(text)
 
 
 def code_flags(lines: list[str]) -> tuple[list[bool], bool]:
@@ -82,6 +85,8 @@ def code_flags(lines: list[str]) -> tuple[list[bool], bool]:
                 fence_char = None
                 at_block_start = True
             continue
+        # 缩进按绝对值算：GFM 里列表项内缩进 4 空格的表格是内容不是代码，这里会保守判成代码而放过。
+        # 方向是安全的（宁可少改写），markitdown 的 PDF 输出也不产列表套表格；真要收就按列表深度减基线。
         indented = bool(_INDENT_RE.match(line))
         if in_indented:
             if not body or indented:      # 块内空行也可能是代码块的一部分，先按代码留着

@@ -227,6 +227,38 @@ def make_cjk_pdf(path: Path) -> bool:
     return True
 
 
+def make_grid_pdf(path: Path) -> bool:
+    """两页矢量表格 PDF：第 1 页是真表格（门槛放行），第 2 页是把「状态数量」切成单字的假网格（门槛降级）。
+
+    markitdown 走 pdfplumber 时看的是线框，不看内容语义，所以画线 + 单字单元就能稳定复现
+    "设计稿里的假表格"。两页分开画：同一页上两张网格会被合并成一张宽表，判据就被稀释了。
+    """
+    if pymupdf is None:
+        return _skip_without_pymupdf()
+    doc = pymupdf.open()
+
+    def grid(page, xs, ys, cells):
+        for y in ys:
+            page.draw_line((xs[0], y), (xs[-1], y), width=0.7)
+        for x in xs:
+            page.draw_line((x, ys[0]), (x, ys[-1]), width=0.7)
+        for row_index, row in enumerate(cells):
+            for col_index, cell in enumerate(row):
+                if cell:
+                    page.insert_text((xs[col_index] + 8, ys[row_index] + 26), cell,
+                                     fontname="china-s", fontsize=12)
+
+    page = doc.new_page(width=600, height=300)
+    grid(page, [60, 200, 340, 480], [40, 80, 120, 160],
+         [["状态", "数量", "占比"], ["已发布", "12", "40%"], ["草稿", "3", "10%"]])
+    page = doc.new_page(width=600, height=300)
+    grid(page, [60, 140, 220, 300, 380], [40, 80, 120, 160],
+         [["状", "态", "数", "量"], ["已", "发", "布", "12"], ["草", "稿", "3", "10"]])
+    doc.save(str(path))
+    doc.close()
+    return True
+
+
 def make_scan_pdf(path: Path) -> bool:
     """一页位图、零文本层的 PDF（真实扫描件形态）：pymupdf 打得开，但文本层为空。"""
     if pymupdf is None:

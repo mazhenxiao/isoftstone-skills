@@ -124,14 +124,8 @@ def _soffice() -> str | None:
 
 # ---------------------------------------------------------------- 通用工具
 
-def _is_cjk(ch: str) -> bool:
-    o = ord(ch)
-    return (
-        0x3400 <= o <= 0x4DBF
-        or 0x4E00 <= o <= 0x9FFF
-        or 0xF900 <= o <= 0xFAFF
-        or 0x20000 <= o <= 0x2FA1F
-    )
+# 汉字码位段在 md_post：表格"单字列"判据与这里的中文覆盖统计必须同口径。
+_is_cjk = md_post.is_cjk_char
 
 
 def _natural_key(text: str):
@@ -700,7 +694,7 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto")
             report["checks"]["pdf_tables_dropped"] = -1 if gate_warning else dropped
             if gate_warning:
                 report["warnings"].append(gate_warning)
-            elif dropped:
+            if dropped:
                 report["warnings"].append(
                     f"{dropped} 个表格未通过质量门槛（多为版面网格线被误判成表格线），已降级为普通文本，内容未删减。"
                 )

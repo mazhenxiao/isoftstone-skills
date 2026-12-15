@@ -544,6 +544,8 @@ class PdfModeRoutingTest(unittest.TestCase):
         make_fixtures.make_scan_pdf(cls.scan_pdf)
         cls.visual_pdf = cls.tmp / "visual.pdf"
         make_fixtures.make_visual_pdf(cls.visual_pdf)
+        cls.grid_pdf = cls.tmp / "grid.pdf"
+        make_fixtures.make_grid_pdf(cls.grid_pdf)
 
     @classmethod
     def tearDownClass(cls):
@@ -703,6 +705,8 @@ class ProfileCostTest(unittest.TestCase):
         make_fixtures.make_scan_pdf(cls.scan_pdf)
         cls.visual_pdf = cls.tmp / "visual.pdf"
         make_fixtures.make_visual_pdf(cls.visual_pdf)
+        cls.grid_pdf = cls.tmp / "grid.pdf"
+        make_fixtures.make_grid_pdf(cls.grid_pdf)
 
     @classmethod
     def tearDownClass(cls):
@@ -986,20 +990,22 @@ class GateWiringTest(unittest.TestCase):
         make_fixtures.make_cjk_pdf(cls.cjk_pdf)
         cls.visual_pdf = cls.tmp / "visual.pdf"
         make_fixtures.make_visual_pdf(cls.visual_pdf)
+        cls.grid_pdf = cls.tmp / "grid.pdf"
+        make_fixtures.make_grid_pdf(cls.grid_pdf)
 
     @classmethod
     def tearDownClass(cls):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     @contextlib.contextmanager
-    def stub_gate(self, dropped: int = 0, replacement: str | None = None):
-        """记录 convert_pdf 有没有把 markitdown 的 md 交给门槛，并回填固定的降级数。"""
+    def stub_gate(self, dropped: int = 0, replacement: str | None = None, warning: str | None = None):
+        """记录 convert_pdf 有没有把 markitdown 的 md 交给门槛，并回填固定的降级数/警告。"""
         calls = []
         real = md_post.gate_tables
 
         def stub(md):
             calls.append(md)
-            return (md if replacement is None else replacement), dropped, None
+            return (md if replacement is None else replacement), dropped, warning
 
         md_post.gate_tables = stub
         try:
@@ -1039,17 +1045,36 @@ class GateWiringTest(unittest.TestCase):
         self.assertEqual(calls, [])                     # 表格随整页图交付，没有要降级成文本的对象
         self.assertEqual(report["checks"]["pdf_tables_dropped"], -1)  # 未过门槛 ≠ 全合格
 
-    def test_real_gate_on_real_fixture_keeps_every_character(self):
-        # R26：一次真夹具。同一份 PDF 过两遍——桩住的门槛给出原文，真实门槛给出改写文，
-        # 两者比对才证明"降级只吃表格语法"在 markitdown 的真实输出上成立。
+    def test_unclosed_fence_reports_minus_one_and_warns(self):
+        # 门禁① Important 1：`-1` + 警告是 convert_pdf 写进报告的，不是 md_post 的返回值。
+        # 不桩住这一半，把 `-1 if gate_warning else dropped` 退回 `= dropped` 全套单测照样绿。
+        with self.stub_gate(dropped=1, warning=md_post.WARNING_UNCLOSED_FENCE):
+            report = convert.new_report(kind="pdf")
+            convert.convert_pdf(self.cjk_pdf, "off", report, "text")
+        self.assertEqual(report["checks"]["pdf_tables_dropped"], -1)
+        self.assertTrue(warnings_with(report, "未闭合"), report["warnings"])
+        # 计数警告不能被围栏警告"顺带"满足：那条文案里也有"表格"两个字，所以按独有片段断言。
+        self.assertTrue(warnings_with(report, "已降级为普通文本"), report["warnings"])
+
+    def test_real_gate_on_real_fixture_degrades_and_keeps_characters(self):
+        # R26：一次真夹具。grid.pdf 第 1 页是填得满的真表格、第 2 页是把「状态数量」切成
+        # 单字的假网格（画线生成，markitdown 只看线框不看语义），门槛必须只降第 2 页那张。
+        # 原来自检用 cjk.pdf：那份输出一个竖线都没有，比对的是自己等于自己 —— 空断言。
         real = md_post.gate_tables
         md_post.gate_tables = lambda md: (md, 0, None)
         try:
-            raw, _ = convert.convert_pdf(self.cjk_pdf, "off", convert.new_report(kind="pdf"), "text")
+            raw, _ = convert.convert_pdf(self.grid_pdf, "off", convert.new_report(kind="pdf"), "text")
         finally:
             md_post.gate_tables = real
-        gated, _ = convert.convert_pdf(self.cjk_pdf, "off", convert.new_report(kind="pdf"), "text")
-        self.assertEqual(characters_lost(raw, gated), {})
+        report = convert.new_report(kind="pdf")
+        gated, _ = convert.convert_pdf(self.grid_pdf, "off", report, "text")
+        self.assertNotEqual(gated, raw)                              # 门槛真的动过手
+        self.assertEqual(report["checks"]["pdf_tables_dropped"], 1)  # 只降那张假的
+        self.assertEqual(characters_lost(raw, gated), {})            # 只吃表格语法，不吃字
+        self.assertEqual(characters_lost(raw, gated), {})            # 只吃表格语法，不吃字
+        kept = raw.split("\n\n")[0]                                   # 第 1 页那张真表格
+        self.assertTrue(gated.startswith(kept), gated)                # 一字未改（含 markitdown 的填充空格）
+        self.assertEqual(glyph_counts(gated)["|"], glyph_counts(kept)["|"])  # 少掉的竖线全来自降级那张
 
     def test_real_text_pdf_reports_an_int(self):
         # 不桩：真实走一遍，checks 里必须有这个整数键（Task 5 的 verify.py 要读它）。

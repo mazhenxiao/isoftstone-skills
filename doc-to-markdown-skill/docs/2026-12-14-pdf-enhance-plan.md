@@ -220,7 +220,7 @@ Expected: 6 条全绿；`--pdf-mode text` 对设计稿输出与今天一致；`-
 - Test: `test/test_pdf_layer.py`（纯函数字符串输入，不需要 PDF）
 
 **Interfaces:**
-- Produces: `pdf_layer.gate_tables(md: str) -> tuple[str, int]`（返回改写后的 md 与被降级表格数）；`report["checks"]["pdf_tables_dropped"]: int`
+- Produces: `md_post.gate_tables(md: str) -> tuple[str, int, str | None]`（改写后的 md、降级数、未闭合围栏警告；修复轮按 R23/R25 从 `pdf_layer` 迁到 `md_post` 并加第三项）；`report["checks"]["pdf_tables_dropped"]: int`，未校验（visual 分支或未闭合围栏）记 `-1`
 
 - [x] **Step 1: 写门槛用例**
 
@@ -390,13 +390,13 @@ python3 -c "import sys; sys.path.insert(0,'doc-to-markdown-skill/skills/doc-to-m
 
 ### T3 修复轮（进行中，fix base `e0602da`）
 
-- [ ] 新建 `scripts/md_post.py`：表格原语与 `gate_tables` 迁入，`pdf_layer.py` 回归「只碰 PyMuPDF」（R23）
-- [ ] `convert.py` 的 `_is_table_line`/`_table_cells`/`_is_separator` 改为从 `md_post` 导入；`complex.docx`/`demo.xlsx` 输出逐字节不变
-- [ ] 围栏守卫认 ``` 与 `~~~`（同字符、长度 ≥ 开栏）及 4 空格/Tab 缩进代码块（R25）
-- [ ] 围栏未闭合时出警告，`pdf_tables_dropped` 写 `-1` 而非静默 `0`（R25/R26）
-- [ ] 填充率分母改 `width × 数据行数`（R25）
-- [ ] 断言助手放行 `:` 并补对齐行用例；`assert_characters_kept` 扩到全部降级用例 + 一次真夹具（R26）
-- [ ] 视觉模式下 `pdf_tables_dropped = -1`
+- [x] 新建 `scripts/md_post.py`：表格原语与 `gate_tables` 迁入，`pdf_layer.py` 回归「只碰 PyMuPDF」（R23）
+- [x] `convert.py` 的 `_is_table_line`/`_table_cells`/`_is_separator` 改为从 `md_post` 导入；`complex.docx`/`demo.xlsx` 输出逐字节不变
+- [x] 围栏守卫认 ``` 与 `~~~`（同字符、长度 ≥ 开栏）及 4 空格/Tab 缩进代码块（R25）
+- [x] 围栏未闭合时出警告，`pdf_tables_dropped` 写 `-1` 而非静默 `0`（R25/R26）
+- [x] 填充率分母改 `width × 数据行数`（R25）
+- [x] 断言助手放行 `:` 并补对齐行用例；`assert_characters_kept` 扩到全部降级用例 + 一次真夹具（R26）
+- [x] 视觉模式下 `pdf_tables_dropped = -1`
 - [ ] 门禁①：scoped re-review（`review-package e0602da..HEAD`）
 
 ### Task 4 视觉模式
