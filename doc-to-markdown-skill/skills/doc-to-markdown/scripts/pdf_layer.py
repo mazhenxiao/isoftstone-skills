@@ -31,6 +31,10 @@ VISUAL_DRAWINGS_MIN = 20
 VISUAL_IMAGES_MIN = 1
 # 逃生阀：正文够多时不再叠整页图（基线设计稿 243、手册 86，报告类通常 >1000）。
 VISUAL_CHARS_MAX = 600
+# 整页图页数上限（终评 I-4）：visual 把每页 PNG 全读进内存再拼一个字符串，500 页扫描件会先吃掉
+# 数百 MB 才走到 4MB 的体积告警。本机基线设计稿 17 页、手册 33 页都在上限内；40 页把最坏内存
+# 压在几十 MB 量级。超限的页**照常输出字号分层文本**，只是不渲染整页图，并留痕说明原因。
+VISUAL_MAX_PAGES = 40
 
 WARNING_NO_PYMUPDF = "未安装 PyMuPDF：PDF 中文覆盖校验与视觉模式已跳过，当前仅 markitdown 文本。"
 WARNING_CANNOT_OPEN = "PyMuPDF 打不开这份 PDF（可能已损坏或使用了不支持的编码）：中文覆盖校验未执行。"
@@ -260,11 +264,16 @@ def _page_lines(doc, index: int) -> list[tuple[float, str]]:
     return [(size, text) for _, text, size in lines]
 
 
-def visual_md(doc) -> str:
+def visual_md(doc, images: bool = True) -> str:
     """视觉主导 PDF 的 Markdown：每页 = 分层正文 + 该页整页 PNG，页序稳定。
 
     正文来自文本层 span（带字号），所以输出里不会有 pdfplumber 推断出的表格残留：
     设计稿那些"把状态数量切成单字"的假网格，在视觉模式下本来就该由整页图承载。
+
+    `images=False`（`--no-images` / `--simple`）时**一张整页图都不渲染**：只交字号分层文本。
+    这是 PDF 通道真实的体积出路（终评 I-1：修复前该开关对 PDF 完全无效）。
+    超过 `VISUAL_MAX_PAGES` 的页只留文本 + 一行说明（终评 I-4），位置与"渲染失败"区分开，
+    免得读者以为那页本来有图只是坏了。
     """
     if doc is None:
         return ""
@@ -286,11 +295,16 @@ def visual_md(doc) -> str:
                 + "\n\n".join(notes)
                 + "\n\n</details>"
             )
-        png = render_page_png(doc, index)
-        if png:
-            data = base64.b64encode(png).decode("ascii")
-            chunk.append(f"![第 {index + 1} 页 整页](data:image/png;base64,{data})")
-        else:
-            chunk.append(f"<!-- 第 {index + 1} 页 整页渲染失败，仅保留文本层 -->")
+        if images and index >= VISUAL_MAX_PAGES:
+            chunk.append(
+                f"<!-- 第 {index + 1} 页：超出整页图上限（{VISUAL_MAX_PAGES} 页），仅保留文本层 -->"
+            )
+        elif images:
+            png = render_page_png(doc, index)
+            if png:
+                data = base64.b64encode(png).decode("ascii")
+                chunk.append(f"![第 {index + 1} 页 整页](data:image/png;base64,{data})")
+            else:
+                chunk.append(f"<!-- 第 {index + 1} 页 整页渲染失败，仅保留文本层 -->")
         parts.append("\n\n".join(chunk))
     return "\n\n".join(parts) + "\n"

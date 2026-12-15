@@ -84,12 +84,12 @@ python3 "$SKILL_DIR/scripts/convert.py" "/path/设计稿.pdf" --assets-dir asset
 | docx | mammoth 转正文与表格；图片内联 base64；补 `页眉`、`页脚`、`脚注`、`尾注`、`批注`、`文本框` 章节（与正文重复的不再加）；空表头提升首个非空行 |
 | pptx | MarkItDown 原生（标题/正文/表格/图表）；演讲者备注；图片内联 base64 |
 | xlsx | openpyxl 逐表渲染；合并单元格按锚点值展开；`\|` 转义、换行转 `<br>`；无缓存值的公式保留为 `` `=...` ``；批注与嵌入图片附在表后 |
-| pdf | MarkItDown（pdfplumber）取正文与表格，PyMuPDF 读文本层做中文覆盖校验；`auto` 按版面画像分两态：`text` 假表格过质量门槛降级为文本、`visual`（`drawings≥20` 或 `images≥1` 且 `chars<600`）按字号分层重建 + 每页整页 PNG；文本极少时提示扫描件，可 `--ocr` |
+| pdf | MarkItDown（pdfplumber）取正文与表格，PyMuPDF 读文本层做中文覆盖校验；`auto` 按版面画像分两态：`text` 假表格过质量门槛降级为文本、`visual`（`drawings≥20` 或 `images≥1` 且 `chars<600`）按字号分层重建 + 每页整页 PNG（前 40 页）；文本极少时按页数缩放判为扫描件，可 `--ocr`（单次最多 120 页 / 600 秒） |
 | doc/xls/ppt | 先用 LibreOffice 转 OOXML，再走对应增强管线 |
 | 图片 | 内联 base64；装了 tesseract 时附加 OCR 文本 |
 | 其他 | MarkItDown 原生（html/csv/json/ipynb/epub/msg/zip 等） |
 
-“图片内联 base64”意味着输出是一个自包含的 `.md`，不依赖外部 assets 目录；代价是文件体积变大。超大文档可加 `--no-images` 丢弃图片，或 `--assets-dir assets` 把图片落盘、md 改引相对路径（显式 opt-in，输出不再是单文件）。
+“图片内联 base64”意味着输出是一个自包含的 `.md`，不依赖外部 assets 目录；代价是文件体积变大。超大文档可加 `--no-images` 丢弃图片（**PDF 同样生效**：文本层带出的图会被剥掉，视觉主导也不再渲染整页图，只留字号分层文本），或 `--assets-dir assets` 把图片落盘、md 改引相对路径（显式 opt-in，输出不再是单文件）。
 
 ## 无乱码契约
 
@@ -102,7 +102,8 @@ python3 "$SKILL_DIR/scripts/convert.py" "/path/设计稿.pdf" --assets-dir asset
 | `checks.cjk_missing_count` | `0`（源文档中文字符集全部出现在输出中） |
 | `warnings` | 不含“输出为空”“转换失败” |
 
-PDF 通道追加的校验字段（`-1` = 没测，区别于 `0` = 测了且合格）：
+PDF 通道追加的校验字段（`-1` = 没测，区别于 `0` = 测了且合格）。**这些字段只出现在 PDF 转换的报告里**：
+其他通道的报告里一个都没有，不会以 `0` 或 `-1` 的形式占位：
 
 | 字段 | 合格标准 |
 |---|---|
@@ -114,7 +115,9 @@ PDF 通道追加的校验字段（`-1` = 没测，区别于 `0` = 测了且合�
 | `checks.pdf_spaced_cjk` | 合并掉的中文内部空格处数（修掉的个数，不是阈值告警） |
 | `checks.cjk_missing_soft` / `checks.replacement_soft` | 视觉模式下 `true`：文本层缺陷已由整页图承载，降为警告 |
 
-加 `--strict` 时，任何一项不合格返回退出码 `3`，适合批处理/CI。
+加 `--strict` 时，只有 `chars` 为 0（空输出）、`replacement_chars`、`mojibake_hints`、`cjk_missing_count`
+四项不合格返回退出码 `3`，适合批处理/CI；其余字段（含 `pdf_radical_chars`、`pdf_tables_dropped`、未闭合围栏
+提示、体积告警）只出警告、不阻断。视觉模式还会把缺字与 U+FFFD 降为警告（`cjk_missing_soft`/`replacement_soft`）。
 
 > 1.1.0 口径变更：修复前 `checks.cjk_source_chars` 对 PDF 恒为 0（校验没有比对依据，任何 PDF 都不可能因丢字
 > 返回 3），现在它是真实的汉字种类数——**确实丢字的文档从此返回 3**。这是把假通过变成真失败，不是回归。
@@ -124,8 +127,9 @@ PDF 通道追加的校验字段（`-1` = 没测，区别于 `0` = 测了且合�
 
 | 字段 | 含义 |
 |---|---|
-| `chars` | Markdown 字符数 |
-| `images` | 内联图片数 |
+| `chars` | 交付那份 `.md` 的字符数（用了 `--assets-dir` 时按落盘改写后的文件算） |
+| `images` | 本次**见过**的内联图片总数；`--assets-dir` 落盘后仍按“见过”算，与 md 里的链接数一致 |
+| `base64_chars` | 仍留在 md 里的内联 base64 字符数（用于估算体积）；`--assets-dir` 之后按交付文件重算，体积告警也随之撤销或改写 |
 | `table_lines` | Markdown 表格行数（含表头行与 `\| --- \|` 分隔行，不是业务数据行数） |
 | `sections` | 额外追加的章节名（页眉/页脚/脚注/批注/文本框等） |
 | `warnings` | 转换过程中的提示 |
@@ -143,11 +147,11 @@ PDF 通道追加的校验字段（`-1` = 没测，区别于 `0` = 测了且合�
 - 31/31 张表列数一致，210 行 Markdown 表格
 - 正文段落、表格单元格段落、媒体文件数量与源文档一致
 
-测试用例覆盖：复杂 docx（空表头/合并表头/图片/页眉/页脚/脚注/批注/文本框）、pptx（备注/图片/表格）、xlsx（合并单元格/竖线/换行/公式/批注/图片）、文本 PDF、中文 PDF 夹具、视觉主导 PDF（整页图 + `--assets-dir` 落盘），以及 `--simple` 模式。
+测试用例覆盖：复杂 docx（空表头/合并表头/图片/页眉/页脚/脚注/批注/文本框）、pptx（备注/图片/表格）、xlsx（合并单元格/竖线/换行/公式/批注/图片）、文本 PDF、中文 PDF 夹具、视觉主导 PDF（整页图 + `--assets-dir` 落盘 + 41 页的整页图上限）、`--no-images` / `--simple`（PDF 两条通道都不出图）、带打开口令的 PDF（归因 + JSON 报告）、OCR 的页数与时长两道闸，以及代码块内的示例表不被改写。
 
 ```bash
 bash test/run.sh
-# 127 个单测（1 个用例需本机设计稿样例，设 DOC2MD_SAMPLE_PDF 才跑）+ 8 条端到端用例
+# 155 个单测（1 个用例需本机设计稿样例，设 DOC2MD_SAMPLE_PDF 才跑）+ 9 条端到端用例
 ```
 
 真实样例回归（本机两份中文 PDF）：
@@ -162,11 +166,24 @@ bash test/run.sh
 - Markdown 表格无法表达合并单元格：docx 的跨行/跨列在正文表格中会退化为重复或空单元格，但文字不会丢；xlsx 已按锚点值展开。
 - docx 中的浮动图形、嵌入式 OLE（Excel 图表、Visio 等）只保留可提取文字，不渲染图形。
 - pptx 的 SmartArt 文字可能缺失（python-pptx 限制）；需要时先“另存为图片”或拆组。
-- 加密文档无法解析，需先解除密码。
+- 加密文档无法解析，需先解除密码（`qpdf --password=… --decrypt`）。这类 PDF 现在仍交付 JSON 报告：
+  `checks.pdf_text_source=unreadable` + 一句点名“打开密码”的警告，不再被上游异常抛成退出码 2，
+  也不会被误判为扫描件。
 - 扫描 PDF 的准确性取决于 tesseract 与语言包；OCR 结果会标注 `ocr: true`。
+- OCR 有成本闸：单次转换最多栅格化并识别**前 120 页**（`pdftoppm -l`），整段 OCR 另有 **600 秒**总预算；
+  任一超限都只做前面几页，`warnings` 里写明“只 OCR 了前 N 页”并建议分页处理或 `--ocr off`。
+- 视觉模式的整页图**只渲染前 40 页**（41 页起仍输出字号分层文本，md 内逐页留注释 + 一条总警告）：
+  整页 PNG 全部进内存再拼字符串，必须有上限；嫌大用 `--no-images` 或 `--pdf-mode text`。
+- `--pdf-mode visual` 在 OCR 已补齐文本层时会被拒并退回 `text`（这是设计：整页图会盖掉更准确的 OCR 文本），
+  要强制整页图请配 `--ocr off`。
 - 设计稿导出型 PDF 的表格线是矢量版面网格，结构不可自动还原：文本模式降级为文本并留 `> ⚠` 标记，视觉模式改由整页图承载。
 - 部分设计稿 PDF 文本层混用部首区码位，能 NFKC 归一的已归一，残留数记在 `checks.pdf_radical_chars` 并出警告。
 - markitdown 的 pdfplumber 路径对某些字体每页刷 `Could not get FontBBox` 到 stderr（本机样本 782 行），属上游行为，不影响 `--strict`。
+- 测试口径的两处坦白：① 扫描件夹具是用 `make_pdf(blank, text="")` 造的“没有文字的页”，**不是真无文本层**
+  （PDF 里仍有隐藏文字），所以“文本极少 → 触发 OCR”这条判据目前只在桩（stub）下被证明，缺一份真扫描件夹具；
+  ② `test_pdf_layer.py` 里 `pdf_tables_dropped == 1` 的真夹具用例依赖 markitdown/pdfplumber 的分块排版，
+  上游 0.1.x 排版一变这条测试就会红——**这是预期信号**（提示该重跑回归、必要时锁 `test/requirements.lock`），
+  不是转换坏了。
 
 更细的格式行为、排障顺序与验收命令见
 [skills/doc-to-markdown/references/format-notes.md](skills/doc-to-markdown/references/format-notes.md)。

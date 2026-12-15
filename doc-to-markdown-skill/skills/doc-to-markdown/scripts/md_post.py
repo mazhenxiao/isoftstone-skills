@@ -149,6 +149,20 @@ def degrade_block(block: list[list[str]]) -> list[str]:
     return [" ".join(cell for cell in row if cell) for row in block if any(row)]
 
 
+def _starts_table(lines: list[str], index: int) -> bool:
+    """`index` 处是**另一张**表格的起点：表头行下面紧跟着分隔行。
+
+    GFM 里分隔行只属于它上面那一行。所以扫描数据行时一旦看到「表格行 + 分隔行」这对组合，
+    当前表块就必须在这里切断 —— 否则两张之间缺空行时，第二张的表头会被并进第一张的块里，
+    而它的分隔行因为「上一行不是表头」根本配不上对，整块逃过门槛（终评 M6，fail-open）。
+    """
+    return (
+        is_table_line(lines[index])
+        and index + 1 < len(lines)
+        and is_separator_row(lines[index + 1])
+    )
+
+
 def gate_tables(md: str) -> tuple[str, int, str | None]:
     """PDF Markdown 里的表格逐个过质量门槛，未通过的降级为文本。
 
@@ -158,6 +172,9 @@ def gate_tables(md: str) -> tuple[str, int, str | None]:
 
     只删表格语法（竖线、分隔行），不删任何一个内容字符；降级位置留一行标记，让读者知道这段
     原本是表格线推断失败的产物。代码围栏与缩进代码里的竖线是原文内容，原样不动。
+
+    表块边界：从表头行起，吃到「不是代码、不是分隔行、且不构成另一张表的 表头+分隔行」的表格行为止。
+    两张表之间没有空行（markitdown 排版紧凑时的常态）也要各自过门槛，见 `_starts_table`。
     """
     lines = md.split("\n")
     code, unclosed = code_flags(lines)
@@ -182,7 +199,8 @@ def gate_tables(md: str) -> tuple[str, int, str | None]:
             continue
         end = index + 2
         while (end < len(lines) and not code[end]
-               and is_table_line(lines[end]) and not is_separator_row(lines[end])):
+               and is_table_line(lines[end]) and not is_separator_row(lines[end])
+               and not _starts_table(lines, end)):
             end += 1
         block = lines[index:end]
         rows = [table_cells(row) for row in block if not is_separator_row(row)]

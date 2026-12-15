@@ -61,7 +61,8 @@ python3 "$SKILL_DIR/scripts/convert.py" "/path/设计稿.pdf" --assets-dir asset
 - `checks.cjk_missing_count` 必须为 0：把源文档里的中文字符集合与输出对比，确认没有整段丢字
 - `warnings` 里不应有“输出为空”“转换失败”
 
-PDF 通道另有 8 个字段（值 `-1` 表示“没测”，区别于“测了且合格”的 `0`）：
+PDF 通道另有 8 个字段（值 `-1` 表示“没测”，区别于“测了且合格”的 `0`）。**这些 PDF 专有字段只在 PDF 转换的
+报告里出现**：docx/pptx/xlsx 等其他通道的报告里一个都不会有，不是“没测”也不会是 0：
 
 | 字段 | 含义 |
 |------|------|
@@ -74,7 +75,11 @@ PDF 通道另有 8 个字段（值 `-1` 表示“没测”，区别于“测了�
 | `checks.pdf_spaced_cjk` | 合并掉的中文内部空格处数（PDF 按字形定位插的空格，不是原文排版） |
 | `checks.cjk_missing_soft` / `checks.replacement_soft` | 视觉模式下为 `true`：丢字/U+FFFD 已由整页图承载，降为警告不阻断 |
 
-加 `--strict` 时，任何一项不合格都会返回退出码 3，适合批处理/自动化。出现问题时按顺序处理：
+加 `--strict` 时，只有这四项**不合格才**返回退出码 3：`chars` 为 0（空输出）、`checks.replacement_chars`、
+`checks.mojibake_hints`、`checks.cjk_missing_count`。其余字段（`pdf_radical_chars`、`pdf_tables_dropped`、
+`pdf_spaced_cjk`、未闭合围栏提示、体积告警）只出警告、不阻断——它们是“该看一眼”的质量信号，不是内容缺失的
+证据；视觉模式还会把 `cjk_missing_count`/`replacement_chars` 降为警告（见上表的
+`cjk_missing_soft`/`replacement_soft`）。出现问题时按顺序处理：
 
 > 口径变更（1.1.0）：修复前 `checks.cjk_source_chars` 对 PDF 恒为 0——中文覆盖校验没有比对依据，任何 PDF
 > 都不可能因丢字返回 3。现在它是真实的汉字种类数，**确实丢字的文档从此返回 3**：这是把“假通过”变成真失败，
@@ -91,11 +96,11 @@ PDF 通道另有 8 个字段（值 `-1` 表示“没测”，区别于“测了�
 |------|------|
 | `-o, --output` | 输出 `.md` 路径；默认与输入同目录 |
 | `--format` | 强制 `docx/pptx/xlsx/xls/doc/ppt/pdf/image/native`；默认按魔数+扩展名识别 |
-| `--no-images` | 不内联图片 |
+| `--no-images` | 不内联图片：PDF 文本层带出的图同样剥掉，视觉主导也不渲染整页图（只留字号分层文本） |
 | `--no-extras` | 不补页眉/页脚/脚注/批注/文本框 |
 | `--simple` | 等价于 `--no-images --no-extras` |
-| `--ocr auto\|off\|force` | PDF/图片 OCR 策略，默认 `auto` |
-| `--pdf-mode auto\|text\|visual` | PDF 版面策略，默认 `auto`（按页面画像判定）；`text` 只取文本层，`visual` 强制整页图 |
+| `--ocr auto\|off\|force` | PDF/图片 OCR 策略，默认 `auto`；单次最多 OCR 前 120 页、总时长预算 600 秒，截断会写明 |
+| `--pdf-mode auto\|text\|visual` | PDF 版面策略，默认 `auto`（按页面画像判定）；`text` 只取文本层，`visual` 整页图（OCR 已补齐文本层时仍会走文本，需另加 `--ocr off`；整页图最多前 40 页） |
 | `--assets-dir DIR` | 内联图片落到 DIR（相对输出 md 所在目录解析），md 改引相对路径；不要与 `--stdout` 同用 |
 | `--stdout` | Markdown 写到 stdout（不要与 `--json` 同用） |
 | `--json` / `--strict` / `--quiet` | 机器报告 / 校验失败返回非零 / 不打印摘要 |
@@ -105,16 +110,26 @@ PDF 通道另有 8 个字段（值 `-1` 表示“没测”，区别于“测了�
 - Markdown 表格无法表达合并单元格：docx 的跨行/跨列在正文表格中会退化为重复或空单元格，但文字不会丢；空表头会提升首个非空行以保留列名；xlsx 已按锚点值展开。
 - docx 中的浮动图形、嵌入式 OLE（Excel 图表、Visio 等）只保留可提取的文字，不渲染图形。
 - pptx 的 SmartArt 文字可能缺失（python-pptx 限制），如有需要建议先“另存为图片”或拆组。
-- 加密文档无法解析，需先解除密码。
+- 加密文档无法解析，需先解除密码（`qpdf --password=… --decrypt 输入.pdf 输出.pdf`）再转。这类文件现在仍会给出
+  JSON 报告：`checks.pdf_text_source=unreadable` + 一句“可能是打开密码”的警告，不会再被上游异常抛退出码 2；
+  也不会被误判成扫描件（不劝你去装 tesseract）。
 - 扫描 PDF 的准确性取决于 tesseract 与语言包；OCR 结果会标注 `ocr: true`。
 - 设计稿导出型 PDF 的表格线是矢量绘制的版面网格，结构不可自动还原：文本模式降级为文本并留 `> ⚠` 标记，
   视觉模式改由整页图承载（`table_lines` 为 0 是预期结果，不是丢内容）。正文充分的报告类 PDF 不会被判为
   视觉主导，需要整页图时显式 `--pdf-mode visual`。
 - 部分设计稿 PDF 的文本层混用部首区码位（U+2E80–U+2FDF），能归一的已归一，剩下的会记在
   `checks.pdf_radical_chars` 并出警告（本机设计稿样本残留 106 个），需要人工核对用字。
+- 视觉模式整页 PNG 按 1× 缩放渲染（17 页 ≈8MB base64），并且**只渲染前 40 页**：超出的页照常输出字号分层文本，
+  md 里逐页留一行注释说明，另给一条警告点名 `--pdf-mode text` / `--no-images` 两条出路；嫌大首选
+  `--assets-dir` 把整页图落盘（md 改引相对路径，输出不再是单文件）。
+- `--pdf-mode visual` 不是无条件的：OCR 已经补齐文本层、或 PyMuPDF 打不开这份 PDF 时会退回文本模式并出警告，
+  要强制整页图请配 `--ocr off`。
+- OCR 有成本：单次转换最多栅格化并识别前 **120 页**（`pdftoppm -l`），整段 OCR 另有 **600 秒**总预算，
+  任一超限都只处理前面几页并在 `warnings` 里点名剩余页数。几十页以上的扫描件建议分页处理后分别转换。
+- 表格门槛的判定依赖上游 markitdown/pdfplumber 的排版分块：真夹具用例里“这份 PDF 应降级 1 个假表格”这类断言
+  会随上游 0.1.x 的分块变动而变红，**属预期信号**（升级前重跑 `bash test/run.sh`），长期解是锁一份 `requirements.lock`。
 - markitdown 的 pdfplumber 路径对某些字体每页刷 `Could not get FontBBox from font descriptor...` 到 stderr
   （本机设计稿样本 782 行）：属上游行为，不影响 `--strict` 判定与 Markdown 内容。
-- 视觉模式整页 PNG 按 1× 缩放渲染（17 页 ≈8MB base64）；嫌大用 `--assets-dir` 落盘或 `--pdf-mode text` 只要文本。
 
 更细的格式行为、排障顺序与验收命令见 `references/format-notes.md`。
 

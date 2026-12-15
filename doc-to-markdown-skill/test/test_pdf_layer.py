@@ -50,9 +50,13 @@ def run_cli(pdf: Path, out_dir: Path, *extra: str) -> subprocess.CompletedProces
 
 @contextlib.contextmanager
 def fake_ocr(text: str):
-    """把 OCR 换成桩：本机 tesseract 缺 chi_sim 且没装 pdftoppm，优先级链只能这样断言（R8）。"""
+    """把 OCR 换成桩：本机 tesseract 缺 chi_sim 且没装 pdftoppm，优先级链只能这样断言（R8）。
+
+    位置参数跟着 `_ocr_pdf(path, langs, total_pages, report)` 走（I-5 加了页数与报告两个入参），
+    桩只关心返回文本。
+    """
     real_pdf, real_ready = convert._ocr_pdf, convert._ocr_ready
-    convert._ocr_pdf = lambda path, langs: text
+    convert._ocr_pdf = lambda path, langs, *args, **kwargs: text
     convert._ocr_ready = lambda langs: True
     try:
         yield
@@ -316,13 +320,32 @@ class CoverageSentinelTest(unittest.TestCase):
         self.assertEqual(report["checks"]["cjk_source_chars"], 0)
 
     def test_summary_prints_unverified_coverage(self):
+        # -1 = 没有可比对的文本层 → 摘要要说「不适用」，而不是伪装成跑过校验（终评 M3）。
         tmp = tempdir()
         self.addCleanup(shutil.rmtree, tmp, True)
         blank = tmp / "blank.pdf"
         make_fixtures.make_pdf(blank, text="")
         result = run_cli(blank, tmp)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("中文覆盖=未校验", result.stderr)  # 摘要行不加 >0 判断会打印 -1/-1
+        self.assertIn("中文覆盖=不适用", result.stderr)   # 摘要行不加判断会打印 -1/-1
+        self.assertNotIn("中文覆盖=未校验", result.stderr)
+
+    @unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：读不出文本层，0 与 -1 无从区分")
+    def test_summary_separates_no_cjk_from_no_baseline(self):
+        # 0 = 校验真跑了、源里本无中文（hello.pdf 全文是英文），与 -1 的「不适用」是两回事：
+        # 把两者都说成「未校验」，读者无法判断校验到底有没有执行（终评 M3）。
+        tmp = tempdir()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        plain = tmp / "plain.pdf"
+        make_fixtures.make_pdf(plain)                    # "Hello PDF report ..." 无中文
+        result = run_cli(plain, tmp)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("中文覆盖=源内无中文", result.stderr)
+        report = convert.new_report(kind="pdf")
+        md, source = convert.convert_pdf(plain, "off", report)
+        convert.analyze(md, source, report)
+        self.assertTrue(source)                                     # 文本层确实读到了东西
+        self.assertEqual(report["checks"]["cjk_source_chars"], 0)    # 数字口径同步：0 不是 -1
 
 
 # 判定表：pages / chars_median / drawings_median / images_median → 是否视觉主导。
@@ -660,7 +683,7 @@ class PdfModeRoutingTest(unittest.TestCase):
         called = []
         real_pdf, real_ready = convert._ocr_pdf, convert._ocr_ready
 
-        def spy(path, langs):
+        def spy(path, langs, *args, **kwargs):
             called.append(path)
             return ""
 
@@ -938,6 +961,26 @@ class GateTablesTest(unittest.TestCase):
         self.assertEqual(dropped, 2)
         self.assert_characters_kept(SPLIT + "\n" + HOLES, after)
         self.assertEqual(after.count(md_post.TABLE_MARKER), 1)
+
+    def test_tables_touching_without_blank_line_are_both_gated(self):
+        # 终评 M6：两张表之间没有空行（PDF 文本层常这样挤在一起）时，旧扫描逻辑的 end 停在
+        # 第二张的分隔行上，下一轮配不成「表头+分隔行」→ 第二张整块逃过门槛（fail-open）。
+        for name, md, count in (("SPLIT+HOLES", SPLIT + HOLES, 2),
+                                ("SPLIT+SPLIT+HOLES", SPLIT + SPLIT + HOLES, 3)):
+            with self.subTest(case=name):
+                after, dropped, _ = md_post.gate_tables(md)
+                self.assertEqual(dropped, count)                 # 几张就降几张，一个不漏
+                self.assert_characters_kept(md, after)
+                self.assertEqual(table_lines(after), [])         # 表格语法全没了，不是只剩一张
+
+    def test_cutting_at_the_next_header_keeps_the_good_table(self):
+        # 前一张放行、后一张该拦：截断点必须落在第二张的「表头+分隔行」上，不能把好表也拖下水。
+        after, dropped, _ = md_post.gate_tables(GOOD + SPLIT)
+        self.assertEqual(dropped, 1)
+        self.assert_characters_kept(GOOD + SPLIT, after)
+        self.assertIn(GOOD, after)
+        self.assertEqual(table_lines(after), ["| 状态 | 数量 | 占比 |", "| --- | --- | --- |",
+                                            "| 已发布 | 12 | 40% |", "| 草稿 | 3 | 10% |"])
 
     def test_tables_inside_code_fence_are_left_alone(self):
         md = "```text\n" + SPLIT + "```\n"
@@ -1319,7 +1362,7 @@ class VisualWiringTest(unittest.TestCase):
     def test_unrenderable_visual_document_falls_back_to_text(self):
         # 整页渲染拿不出内容时不能交一份只有页号的空壳：回退文本模式，门槛照常跑，报告说实话。
         real = pdf_layer.visual_md
-        pdf_layer.visual_md = lambda doc: ""
+        pdf_layer.visual_md = lambda doc, images=True: ""
         try:
             report = convert.new_report(kind="pdf")
             md, source = convert.convert_pdf(self.grid_pdf, "off", report, "visual")
@@ -1352,7 +1395,7 @@ class MissingGlyphSeverityTest(unittest.TestCase):
     def test_text_mode_missing_glyphs_blocks(self):
         report = self.analyze("text")
         self.assertEqual(report["checks"]["cjk_missing_count"], 2)     # 源文本有、md 里没有的「规」「范」
-        self.assertFalse(report["checks"]["cjk_missing_soft"])
+        self.assertFalse(report["checks"].get("cjk_missing_soft"))
         self.assertTrue(convert.has_blocking_issues(report))
 
     def test_visual_mode_missing_glyphs_warns_but_passes(self):
@@ -1385,19 +1428,19 @@ class MissingGlyphSeverityTest(unittest.TestCase):
         report = convert.new_report(kind="pdf")
         report["pdf_mode"] = "text"
         convert.analyze("IDAAS认证\ufffd\n", "IDAAS认证", report)
-        self.assertFalse(report["checks"]["replacement_soft"])
+        self.assertFalse(report["checks"].get("replacement_soft"))
         self.assertTrue(convert.has_blocking_issues(report))
 
     def test_other_formats_keep_blocking_on_replacement_chars(self):
         report = convert.new_report(kind="docx")
         convert.analyze("表格\ufffd 内容\n", "表格内容", report)
-        self.assertFalse(report["checks"]["replacement_soft"])
+        self.assertFalse(report["checks"].get("replacement_soft"))
         self.assertTrue(convert.has_blocking_issues(report))
 
     def test_non_pdf_formats_are_unaffected(self):
         report = convert.new_report(kind="docx")
         convert.analyze("# 标题\n\n物流样式\n", "物流样式规范", report)
-        self.assertFalse(report["checks"]["cjk_missing_soft"])
+        self.assertFalse(report["checks"].get("cjk_missing_soft"))
         self.assertTrue(convert.has_blocking_issues(report))
 
 
@@ -1540,6 +1583,53 @@ class AssetsTest(unittest.TestCase):
         report = json.loads(self.captured.getvalue())
         self.assertEqual(report["images"], 2)              # 落盘不改图片计数口径
         self.assertEqual(report["chars"], len(md))         # chars 描述交付的那份文件
+        self.assertEqual(report["base64_chars"], 0)        # 同理：内联量按交付文件算（终评 I-2）
+
+    def test_symlink_target_is_never_followed(self):
+        # 终评 M7：内容寻址的文件名挡不住有人预先放一个符号链接；write_bytes 会跟从它，
+        # 把图片字节写进链接指向的任意文件。O_NOFOLLOW 之后：那张图留内联，别人家的文件一字不动。
+        assets = self.tmp / "assets"
+        convert.externalize_images(self.md_with(self.b64), assets, self.tmp / "doc.md")
+        name = next(assets.iterdir()).name            # 用真名，不在测试里重抄 sha1 规则
+        victim = self.tmp / "victim.bin"
+        keeps = "别人家的内容".encode("utf-8")
+        victim.write_bytes(keeps)
+        shutil.rmtree(assets)
+        assets.mkdir()
+        (assets / name).symlink_to(victim)
+
+        out, moved = convert.externalize_images(self.md_with(self.b64), assets, self.tmp / "doc.md")
+        self.assertEqual(moved, 0)
+        self.assertIn("data:image/png;base64,", out)                      # 写不出去就保持原样
+        self.assertEqual(victim.read_bytes(), keeps)
+        self.assertTrue((assets / name).is_symlink())
+
+    def test_write_once_refuses_a_symlink_even_where_excl_reports_eexists(self):
+        # 上一条用例的根因在 macOS/BSD 上不会由 O_NOFOLLOW 触发：O_CREAT|O_EXCL 对已存在的符号链接
+        # 先报 EEXIST，`_write_once` 会把「别人的链接」误当成「我们写过同一份内容」而复用。
+        # 这条钉住那一步 lstat 预检：异常交回调用方，链接本身一个字都不动。
+        link = self.tmp / "ghost.png"
+        link.symlink_to(self.tmp / "nowhere.png")
+        with self.assertRaises(OSError):
+            convert._write_once(link, b"bytes")
+        self.assertTrue(link.is_symlink())
+        self.assertFalse(link.exists())
+
+    def test_existing_asset_is_reused_not_rewritten(self):
+        # 同一份字节第二次遇到：直接复用既有文件（去重靠这个），且不得截断重写它。
+        assets = self.tmp / "assets"
+        convert.externalize_images(self.md_with(self.b64), assets, self.tmp / "doc.md")
+        target = next(assets.iterdir())
+        stamp = target.stat().st_mtime_ns
+
+        out, moved = convert.externalize_images(
+            self.md_with(self.b64, self.b64), assets, self.tmp / "doc.md"
+        )
+        self.assertEqual(moved, 2)
+        self.assertEqual(out.count("(assets/"), 2)
+        self.assertEqual(len(list(assets.iterdir())), 1)
+        self.assertEqual(target.stat().st_mtime_ns, stamp)                # 一次 write 都没发生
+        self.assertEqual(target.read_bytes(), self.png_bytes)
 
     def test_stdout_and_assets_dir_conflict(self):
         # R7：管道里没有"相对谁的路径"，图片落盘等于偷偷往 cwd 写文件，直接拒。
@@ -1557,6 +1647,344 @@ class AssetsTest(unittest.TestCase):
         convert.analyze(md, "", report)
         self.assertTrue(warnings_with(report, "--assets-dir"), report["warnings"])
         self.assertTrue(warnings_with(report, "--no-images"), report["warnings"])
+
+
+@contextlib.contextmanager
+def stubbed_ocr_tools(run):
+    """把 OCR 的外部命令换成桩：本机不保证装了 poppler + tesseract（同 R8 的理由）。
+
+    `shutil.which` 决定「跑不跑得起来」，`subprocess.run` 决定「跑起来看到什么」；
+    两个都换掉之后，栅格化页数上限与时间预算这两条闸就能在毫秒级断言。
+    """
+    real_which, real_run = shutil.which, subprocess.run
+    shutil.which = lambda name: f"/usr/bin/{name}"
+    subprocess.run = run
+    try:
+        yield
+    finally:
+        shutil.which, subprocess.run = real_which, real_run
+
+
+OCR_STDOUT = "识别文本".encode("utf-8")
+
+
+def fake_run(captures: list, pages: int = 1, text: bytes = OCR_STDOUT):
+    """记录 argv，并按 pdftoppm / tesseract 两种调用分别应答。"""
+
+    def run(cmd, *args, **kwargs):
+        captures.append(list(cmd))
+        if str(cmd[0]).endswith("pdftoppm"):
+            for index in range(1, pages + 1):
+                Path(f"{cmd[-1]}-{index:02d}.png").write_bytes(b"png")
+        return SimpleNamespace(returncode=0, stdout=text, stderr=b"")
+
+    return run
+
+
+@unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：--no-images 的 PDF 用例跳过")
+class NoImagesTest(unittest.TestCase):
+    """终评 I-1：--no-images / --simple 过去对 PDF 完全无效，而文档把它写成体积出路。"""
+
+    def setUp(self):
+        self.tmp = tempdir()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.visual = self.tmp / "visual.pdf"
+        make_fixtures.make_visual_pdf(self.visual)
+
+    def assert_no_images(self, *extra: str) -> dict:
+        result = run_cli(self.visual, self.tmp, "--json", *extra)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        md = (self.tmp / "visual.md").read_text(encoding="utf-8")
+        self.assertEqual(md.count("data:image"), 0, f"{' '.join(extra)} 没剥掉内联图")
+        self.assertEqual(report["images"], 0, report["warnings"])
+        self.assertEqual(report["pdf_mode"], "visual", report["warnings"])   # 剥图不等于改道
+        self.assertTrue(md.strip(), "只剩图片没剥掉文本？文本分层要留着")
+        return report
+
+    def test_no_images_removes_every_page_render(self):
+        report = self.assert_no_images("--no-images", "--pdf-mode", "visual")
+        self.assertTrue(warnings_with(report, "--no-images 已生效"), report["warnings"])
+        self.assertFalse(warnings_with(report, "并为每页追加整页 PNG"), report["warnings"])
+
+    def test_simple_is_the_same_switch(self):
+        report = self.assert_no_images("--simple", "--pdf-mode", "visual")
+        self.assertEqual(report["mode"], "simple")
+        self.assertTrue(warnings_with(report, "--no-images 已生效"), report["warnings"])
+
+    def test_text_mode_strips_what_markitdown_carried(self):
+        # 文本模式的图不是我们渲染的，是 markitdown 带出来的（keep_data_uris=True 写死在 convert_pdf）：
+        # 拿一份假输出钉住「images=False 必过 _strip_images」这条接线，顺带证明剥图不改 pdf_mode。
+        class FakeResult:
+            markdown = "# 标题\n\n![内联](data:image/png;base64,QUJDRA==)\n\n正文一段。\n"
+
+        class FakeMarkItDown:
+            def __init__(self, **kwargs):
+                pass
+
+            def convert(self, path, **kwargs):
+                return FakeResult()
+
+        real = convert._load_markitdown
+        convert._load_markitdown = lambda: (FakeMarkItDown, None, None, None)
+        try:
+            kept_report = convert.new_report(kind="pdf")
+            kept, _ = convert.convert_pdf(self.visual, "off", kept_report, "text", images=True)
+            stripped_report = convert.new_report(kind="pdf")
+            stripped, _ = convert.convert_pdf(self.visual, "off", stripped_report, "text", images=False)
+        finally:
+            convert._load_markitdown = real
+
+        self.assertIn("data:image/png;base64,", kept)          # 前提：这条路本来会带出图
+        self.assertNotIn("data:image", stripped)
+        self.assertIn("正文一段", stripped)                     # 只剥图，不剥文
+        self.assertEqual(kept_report["pdf_mode"], stripped_report["pdf_mode"])
+
+
+class SizeWarningTest(unittest.TestCase):
+    """终评 I-1/I-2/M5：报告里描述体积的字段与告警，都必须对准**交付的那份文件**。"""
+
+    def test_visual_mode_names_only_ways_that_exist(self):
+        # 过去告警写死"出路：--assets-dir"，可视觉模式的整页图 --assets-dir 也能落、
+        # --pdf-mode text 才是根子上的出路；文本主导的文档则不该看到 --pdf-mode text 这种话。
+        visual = convert.size_warning(9_000_000, pdf_visual=True)
+        self.assertIn("--no-images", visual)
+        self.assertIn("--pdf-mode text", visual)
+        self.assertIn("MB", visual)
+        text = convert.size_warning(9_000_000)
+        self.assertNotIn("--pdf-mode text", text)
+        self.assertIn("--assets-dir", text)                    # 还没用过 → 仍然推荐
+
+    def test_settle_recomputes_for_the_delivered_file(self):
+        report = convert.new_report(kind="pdf")
+        report["images"] = 3                                   # 见过的内联图总数：口径不许被落盘改掉
+        report["base64_chars"] = 9_000_000
+        report["warnings"].append(convert.size_warning(9_000_000))
+        delivered = "# 只有文字\n"
+        convert.settle_externalized(report, delivered, 3, "assets")
+        self.assertEqual(report["base64_chars"], 0)
+        self.assertEqual(report["chars"], len(delivered))
+        self.assertEqual(report["images"], 3)
+        self.assertFalse(warnings_with(report, convert.SIZE_WARNING_PREFIX), report["warnings"])
+        moved = warnings_with(report, "输出不再是单文件")
+        self.assertEqual(len(moved), 1, report["warnings"])
+        self.assertIn("3 张", moved[0])
+        self.assertIn("assets", moved[0])
+
+    def test_settle_keeps_one_warning_when_still_oversized(self):
+        # 解不动/写盘失败的图留在文中：旧的、按未交付文件算的那条必须撤掉，换一条按交付文件重算的。
+        big = "![](data:image/png;base64," + "A" * (convert.SIZE_WARN_CHARS + 10) + ")\n"
+        report = convert.new_report(kind="pdf")
+        report["base64_chars"] = 9_000_000
+        report["warnings"].append(convert.size_warning(9_000_000))
+        convert.settle_externalized(report, big, 1, "assets")
+        kept = warnings_with(report, convert.SIZE_WARNING_PREFIX)
+        self.assertEqual(len(kept), 1, report["warnings"])
+        self.assertIn("--assets-dir 已跑过", kept[0])
+        self.assertNotIn("把图片落盘", kept[0])                 # 不推荐已经用过的那条路
+        self.assertEqual(report["base64_chars"], convert._base64_chars(big))
+        self.assertGreater(report["base64_chars"], convert.SIZE_WARN_CHARS)
+
+
+@unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：加密 PDF 夹具造不出来")
+class LockedPdfTest(unittest.TestCase):
+    """终评 I-3：加密 PDF 先被 markitdown 裸抛，SKILL.md 承诺的归因分支是死代码。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempdir()
+        cls.locked = cls.tmp / "locked.pdf"
+        make_fixtures.make_locked_pdf(cls.locked)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_cli_delivers_a_report_for_a_locked_pdf(self):
+        # 修复前实测：exit 2、stdout 空、stderr 是上游 PdfConverter threw PDFPasswordIncorrect。
+        result = run_cli(self.locked, self.tmp, "--json", "--strict")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)                     # 有合法 JSON 报告才算交付
+        self.assertEqual(report["checks"]["pdf_text_source"], "unreadable")
+        self.assertTrue(warnings_with(report, "密码"), report["warnings"])
+        self.assertFalse([w for w in report["warnings"] if "PDFPasswordIncorrect" in w],
+                         report["warnings"])                  # 上游异常原文不当用户提示
+        self.assertIn("qpdf", " ".join(report["warnings"]))     # 用户下一步能做什么：先解密
+
+    def test_locked_document_is_not_blamed_on_scanning(self):
+        # 「可能是扫描件，去装 tesseract」对一份设了口令的文件是指错方向（blamed 守卫）；
+        # 接管归因的是 pdf_layer 三值：unreadable + 密码，而不是"未安装 PyMuPDF"。
+        report = convert.new_report(kind="pdf")
+        convert.convert_pdf(self.locked, "auto", report, "auto")
+        self.assertFalse([w for w in report["warnings"] if "扫描件" in w], report["warnings"])
+        self.assertFalse([w for w in report["warnings"] if "未安装" in w], report["warnings"])
+        self.assertFalse(report["ocr"])
+        self.assertEqual(report["checks"]["pdf_text_source"], "unreadable")
+        self.assertTrue(warnings_with(report, "密码"), report["warnings"])
+
+
+class PromoteHeaderCodeTest(unittest.TestCase):
+    """终评 I-6：`_promote_empty_headers` 自带只认 ``` 的围栏开关，代码里的示例表会被改写。"""
+
+    EMPTY = "|  |  |\n| --- | --- |\n| 已发布 | 12 |\n"
+
+    def test_promotion_still_happens_outside_code(self):
+        # 正对照：下面几条不是靠"提升整体失灵"混过去的。
+        self.assertEqual(convert._promote_empty_headers(self.EMPTY), "| 已发布 | 12 |\n| --- | --- |\n")
+
+    def test_tilde_fence_and_indented_block_are_left_alone(self):
+        cases = {
+            "~~~": "~~~markdown\n" + self.EMPTY + "~~~\n",
+            "```": "```markdown\n" + self.EMPTY + "```\n",
+            "缩进": "示例：\n\n    |  |  |\n    | --- | --- |\n    | 已发布 | 12 |\n",
+        }
+        for name, md in cases.items():
+            with self.subTest(fence=name):
+                self.assertEqual(convert._promote_empty_headers(md), md)
+
+    def test_code_awareness_does_not_switch_off_the_rest(self):
+        md = self.EMPTY + "\n```markdown\n" + self.EMPTY + "```\n"
+        after = convert._promote_empty_headers(md)
+        self.assertTrue(after.startswith("| 已发布 | 12 |\n| --- | --- |\n"), after)
+        self.assertIn("```markdown\n" + self.EMPTY + "```", after)
+
+    def test_it_shares_the_gfm_ruling_with_the_table_gate(self):
+        # 注释说「共用一份 GFM 口径」，那就得真共用：同一份输入，门槛与提升的代码判定要一致。
+        md = "~~~text\n" + self.EMPTY + "~~~\n"
+        self.assertEqual(md_post.gate_tables(md)[1], 0)
+        self.assertEqual(convert._promote_empty_headers(md), md)
+
+
+@unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：整页图上限用例跳过")
+class VisualPageCapTest(unittest.TestCase):
+    """终评 I-4：visual_md 原本无页数上限（profile 有 12 页），整页 PNG 全进内存再拼一个字符串。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempdir()
+        cls.many = cls.tmp / "many.pdf"
+        if not make_fixtures.make_many_page_pdf(cls.many):
+            raise unittest.SkipTest("make_many_page_pdf 需要 PyMuPDF")
+        cls.visual = cls.tmp / "visual.pdf"
+        make_fixtures.make_visual_pdf(cls.visual)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_cap_value_is_pinned(self):
+        # 裁决值：本机基线设计稿 17 页、手册 33 页都在上限内，40 页把最坏内存压在几十 MB 量级。
+        self.assertEqual(pdf_layer.VISUAL_MAX_PAGES, 40)
+
+    def test_pages_over_the_cap_keep_text_and_drop_only_images(self):
+        report = convert.new_report(kind="pdf")
+        md, _ = convert.convert_pdf(self.many, "off", report, "visual")
+        self.assertEqual(report["pdf_mode"], "visual")
+        self.assertEqual(md.count("data:image/png;base64,"), pdf_layer.VISUAL_MAX_PAGES)
+        self.assertIn("超出整页图上限（40 页）", md)
+        self.assertIn("41", md)                    # 第 41 页的文本层照常输出
+        self.assertEqual(len(warnings_with(report, "整页图只渲染了前 40 页")), 1)
+        cap = warnings_with(report, "整页图只渲染了前 40 页")[0]
+        self.assertIn("--pdf-mode text", cap)
+        self.assertIn("--no-images", cap)
+
+    def test_json_report_counts_only_the_rendered_pages(self):
+        result = run_cli(self.many, self.tmp, "--json", "--pdf-mode", "visual")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["pdf_mode"], "visual")
+        self.assertEqual(report["images"], pdf_layer.VISUAL_MAX_PAGES)
+        self.assertEqual(len(warnings_with(report, "整页图只渲染了前")), 1)
+
+    def test_documents_inside_the_cap_get_no_extra_noise(self):
+        report = convert.new_report(kind="pdf")
+        md, _ = convert.convert_pdf(self.visual, "off", report, "visual")
+        self.assertEqual(md.count("data:image/png;base64,"), 2)
+        self.assertFalse(warnings_with(report, "整页图只渲染了前"), report["warnings"])
+        self.assertNotIn("超出整页图上限", md)
+
+    def test_visual_md_without_images_has_no_cap_comment(self):
+        # 上限管的是「渲染几张图」：images=False 时一张都没有，逐页注释也不该出现。
+        with contextlib.closing(pdf_layer.open_pdf(self.many)) as doc:
+            plain = pdf_layer.visual_md(doc, images=False)
+            drawn = pdf_layer.visual_md(doc, images=True)
+        self.assertNotIn("data:image", plain)
+        self.assertNotIn("超出整页图上限", plain)
+        self.assertEqual(drawn.count("data:image/png;base64,"), pdf_layer.VISUAL_MAX_PAGES)
+
+
+class OcrLimitsTest(unittest.TestCase):
+    """终评 I-5：扫描件判据按页数缩放后，这条链第一次真会被几十页文档触发，而它原本无上限。"""
+
+    def setUp(self):
+        self.tmp = tempdir()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.report = convert.new_report(kind="pdf")
+
+    def test_both_limits_are_pinned(self):
+        # 控制器裁决的数值（40 页整页图 / 120 页 OCR / 600 秒预算），改它需要理由。
+        self.assertEqual(convert.OCR_MAX_PAGES, 120)
+        self.assertEqual(convert.OCR_TIME_BUDGET_S, 600)
+
+    def test_pdftoppm_is_told_to_stop_at_the_cap(self):
+        # 上限必须落在 pdftoppm 的 -l 上：500 页扫描件不该先把整份栅格化完再丢弃。
+        argvs: list = []
+        with stubbed_ocr_tools(fake_run(argvs, pages=1)):
+            text = convert._ocr_pdf(self.tmp / "fake.pdf", ["eng"], 500, self.report)
+        self.assertEqual(text.strip(), "识别文本")
+        grid = [a for a in argvs if str(a[0]).endswith("pdftoppm")]
+        self.assertEqual(len(grid), 1, argvs)
+        self.assertEqual(grid[0][grid[0].index("-l") + 1], str(convert.OCR_MAX_PAGES))
+
+    def test_rasterized_shortfall_warns_about_pages(self):
+        real = convert._ocr_image_file
+        convert._ocr_image_file = lambda path, langs: "文字"
+        try:
+            pages = [self.tmp / f"page-{index:03d}.png" for index in range(1, convert.OCR_MAX_PAGES + 1)]
+            texts = convert._ocr_pages(pages, ["eng"], 300, self.report)
+        finally:
+            convert._ocr_image_file = real
+        self.assertEqual(len(texts), len(pages))
+        warning = warnings_with(self.report, "只处理前")
+        self.assertEqual(len(warning), 1, self.report["warnings"])
+        self.assertIn("共 300 页", warning[0])
+        self.assertIn(str(convert.OCR_MAX_PAGES), warning[0])
+        self.assertIn("--ocr off", warning[0])
+
+    def test_time_budget_stops_the_remaining_pages(self):
+        # 600 秒不可能真跑：注入一个每页 70 秒的钟 → 第 9 页越预算，剩 3 页不跑。
+        state = {"t": 0.0}
+
+        def clock():
+            state["t"] += 70.0
+            return state["t"]
+
+        real = convert._ocr_image_file
+        convert._ocr_image_file = lambda path, langs: "文字"
+        try:
+            pages = [self.tmp / f"page-{index:03d}.png" for index in range(1, 13)]
+            texts = convert._ocr_pages(pages, ["eng"], 300, self.report, clock=clock)
+        finally:
+            convert._ocr_image_file = real
+
+        self.assertEqual(len(texts), 9)
+        warning = warnings_with(self.report, "只 OCR 了前")
+        self.assertEqual(len(warning), 1, self.report["warnings"])
+        self.assertIn("600 秒", warning[0])
+        self.assertIn("还有 3 页没跑", warning[0])
+        # 两种截断互斥：时间预算停了就不再叠一条页数上限的告警（elif）。
+        self.assertFalse(warnings_with(self.report, "只处理前"), self.report["warnings"])
+
+    def test_fast_document_is_never_cut(self):
+        real = convert._ocr_image_file
+        convert._ocr_image_file = lambda path, langs: "文字"
+        try:
+            pages = [self.tmp / f"page-{index:03d}.png" for index in range(1, 4)]
+            texts = convert._ocr_pages(pages, ["eng"], 3, self.report)
+        finally:
+            convert._ocr_image_file = real
+        self.assertEqual(len(texts), 3)
+        self.assertEqual(self.report["warnings"], [])
 
 
 class DesignSampleTest(unittest.TestCase):

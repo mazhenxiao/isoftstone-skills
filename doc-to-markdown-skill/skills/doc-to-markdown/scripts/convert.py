@@ -20,6 +20,7 @@ import os
 import base64
 import contextlib
 import datetime as dt
+import errno
 import json
 import mimetypes
 import os
@@ -28,6 +29,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path, PurePosixPath
 
@@ -50,6 +52,10 @@ IMAGE_LINK_RE = re.compile(r"!\[[^\]]*\]\((?!https?://)[^)]*\)")
 SIZE_WARN_CHARS = 4_000_000      # 内联图片超过 ~3MB 原文就告警：基线设计稿 base64 ≈8.5MB 曾在 15MB 的静默区
 SCAN_CHARS_MIN = 20              # 下界：单页文档至少要有这么多可见字符才算有正文
 SCAN_CHARS_PER_PAGE = 40         # 每页字符数：让"每页几十字"的多页薄文档也判得出来
+# OCR 成本的两道闸（终评 I-5）：按页数缩放的扫描判据第一次让几十页文档也能命中 OCR，
+# 而每页要付一次栅格化 + 最长 180s 的 tesseract。要改成本只改这两个数，用例钉的就是它们。
+OCR_MAX_PAGES = 120              # 单次 OCR 最多栅格化/识别多少页（pdftoppm -l）
+OCR_TIME_BUDGET_S = 600          # 单次 OCR 的总时长预算（秒），超了就交已识别的部分
 
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".tif", ".tiff", ".svg"}
 KIND_BY_EXT = {
@@ -165,21 +171,25 @@ _is_separator = md_post.is_separator_row
 
 
 def _promote_empty_headers(md: str) -> str:
-    """Word 合并单元格常让 Mammoth 生成空表头；把首个非空行提升为表头，避免表格结构失真。"""
+    """Word 合并单元格常让 Mammoth 生成空表头；把首个非空行提升为表头，避免表格结构失真。
+
+    代码判定用 md_post.code_flags（终评 I-6）：``` 与 ~~~ 围栏、4 空格/Tab 缩进代码都是原文，
+    手工只认 ``` 会把代码里的 Markdown 示例表当成空表头改写掉 —— 那是伪造内容，不是修结构。
+    """
     lines = md.split("\n")
+    code, _ = md_post.code_flags(lines)
     out = []
-    in_fence = False
     i = 0
     while i < len(lines):
         line = lines[i]
-        if line.strip().startswith("```"):
-            in_fence = not in_fence
+        if code[i]:
             out.append(line)
             i += 1
             continue
-        if not in_fence and _is_table_line(line) and i + 1 < len(lines) and _is_separator(lines[i + 1]):
+        if _is_table_line(line) and i + 1 < len(lines) and _is_separator(lines[i + 1]):
             j = i + 2
-            while j < len(lines) and _is_table_line(lines[j]) and not _is_separator(lines[j]):
+            while (j < len(lines) and not code[j] and _is_table_line(lines[j])
+                   and not _is_separator(lines[j])):
                 j += 1
             block = lines[i:j]
             if all(not cell for cell in _table_cells(block[0])):
@@ -564,7 +574,8 @@ def _ocr_image_file(path: Path, langs: list[str]) -> str:
     return result.stdout.decode("utf-8", errors="replace")
 
 
-def _ocr_pdf(path: Path, langs: list[str]) -> str:
+def _ocr_pdf(path: Path, langs: list[str], total_pages: int, report: dict) -> str:
+    """扫描件 OCR：pdftoppm 栅格化 + tesseract 逐页识别，成本受两道闸约束（见 `_ocr_pages`）。"""
     pdftoppm = shutil.which("pdftoppm")
     if not pdftoppm or not langs:
         return ""
@@ -572,7 +583,9 @@ def _ocr_pdf(path: Path, langs: list[str]) -> str:
         prefix = os.path.join(tmp, "page")
         try:
             subprocess.run(
-                [pdftoppm, "-r", "200", "-png", str(path), prefix],
+                # `-l` 让 poppler 自己停在第 OCR_MAX_PAGES 页：500 页扫描件不该先把整份栅格化完
+                # 再丢弃（终评 I-5）。pdftoppm 的 `-l` 是"最后一页"，1 起算。
+                [pdftoppm, "-r", "200", "-png", "-l", str(OCR_MAX_PAGES), str(path), prefix],
                 check=True,
                 capture_output=True,
                 timeout=300,
@@ -583,12 +596,46 @@ def _ocr_pdf(path: Path, langs: list[str]) -> str:
             Path(tmp).glob("page*.png"),
             key=lambda p: int(m.group(1)) if (m := re.search(r"(\d+)", p.stem)) else 0,
         )
-        texts = []
-        for page in pages:
-            text = _ocr_image_file(page, langs).strip()
-            if text:
-                texts.append(text)
-        return "\n\n".join(texts)
+        return "\n\n".join(_ocr_pages(pages, langs, total_pages, report))
+
+
+def _ocr_pages(pages: list[Path], langs: list[str], total_pages: int, report: dict,
+               clock=time.monotonic) -> list[str]:
+    """逐页识别，累计耗时超过 OCR_TIME_BUDGET_S 就停止后续页。
+
+    扫描件判据改成「按页数缩放」（max(20, 40×页)）之后，OCR 这条链第一次真的会被几十页的文档
+    触发（终评 I-5：旧口径 <20 字符几乎不会命中）。它每页要付一次 200DPI 栅格化 + 最长 180s 的
+    tesseract，页数原本无上限：100 页扫描件在缺 chi_sim 的机器上最坏可挂数小时。两道闸：
+      - OCR_MAX_PAGES：栅格化页数上限（`-l`），超出部分连图都不出；
+      - OCR_TIME_BUDGET_S：整段 OCR 的总时长预算，超了就交已识别的部分。
+    两种截断都在 warnings 里点名「只 OCR 了前 N 页」并给出路（分页处理 / --ocr off）。
+    clock 是时间预算的注入点：这一条不可能真跑 600 秒做用例。
+    """
+    texts: list[str] = []
+    elapsed = 0.0
+    stopped_at = 0
+    for index, page in enumerate(pages, 1):
+        started = clock()
+        text = _ocr_image_file(page, langs).strip()
+        elapsed += clock() - started
+        if text:
+            texts.append(text)
+        if elapsed > OCR_TIME_BUDGET_S:
+            stopped_at = index
+            break
+    if stopped_at:
+        left = len(pages) - stopped_at
+        if left > 0:
+            report["warnings"].append(
+                f"OCR 总耗时超过 {OCR_TIME_BUDGET_S} 秒的预算，只 OCR 了前 {stopped_at} 页"
+                f"（还有 {left} 页没跑）：建议分页处理后分别转换，或用 --ocr off 跳过 OCR。"
+            )
+    elif total_pages > len(pages):
+        report["warnings"].append(
+            f"这份 PDF 共 {total_pages} 页，单次 OCR 只处理前 {len(pages)} 页"
+            f"（上限 {OCR_MAX_PAGES} 页）：建议分页处理后分别转换，或用 --ocr off 跳过 OCR。"
+        )
+    return texts
 
 
 def _ocr_ready(langs: list[str]) -> bool:
@@ -630,9 +677,29 @@ def _decide_pdf_mode(requested: str, profile: dict | None, visual_possible: bool
     return "visual" if pdf_layer.is_visual(profile) else "text"
 
 
-def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto") -> tuple[str, str]:
+WARNING_MARKITDOWN_FAILED = (
+    "markitdown 没能从这份 PDF 提取出正文（最常见的原因是设了打开密码，其次是文件损坏或结构异常）："
+    "输出只有 PyMuPDF 侧能读到的内容。若确实加了口令，请先解密（如 qpdf --password=… --decrypt）再转。"
+)
+
+
+def convert_pdf(
+    path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto", images: bool = True
+) -> tuple[str, str]:
     MarkItDown, _, _, _ = _load_markitdown()
-    md = MarkItDown(enable_plugins=False).convert(str(path), keep_data_uris=True).markdown or ""
+    # 终评 I-3：加密/损坏的 PDF 在这里就把上游异常抛穿了（实测 AES-256 口令件 exit 2、连 JSON 报告
+    # 都没有），下面 pdf_layer.text_source() 的三值归因 —— SKILL.md 承诺的 unreadable + 密码警告
+    # —— 根本没机会执行。包一层：提取失败就交空文本给归因分支接管，警告说"用户能做什么"，
+    # 不把上游异常原文当作用户提示。
+    try:
+        md = MarkItDown(enable_plugins=False).convert(str(path), keep_data_uris=True).markdown or ""
+    except Exception:
+        md = ""
+        report["warnings"].append(WARNING_MARKITDOWN_FAILED)
+    if not images:
+        # 终评 I-1：--no-images / --simple 过去对 PDF 完全无效（这里固定 keep_data_uris=True，
+        # 而视觉模式又无条件追加整页 PNG），可文档把 --no-images 写成了体积出路。
+        md = _strip_images(md)
     doc = pdf_layer.open_pdf(path)
     source = ""
     profile = None
@@ -650,11 +717,13 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto")
         report["checks"]["pdf_text_source"] = label
         if warning:
             report["warnings"].append(warning)
-        sparse = _scan_suspected(source, md, pages)
+        # 打不开 / 需要密码的文档「两侧都空」不是扫描件：再劝人去装 tesseract 是指错方向（I-3）。
+        blamed = warning in (pdf_layer.WARNING_LOCKED, pdf_layer.WARNING_CANNOT_OPEN)
+        sparse = not blamed and _scan_suspected(source, md, pages)
         langs = _tesseract_langs()
         if ocr_mode != "off" and (ocr_mode == "force" or sparse):
             if _ocr_ready(langs):
-                text = _ocr_pdf(path, langs)
+                text = _ocr_pdf(path, langs, pages, report)
                 if text.strip():
                     report["ocr"] = True
                     md = text if ocr_mode == "force" or sparse else md + "\n\n## OCR 文本\n\n" + text
@@ -702,12 +771,27 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto")
                 )
         else:
             report["checks"]["pdf_tables_dropped"] = -1
-            built = pdf_layer.visual_md(doc)
+            built = pdf_layer.visual_md(doc, images)
             if built.strip():
                 md = built
-                report["warnings"].append(
-                    "视觉主导：正文按字号分层重建，并为每页追加整页 PNG。表格不再还原为 GFM，改由整页图承载。"
-                )
+                if images:
+                    report["warnings"].append(
+                        "视觉主导：正文按字号分层重建，并为每页追加整页 PNG。表格不再还原为 GFM，改由整页图承载。"
+                    )
+                    if pages > pdf_layer.VISUAL_MAX_PAGES:
+                        # 终评 I-4：整页图全部进内存再拼一个字符串，必须有个上限；超限的页
+                        # 只留文本（visual_md 里逐页留了注释），这里给一条总说明。
+                        report["warnings"].append(
+                            f"整页图只渲染了前 {pdf_layer.VISUAL_MAX_PAGES} 页（这份 PDF 共 {pages} 页）："
+                            "超出的页仅保留字号分层文本。只要文本请用 --pdf-mode text，"
+                            "或加 --no-images 连前 "
+                            f"{pdf_layer.VISUAL_MAX_PAGES} 页的整页图也去掉。"
+                        )
+                else:
+                    report["warnings"].append(
+                        "视觉主导：正文按字号分层重建；--no-images 已生效，本次一张整页 PNG 都不渲染，"
+                        "表格结构因此无人承载（需要整页图就去掉 --no-images）。"
+                    )
             else:
                 report["pdf_mode"] = "text"
                 md, dropped, gate_warning = md_post.gate_tables(md)
@@ -742,6 +826,31 @@ MIME_EXT = {
 }
 
 
+def _write_once(target: Path, raw: bytes) -> None:
+    """写一张图到 target：已存在就复用，符号链接拒绝跟随（终评 M7）。
+
+    文件名是内容的 sha1，所以「已存在」几乎必然等于「同一份字节」—— 去重靠的就是这一步，直接复用。
+    但 `write_bytes` 会**跟从符号链接**把字节写到链接指向的任意目标去；O_EXCL 保证不覆盖既有真文件、
+    O_NOFOLLOW 保证不跟从链接（ELOOP → OSError → 调用方把那张图留在 md 里内联）。
+
+    符号链接要单独先看一眼：POSIX 允许 O_CREAT|O_EXCL 对**已存在的符号链接**先报 EEXIST（macOS/BSD
+    实测如此，Linux 报 ELOOP），那样 `_write_once` 会把「别人的链接」当成「我们写过同一份内容」而
+    复用 —— 交付出去的资产就成了一个指向任意路径的软链接。lstat 不接受跟从，先拒了再说。
+    """
+    if target.is_symlink():
+        raise OSError(errno.ELOOP, "资产目录里有个同名符号链接，不跟从", str(target))
+    try:
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+    except FileExistsError:
+        return
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(raw)
+    except Exception:
+        target.unlink(missing_ok=True)   # 半截文件比内联大图更难排查
+        raise
+
+
 def externalize_images(md: str, assets_dir: Path, md_path: Path) -> tuple[str, int]:
     """把内联 base64 图片落到 assets_dir，md 里换成相对输出文件的链接；返回 (新 md, 改写处数)。
 
@@ -767,7 +876,7 @@ def externalize_images(md: str, assets_dir: Path, md_path: Path) -> tuple[str, i
         target = assets_dir / f"{digest}{ext}"
         try:
             assets_dir.mkdir(parents=True, exist_ok=True)
-            target.write_bytes(raw)
+            _write_once(target, raw)
         except OSError:
             return match.group(0)
         alt = match.group(0)[2:match.group(0).index("](")]
@@ -866,27 +975,53 @@ def detect_kind(path: Path) -> str:
 
 # ---------------------------------------------------------------- 校验
 
+def _base64_chars(md: str) -> int:
+    """内联 base64 的字符量（估算体积用），口径与 analyze 一致。"""
+    return sum(
+        len(match) for match in re.findall(r"data:image/[^;]+;base64,[A-Za-z0-9+/=]+", md)
+    )
+
+
+def size_warning(base64_chars: int, assets_used: bool = False, pdf_visual: bool = False) -> str:
+    """体积告警文案与**此刻真的存在**的出路（终评 I-1/I-2：别推荐不存在的开关）。
+
+    `assets_used` 表示本次已经跑过 `--assets-dir`：再劝用户「可用 --assets-dir」就是骗人，剩下的
+    内联量只可能来自 base64 解不动/写盘失败的那几张，说得直白些。
+    `pdf_visual` 表示这份 md 出自 PDF 视觉主导：整页图就是它体积大的原因，`--no-images`（I-1 起
+    对 PDF 真生效）与 `--pdf-mode text` 才是管用的出路。
+    """
+    mb = base64_chars * 3 / 4 / 1024 / 1024
+    if pdf_visual:
+        ways = ["--no-images 不渲染整页图", "--pdf-mode text 只要可检索文本"]
+    else:
+        ways = ["--no-images 丢弃图片"]
+    if not assets_used:
+        ways.append("--assets-dir assets 把图片落盘、md 内改引相对路径（输出不再是单文件）")
+    reason = (
+        "；--assets-dir 已跑过，剩下的内联量是 base64 解不动或写盘失败才留在文中的" if assets_used else ""
+    )
+    tail = f"；出路：{'、'.join(ways)}。" if ways else "。"
+    return f"内联图片约 {mb:.1f} MB，Markdown 文件较大{reason}{tail}"
+
+
+# analyze 与 main 都按这个前缀认出「那条体积告警」，避免用一串数字去反查文案。
+SIZE_WARNING_PREFIX = "内联图片约 "
+
+
 def analyze(md: str, source_text: str, report: dict) -> None:
     visible = DATA_IMAGE_RE.sub("", md)
     report["chars"] = len(md)
     report["images"] = md.count("data:image/")
-    report["base64_chars"] = sum(
-        len(match) for match in re.findall(r"data:image/[^;]+;base64,[A-Za-z0-9+/=]+", md)
-    )
+    report["base64_chars"] = _base64_chars(md)
     report["table_lines"] = report.get("table_lines", 0) + sum(
         1 for line in visible.splitlines() if line.strip().startswith("|") and line.strip().endswith("|")
     )
     report["checks"]["replacement_chars"] = md.count(REPLACEMENT)
     report["checks"]["mojibake_hints"] = [h for h in MOJIBAKE_HINTS if h in visible]
 
-    for key, default in (
-        ("pdf_cid_tokens", 0),
-        ("pdf_radical_chars", 0),
-        ("pdf_spaced_cjk", 0),
-        ("cjk_missing_soft", False),
-        ("replacement_soft", False),
-    ):
-        report["checks"].setdefault(key, default)
+    # 终评 M2：这里过去给 5 个 PDF 侧字段 setdefault(0)，而非 PDF 报告因此「有 pdf_cid_tokens 却没有
+    # pdf_tables_dropped」——既按 format 不一致，又把「没测」写成了 0。现在一个 PDF 键都不塞：
+    # PDF 专有字段只出现在 PDF 转换的报告里，读取侧一律 .get()（has_blocking_issues 本来就是这么读的）。
 
     if source_text:
         source_cjk = {ch for ch in source_text if _is_cjk(ch)}
@@ -937,9 +1072,33 @@ def analyze(md: str, source_text: str, report: dict) -> None:
             )
     if report.get("base64_chars", 0) > SIZE_WARN_CHARS:
         report["warnings"].append(
-            f"内联图片约 {report['base64_chars'] * 3 / 4 / 1024 / 1024:.1f} MB，Markdown 文件较大；"
-            "可用 --assets-dir assets 把图片落盘、md 内改引相对路径（输出不再是单文件），或用 --no-images 丢弃图片。"
+            size_warning(report["base64_chars"], pdf_visual=report.get("pdf_mode") == "visual")
         )
+
+
+def settle_externalized(report: dict, md: str, moved: int, assets_arg: str) -> None:
+    """`--assets-dir` 落盘后按**交付的那份文件**回填报告（终评 I-2；顺带把两个相邻
+    `if moved:` 合成一次调用 → M5）。
+
+    `analyze()` 必须排在外部化之前（R3：`report["images"]` 要表示「本次见过的内联图片总数」，
+    verify.py 的 assets 用例钉着 images == 链接数），代价是 `base64_chars` 与已入列的体积告警
+    描述的是没交付的那份。这里回填两者：交付文件不再越过阈值，那条告警就撤掉，别留着骗人；
+    仍然越阈（解不动/写盘失败留在文中的 base64）就换成 assets_used 版本的文案重发一条。
+    """
+    report["chars"] = len(md)   # chars 描述交付的那份文件：图片外置后它确实变小了
+    report["base64_chars"] = _base64_chars(md)
+    report["warnings"] = [w for w in report["warnings"] if not w.startswith(SIZE_WARNING_PREFIX)]
+    if report["base64_chars"] > SIZE_WARN_CHARS:
+        report["warnings"].append(
+            size_warning(
+                report["base64_chars"],
+                assets_used=True,
+                pdf_visual=report.get("pdf_mode") == "visual",
+            )
+        )
+    report["warnings"].append(
+        f"{moved} 张内联图片已落到 {assets_arg}，md 改引相对路径：输出不再是单文件。"
+    )
 
 
 def has_blocking_issues(report: dict) -> bool:
@@ -970,7 +1129,7 @@ def convert(
     if kind == "xlsx":
         return convert_xlsx(path, images, extras, report)
     if kind == "pdf":
-        return convert_pdf(path, ocr_mode, report, pdf_mode)
+        return convert_pdf(path, ocr_mode, report, pdf_mode, images)
     if kind == "image":
         return convert_image(path, ocr_mode, report)
     if kind == "doc":
@@ -993,7 +1152,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--format", default="auto", choices=[
         "auto", "docx", "pptx", "xlsx", "xls", "doc", "ppt", "pdf", "image", "native"
     ], help="强制指定格式，默认按文件魔数/扩展名识别")
-    parser.add_argument("--no-images", action="store_true", help="不内联图片")
+    parser.add_argument(
+        "--no-images",
+        action="store_true",
+        help="不内联图片（PDF 文本层里带出的图片同样剥掉，视觉主导也不渲染整页图）",
+    )
     parser.add_argument("--no-extras", action="store_true", help="不补充页眉/页脚/脚注/批注/文本框")
     parser.add_argument("--simple", action="store_true", help="等价于 --no-images --no-extras")
     parser.add_argument("--ocr", default="auto", choices=["auto", "off", "force"], help="PDF/图片 OCR 策略，默认 auto")
@@ -1002,7 +1165,8 @@ def build_parser() -> argparse.ArgumentParser:
         default="auto",
         choices=["auto", "text", "visual"],
         help="PDF 版面策略：auto=按页面画像自动判定文本/视觉主导（默认），text=强制只取文本层，"
-        "visual=强制按视觉主导处理；判定结果写入报告的 pdf_mode",
+        "visual=强制按视觉主导处理（OCR 已补齐文本层时仍会走文本，需另加 --ocr off）；"
+        "判定结果写入报告的 pdf_mode",
     )
     parser.add_argument(
         "--assets-dir",
@@ -1088,11 +1252,7 @@ def main(argv: list[str] | None = None) -> int:
         md, moved = externalize_images(md, assets, out_path)
         report["assets_dir"] = str(assets) if moved else None
         if moved:
-            report["chars"] = len(md)   # chars 描述交付的那份文件：图片外置后它确实变小了
-        if moved:
-            report["warnings"].append(
-                f"{moved} 张内联图片已落到 {args.assets_dir}，md 改引相对路径：输出不再是单文件。"
-            )
+            settle_externalized(report, md, moved, args.assets_dir)
 
     if args.stdout:
         sys.stdout.buffer.write(md.encode("utf-8"))
@@ -1117,12 +1277,15 @@ def main(argv: list[str] | None = None) -> int:
             file=sys.stderr,
         )
         checks = report["checks"]
-        source_chars = checks["cjk_source_chars"]  # -1 = 无文本层可比对，0 = 源文档无中文
-        cjk = (
-            f"{source_chars - checks['cjk_missing_count']}/{source_chars}"
-            if source_chars > 0
-            else "未校验"
-        )
+        # 终评 M3：0 与 -1 是两回事 —— 0 是「校验跑了、源里本无中文」，-1 才是「没有比对依据」。
+        # 两者都打成「未校验」会让读者以为中文覆盖根本没被执行（Review Focus 第 4 条要的就是这个区分）。
+        source_chars = checks["cjk_source_chars"]
+        if source_chars > 0:
+            cjk = f"{source_chars - checks['cjk_missing_count']}/{source_chars}"
+        elif source_chars == 0:
+            cjk = "源内无中文"
+        else:
+            cjk = "不适用（无文本层可比对）"
         print(
             f"校验：U+FFFD={checks['replacement_chars']} | 中文覆盖={cjk} | 乱码标记={len(checks['mojibake_hints'])}",
             file=sys.stderr,

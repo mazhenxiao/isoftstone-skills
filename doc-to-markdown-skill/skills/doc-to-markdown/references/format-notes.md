@@ -16,7 +16,9 @@ python3 "$SKILL_DIR/scripts/convert.py" "输入.docx" -o /tmp/out.md --json --st
 - `checks.cjk_missing_count == 0`
 - `warnings` 不含“输出为空”“转换失败”
 
-`--strict` 会把上述检查失败转成退出码 `3`。`--simple` 会主动跳过页眉/页脚/脚注/批注/文本框，因此 `cjk_missing_count` 可能大于 0，这是预期行为，不要误判为乱码。
+`--strict` 只在四项不合格时返回退出码 `3`：`chars` 为 0（空输出）、`checks.replacement_chars`、
+`checks.mojibake_hints`、`checks.cjk_missing_count`。其余告警（字形残留、假表格降级数、体积、未闭合围栏）
+不参与判定。`--simple` 会主动跳过页眉/页脚/脚注/批注/文本框，因此 `cjk_missing_count` 可能大于 0，这是预期行为，不要误判为乱码。
 
 ## docx
 
@@ -29,7 +31,9 @@ python3 "$SKILL_DIR/scripts/convert.py" "输入.docx" -o /tmp/out.md --json --st
    - `footnotes.xml` / `endnotes.xml` → `## 脚注` / `## 尾注`
    - `comments.xml` → `## 批注`（格式：`作者：内容`）
    - `w:txbxContent` → `## 文本框`
-3. `_promote_empty_headers()` 修正 Word 合并单元格造成的空表头。
+3. `_promote_empty_headers()` 修正 Word 合并单元格造成的空表头。代码块里的表格示例**不参与提升**：
+   代码判定与 PDF 表格门槛共用 `md_post.code_flags` 这一份 GFM 口径（``` 与 `~~~` 围栏、4 空格/Tab 缩进都算代码），
+   否则文档里“如何写表格”的示例会被当成空表头改写掉——那是伪造内容，不是修结构。
 4. `_append_novel()` 与正文去重：同一条内容已经在正文出现时不再追加章节。
 
 ### 常见现象
@@ -83,6 +87,18 @@ python3 "$SKILL_DIR/scripts/convert.py" "输入.docx" -o /tmp/out.md --json --st
 - 扫描件判定按页数缩放：**两侧**（PDF 文本层、markitdown 可见正文）都少于 `max(20, 40 × 页数)` 才算“文本极少”：
   - 有 `tesseract` + `pdftoppm`：`--ocr auto` 会自动尝试 OCR；`--ocr force` 强制 OCR。
   - 没有工具：报告会提示安装；不要假装转换完整。
+- OCR 有两条成本闸（改成本只改这两个具名常量）：`OCR_MAX_PAGES = 120` 用 `pdftoppm -l` 限制栅格化页数
+  （不是渲染完再丢），`OCR_TIME_BUDGET_S = 600` 是整段 OCR 的总时长预算，每页最长再等 180 秒。
+  任一超限都只交已识别的部分，并在 `warnings` 里点名“只 OCR/只处理了前 N 页”+ 出路（分页处理后分别转换、
+  或 `--ocr off`）。几十页的扫描件不要指望一次跑完。
+- 加密 / 损坏 / 无文本层的 PDF：markitdown 抛异常时按空文本继续，由 PyMuPDF 侧的三值归因接管
+  （`checks.pdf_text_source` = `pymupdf`/`unreadable`/`none`），警告会说“最常见原因是设了打开密码，先解密
+  （`qpdf --password=… --decrypt`）再转”。此时**不会**再提示“可能是扫描件/去装 tesseract”——打不开的文件不是扫描件。
+- 视觉主导（`pdf_mode=visual`）的整页图只渲染**前 40 页**（`VISUAL_MAX_PAGES`）：超出的页照常输出字号分层文本，
+  md 内逐页留一行注释、报告里给一条总警告。加 `--no-images` 则一张整页图都不渲染（连前 40 页也没有），
+  表格结构因此无人承载——需要整页图就去掉这个参数。
+- `--pdf-mode visual` 与 OCR 冲突时文本优先：OCR 已补齐文本层就不再整页截图（报告仍是 `pdf_mode=text` 并出警告），
+  确实要图请配 `--ocr off`。
 - 中文 OCR 需要 `tesseract` 的 `chi_sim` 语言包：
   ```bash
   tesseract --list-langs | grep chi_sim
@@ -111,14 +127,17 @@ python3 "$SKILL_DIR/scripts/convert.py" "输入.docx" -o /tmp/out.md --json --st
 |---|---|
 | `format` | 识别出的格式 |
 | `mode` | `enhanced` / `simple` |
-| `images` | 内联图片数量 |
-| `base64_chars` | base64 字符数（用于估算体积） |
+| `images` | 本次见过的内联图片总数（`--assets-dir` 落盘后仍是这个口径，等于 md 里的链接数） |
+| `base64_chars` | md 里**剩余**的内联 base64 字符数（估算体积用；`--assets-dir` 之后按交付文件重算） |
 | `table_lines` | Markdown 表格行数，含表头与分隔行 |
-| `chars` | Markdown 字符数 |
+| `chars` | 交付那份 Markdown 的字符数（`--assets-dir` 之后是改写后的长度） |
 | `sections` | 追加的附加章节 |
 | `warnings` | 转换提示 |
 | `checks` | 乱码与中文覆盖检查 |
 | `ocr` | 是否执行了 OCR |
+
+`checks` 里以 `pdf_` 开头的字段与 `pdf_mode`、`cjk_missing_soft`、`replacement_soft` 属 PDF 通道，
+**只在 PDF 转换的报告里出现**；其他格式的报告里没有这些键（既不是 `0` 也不是 `-1`）。
 
 ## 安全边界
 

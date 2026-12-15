@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""生成测试用文档：复杂 docx、pptx、xlsx、文本 PDF、中文 PDF、视觉主导 PDF 与一张 PNG。
+"""生成测试用文档：复杂 docx、pptx、xlsx、文本 PDF、中文 PDF、视觉主导 PDF、41 页 PDF、
+口令 PDF、假网格/扫描件/损坏件与一张 PNG。
 
 只依赖 skill 的运行时依赖（python-docx / python-pptx / openpyxl / Pillow），
 无中文的 PDF 用最小手写文件生成；含中文文本层的 PDF 需要 PyMuPDF，
@@ -291,6 +292,22 @@ def make_locked_pdf(path: Path) -> bool:
     return True
 
 
+def make_many_page_pdf(path: Path, pages: int = 41) -> bool:
+    """N 页的小页面 PDF，每页一行可区分的中文：给整页图页数上限（I-4）当夹具。
+
+    页面只有 60×40pt，41 页的整页 PNG 也就几十 KB，用例能把「第 41 页有文本没图」跑成真接口。
+    """
+    if pymupdf is None:
+        return _skip_without_pymupdf()
+    doc = pymupdf.open()
+    for index in range(pages):
+        page = doc.new_page(width=60, height=40)
+        page.insert_text((4, 20), f"第{index + 1}页正文", fontname="china-s", fontsize=8)
+    doc.save(str(path))
+    doc.close()
+    return True
+
+
 def make_visual_pdf(path: Path) -> bool:
     """视觉主导夹具（设计稿形态）：两页，每页 24 个矢量矩形 + 三档字号（64/28/12）的中文。
 
@@ -359,6 +376,11 @@ def main() -> None:
         names.append("cjk.pdf")
     if make_visual_pdf(args.out / "visual.pdf"):
         names.append("visual.pdf")
+    # 口令件与 41 页件：终评 I-3（加密归因）/ I-4（整页图上限）的真夹具，也能拿来手工复验。
+    if make_locked_pdf(args.out / "locked.pdf"):
+        names.append("locked.pdf")
+    if make_many_page_pdf(args.out / "many.pdf"):
+        names.append("many.pdf")
     for name in names:
         print(args.out / name)
 
