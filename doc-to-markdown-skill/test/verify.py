@@ -144,6 +144,25 @@ def main() -> None:
             forbid(md, ["##### ", "(cid:"])
             if report.get("table_lines"):
                 fail(f"视觉模式不该再还原表格：table_lines={report['table_lines']}")
+        if args.mode == "assets":
+            assets = report.get("assets_dir")
+            if not assets:
+                fail("--assets-dir 传了却没落盘：report.assets_dir 为空")
+            links = [
+                line.split("](", 1)[1].split(")", 1)[0]
+                for line in md.splitlines()
+                if line.strip().startswith("![") and "](" in line and not line.startswith("![ ]")
+            ]
+            if not links:
+                fail("md 里没有图片链接")
+            forbid(md, ["data:image"])
+            for link in links:
+                if link.startswith(("http://", "https://", "/")):
+                    fail(f"图片链接不是相对路径：{link!r}")
+                if not (args.md.parent / link).is_file():
+                    fail(f"相对链接指向的文件不存在：{link!r}")
+            if report.get("images") != len(links):
+                fail(f"图片计数与链接数不一致：images={report.get('images')} links={len(links)}")
 
     print(f"OK: {args.format}/{args.mode} -> {args.md}")
 

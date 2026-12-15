@@ -15,6 +15,8 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import os
 import base64
 import contextlib
 import datetime as dt
@@ -27,7 +29,7 @@ import subprocess
 import sys
 import tempfile
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import md_post
 import pdf_layer
@@ -45,6 +47,7 @@ MAX_XML_PART = 64 * 1024 * 1024
 DATA_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(data:[^)]*\)")
 IMAGE_LINK_RE = re.compile(r"!\[[^\]]*\]\((?!https?://)[^)]*\)")
 # 扫描件阈值与 pdf_layer 的视觉判据同一套纪律（R20）：要改判定只改这两个数，用例表钉的就是它们。
+SIZE_WARN_CHARS = 4_000_000      # 内联图片超过 ~3MB 原文就告警：基线设计稿 base64 ≈8.5MB 曾在 15MB 的静默区
 SCAN_CHARS_MIN = 20              # 下界：单页文档至少要有这么多可见字符才算有正文
 SCAN_CHARS_PER_PAGE = 40         # 每页字符数：让"每页几十字"的多页薄文档也判得出来
 
@@ -732,6 +735,48 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto")
     return md, source
 
 
+DATA_URI_RE = re.compile(r"!\[[^\]]*\]\(data:([^;,)]+)?(;base64)?,([^)]*)\)")
+MIME_EXT = {
+    "image/png": ".png", "image/jpeg": ".jpg", "image/jpg": ".jpg", "image/gif": ".gif",
+    "image/webp": ".webp", "image/bmp": ".bmp", "image/tiff": ".tiff", "image/svg+xml": ".svg",
+}
+
+
+def externalize_images(md: str, assets_dir: Path, md_path: Path) -> tuple[str, int]:
+    """把内联 base64 图片落到 assets_dir，md 里换成相对输出文件的链接；返回 (新 md, 改写处数)。
+
+    文件名取内容的 sha1 前 12 位：同图自然去重，改名重传也不会撞车。解码失败/写盘失败的一张都不落，
+    原文留在 md 里 —— 半成品文件比内联大字符串更难排查。链接必须相对 md 所在目录算，不是相对 cwd。
+    """
+    moved = 0
+
+    def replace(match: re.Match) -> str:
+        nonlocal moved
+        mime, _, payload = match.group(1), match.group(2), match.group(3)
+        try:
+            # 先摘掉空白再严格校验：有些转换器会把 base64 折行，那是排版不是坏数据；真解不动的
+            # 一张都不落盘，宁可 md 里留个内联大图，也别留半截文件。
+            raw = base64.b64decode("".join(payload.split()), validate=True)
+        except Exception:
+            return match.group(0)
+        digest = hashlib.sha1(raw).hexdigest()[:12]
+        ext = MIME_EXT.get((mime or "").lower(), "")
+        if not ext:
+            sub = re.sub(r"[^a-z0-9+.-]", "", (mime or "").split("/")[-1]) or "bin"
+            ext = "." + sub
+        target = assets_dir / f"{digest}{ext}"
+        try:
+            assets_dir.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(raw)
+        except OSError:
+            return match.group(0)
+        alt = match.group(0)[2:match.group(0).index("](")]
+        moved += 1
+        return f"![{alt}]({PurePosixPath(os.path.relpath(target, md_path.parent)).as_posix()})"
+
+    return DATA_URI_RE.sub(replace, md), moved
+
+
 def convert_image(path: Path, ocr_mode: str, report: dict) -> tuple[str, str]:
     mime = mimetypes.guess_type(str(path))[0] or "image/png"
     b64 = base64.b64encode(path.read_bytes()).decode("ascii")
@@ -890,9 +935,10 @@ def analyze(md: str, source_text: str, report: dict) -> None:
             report["warnings"].append(
                 f"有 {missing_count} 个中文字符未出现在输出中（示例：{report['checks']['cjk_missing_sample']}）。"
             )
-    if report.get("base64_chars", 0) > 15_000_000:
+    if report.get("base64_chars", 0) > SIZE_WARN_CHARS:
         report["warnings"].append(
-            f"内联图片约 {report['base64_chars'] * 3 / 4 / 1024 / 1024:.1f} MB，Markdown 文件较大；可用 --no-images 关闭图片。"
+            f"内联图片约 {report['base64_chars'] * 3 / 4 / 1024 / 1024:.1f} MB，Markdown 文件较大；"
+            "可用 --assets-dir assets 把图片落盘、md 内改引相对路径（输出不再是单文件），或用 --no-images 丢弃图片。"
         )
 
 
@@ -958,6 +1004,12 @@ def build_parser() -> argparse.ArgumentParser:
         help="PDF 版面策略：auto=按页面画像自动判定文本/视觉主导（默认），text=强制只取文本层，"
         "visual=强制按视觉主导处理；判定结果写入报告的 pdf_mode",
     )
+    parser.add_argument(
+        "--assets-dir",
+        metavar="DIR",
+        help="把内联 base64 图片落到该目录、md 内改引相对路径（相对输出 md 所在目录解析；"
+        "默认单文件交付，加了就不是单文件）",
+    )
     parser.add_argument("--stdout", action="store_true", help="输出到标准输出而不是文件")
     parser.add_argument("--json", action="store_true", help="把转换报告以 JSON 打印到标准输出")
     parser.add_argument("--strict", action="store_true", help="校验发现问题时返回非零退出码")
@@ -994,6 +1046,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.stdout and args.json:
         print("--stdout 与 --json 不能同时使用。", file=sys.stderr)
         return 2
+    if args.stdout and args.assets_dir:
+        # R7：stdout 没有"输出文件所在目录"可参照，落盘等于偷偷往 cwd 写文件。
+        print("--stdout 与 --assets-dir 不能同时使用：管道里没有相对路径可引。", file=sys.stderr)
+        return 2
 
     path = Path(args.input).expanduser()
     if not path.is_file():
@@ -1020,6 +1076,23 @@ def main(argv: list[str] | None = None) -> int:
         md += "\n"
 
     analyze(md, source_text, report)
+
+    # 落盘排在 analyze 之后：checks.images / base64_chars 要反映"这份文档真的带了 N 张图"，
+    # 先外置再统计会让视觉模式的 images >= 页数断言集体变成 0。
+    if args.assets_dir:
+        out_path = Path(args.output).expanduser() if args.output else default_output(path)
+        # 相对"输出 md 所在目录"解析，不是相对 cwd：图片和 md 是一套东西，换个目录打开也得能看到图。
+        assets = Path(args.assets_dir).expanduser()
+        if not assets.is_absolute():
+            assets = out_path.parent / assets
+        md, moved = externalize_images(md, assets, out_path)
+        report["assets_dir"] = str(assets) if moved else None
+        if moved:
+            report["chars"] = len(md)   # chars 描述交付的那份文件：图片外置后它确实变小了
+        if moved:
+            report["warnings"].append(
+                f"{moved} 张内联图片已落到 {args.assets_dir}，md 改引相对路径：输出不再是单文件。"
+            )
 
     if args.stdout:
         sys.stdout.buffer.write(md.encode("utf-8"))

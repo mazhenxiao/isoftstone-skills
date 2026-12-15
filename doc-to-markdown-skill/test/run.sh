@@ -38,5 +38,7 @@ run_case pdf cjk.pdf cjk --strict --ocr off
 run_case docx complex.docx simple --simple
 # visual 夹具是矢量重的设计稿形态：整页图必须补上（此前 images 恒为 0）。
 run_case pdf visual.pdf visual --strict --ocr off --pdf-mode visual
+# assets 模式：--assets-dir 相对输出 md 所在目录解析，图片落盘、md 只引相对路径。
+run_case pdf visual.pdf assets --strict --ocr off --pdf-mode visual --assets-dir 整页图
 
 echo "全部通过"

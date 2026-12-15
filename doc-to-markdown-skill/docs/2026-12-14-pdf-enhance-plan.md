@@ -334,23 +334,23 @@ Expected: 三条都符合括号内结果 —— 视觉模式补回丢失的图�
 **Interfaces:**
 - Produces: `convert.externalize_images(md: str, assets_dir: Path, md_path: Path) -> tuple[str, int]`；CLI `--assets-dir DIR`
 
-- [ ] **Step 1: 写用例**
+- [x] **Step 1: 写用例**
 
 一段含 2 个 `data:image/png;base64,...` 的 md → 断言 `externalize_images` 后：md 内 `data:image` 计数为 0、出现 `![](assets/xxx.png)` 相对路径、目录里落 2 个可解码 PNG、返回 count==2；且**未给 `--assets-dir` 时 md 一字不变**。
 
-- [ ] **Step 2: 跑用例确认失败**
+- [x] **Step 2: 跑用例确认失败**
 
-- [ ] **Step 3: 实现**
+- [x] **Step 3: 实现**
 
 格式无关的后处理（放在 `main()` 里 `analyze()` **之后**、写文件之前），因此 docx/pptx/xlsx/pdf 共用，且 `checks.images` / `checks.base64_chars` 继续反映真实图片数（若先落盘再统计，视觉用例的 `images >= pages` 断言会集体变成 0）。`assets/` 目录名 = `--assets-dir` 相对输出 md 的路径；文件名用内容 sha1 前 12 位，重复图片自然去重。
 
-- [ ] **Step 4: 体积阈值 15MB → 4MB，且告警文案给出出路**
+- [x] **Step 4: 体积阈值 15MB → 4MB，且告警文案给出出路**
 
 `analyze()` 内 `report["base64_chars"] > 15_000_000` 改 `> 4_000_000`（基线设计稿 base64 ≈8.5MB，正好落在原来 15MB 的静默区），文案改为「可用 `--assets-dir assets` 把图片落盘、md 内改引相对路径（输出不再是单文件），或用 `--no-images` 丢弃图片」。
 
-- [ ] **Step 5: 跑全套** → 全绿；`run.sh` 增加 `run_case pdf visual.pdf assets --assets-dir "$TMP/assets-out"` 一条（→ 共 8 条；`assets` 模式分支放宽 `data:image` 断言，改为断言落盘文件数 == 报告里的 `images`）
+- [x] **Step 5: 跑全套** → 全绿；`run.sh` 增加 `run_case pdf visual.pdf assets --assets-dir "$TMP/assets-out"` 一条（→ 共 8 条；`assets` 模式分支放宽 `data:image` 断言，改为断言落盘文件数 == 报告里的 `images`）
 
-- [ ] **Step 6: 提交** `feat(doc-to-markdown): 加 --assets-dir 出口，体积告警阈值降到 4MB`
+- [x] **Step 6: 提交** `feat(doc-to-markdown): 加 --assets-dir 出口，体积告警阈值降到 4MB`
 
 ---
 
@@ -411,9 +411,12 @@ python3 -c "import sys; sys.path.insert(0,'doc-to-markdown-skill/skills/doc-to-m
 
 ### Task 5 图片出口与体积阈值
 
-- [ ] `--assets-dir`：`externalize_images(md, assets_dir, md_path)`，排在 `analyze()` 之后、写文件之前（R3）
-- [ ] `--stdout` + `--assets-dir` 冲突口径（R7）
-- [ ] 体积告警阈值 15MB → 4MB
+- [x] `externalize_images(md, assets_dir, md_path)`：内容寻址文件名（sha1 前 12 位）+ 相对 md 的链接，排在 `analyze()` 之后、写文件之前（R3）
+- [x] `--assets-dir` 相对**输出 md 所在目录**解析（不是 cwd）：图片与 md 是一套东西，换目录打开也得能看到图（R30）
+- [x] `--stdout` + `--assets-dir` 直接拒绝（exit 2）：管道里没有相对路径可引，落盘等于偷偷写 cwd（R7）
+- [x] 坏数据不半成品落盘：base64 严格校验（先摘空白以容忍折行）、建目录/写盘失败该图留内联（R31）
+- [x] 体积告警阈值 15MB → 4MB（`SIZE_WARN_CHARS`），文案给两条出路（`--assets-dir` / `--no-images`）
+- [x] `run.sh` 第 8 条 `pdf-assets` + `verify.py --mode assets`（断言无 `data:image`、每个相对链接都指向真实文件、`images == 链接数`）
 
 ### Task 6 对外契约与交付物
 

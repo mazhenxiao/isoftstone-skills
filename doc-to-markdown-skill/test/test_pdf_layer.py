@@ -9,7 +9,9 @@ stdlib unittest：`python3 test/test_pdf_layer.py -v` 直接跑。
 
 from __future__ import annotations
 
+import base64
 import contextlib
+import io
 import json
 import os
 import shutil
@@ -1429,6 +1431,132 @@ class PdfModeCliTest(unittest.TestCase):
         report = json.loads(result.stdout)
         self.assertEqual(report["pdf_mode"], "visual")
         self.assertTrue(warnings_with(report, VISUAL_BUILT), report["warnings"])
+
+
+class AssetsTest(unittest.TestCase):
+    """Task 5：--assets-dir 把内联 base64 换成落盘文件 + 相对路径引用。"""
+
+    def setUp(self):
+        self.tmp = tempdir()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        png = self.tmp / "pic.png"
+        make_fixtures.make_png(png)
+        self.png_bytes = png.read_bytes()
+        self.b64 = base64.b64encode(self.png_bytes).decode("ascii")
+
+    def md_with(self, *payloads: str) -> str:
+        body = "\n\n".join(f"![图 {i}](data:image/png;base64,{p})" for i, p in enumerate(payloads, 1))
+        return "# 文档\n\n" + body + "\n"
+
+    def test_two_images_land_on_disk_with_relative_links(self):
+        other = base64.b64encode(b"another-png-body").decode("ascii")
+        md = self.md_with(self.b64, other)
+        out, moved = convert.externalize_images(md, self.tmp / "assets", self.tmp / "doc.md")
+        self.assertEqual(moved, 2)
+        self.assertNotIn("data:image", out)
+        self.assertIn("(assets/", out)
+        files = sorted((self.tmp / "assets").iterdir())
+        self.assertEqual(len(files), 2)
+        self.assertTrue(all(p.suffix == ".png" for p in files))
+        self.assertIn(self.png_bytes, [p.read_bytes() for p in files])   # 落盘字节可解码回原图
+
+    def test_relative_path_follows_the_markdown_location(self):
+        # md 在子目录时，链接要相对 md 而不是相对 cwd，否则渲染器找不到图。
+        nested = self.tmp / "out" / "doc.md"
+        nested.parent.mkdir()
+        out, _ = convert.externalize_images(
+            self.md_with(self.b64), nested.parent / "img", nested
+        )
+        self.assertIn("(img/", out)
+        target = nested.parent / out.split("(")[1].split(")")[0]
+        self.assertTrue(target.is_file(), f"相对链接解析不到文件：{out}")
+
+    def test_identical_images_are_deduped_by_content(self):
+        out, moved = convert.externalize_images(
+            self.md_with(self.b64, self.b64), self.tmp / "assets", self.tmp / "doc.md"
+        )
+        self.assertEqual(moved, 2)                                       # 两处引用都改写
+        self.assertEqual(len(list((self.tmp / "assets").iterdir())), 1)   # 同名内容只落一份
+
+    def test_undecodable_payload_stays_inline(self):
+        # 坏 base64 不能变成半个文件躺在盘上：原文留在 md，调用方拿到没改写的计数。
+        # "!!!!" 长度是 4 的倍数，不校验字符集的话会被解成空字节并落出一个 0 字节的"图"。
+        for junk in ("!!!!not base64!!!!", "!!!!"):
+            with self.subTest(junk=junk):
+                out, moved = convert.externalize_images(
+                    self.md_with(junk), self.tmp / "assets", self.tmp / "doc.md"
+                )
+                self.assertEqual(moved, 0)
+                self.assertIn(f"data:image/png;base64,{junk}", out)
+                self.assertFalse((self.tmp / "assets").exists())
+
+    def test_unwritable_assets_dir_keeps_images_inline(self):
+        # 目录建不出来（同名文件占位/只读盘）是文件系统事实，不是转换失败：md 照常交付，图片留内联。
+        blocked = self.tmp / "assets"
+        blocked.write_text("我不是目录", encoding="utf-8")
+        out, moved = convert.externalize_images(
+            self.md_with(self.b64), blocked, self.tmp / "doc.md"
+        )
+        self.assertEqual(moved, 0)
+        self.assertIn("data:image/png;base64,", out)
+        self.assertEqual(blocked.read_text(encoding="utf-8"), "我不是目录")
+
+    def test_wrapped_base64_payload_still_externalizes(self):
+        # 转换器把 base64 折了行是排版问题，不是坏数据：解得动就得照常落盘，别让 --assets-dir 静默失效。
+        wrapped = "\n".join(self.b64[i:i + 76] for i in range(0, len(self.b64), 76))
+        out, moved = convert.externalize_images(
+            self.md_with(wrapped), self.tmp / "assets", self.tmp / "doc.md"
+        )
+        self.assertEqual(moved, 1)
+        self.assertNotIn("data:image", out)
+
+    def test_no_images_means_no_directory(self):
+        out, moved = convert.externalize_images("# 只有文字\n", self.tmp / "assets", self.tmp / "doc.md")
+        self.assertEqual((out, moved), ("# 只有文字\n", 0))
+        self.assertFalse((self.tmp / "assets").exists())
+
+    def test_default_output_stays_single_file(self):
+        # Global Constraint 2：--assets-dir 是显式 opt-in，不给参数时 md 一字不变。
+        pdf = self.tmp / "visual.pdf"
+        make_fixtures.make_visual_pdf(pdf)
+        report = convert.new_report(kind="pdf")
+        md, _ = convert.convert_pdf(pdf, "off", report, "visual")
+        self.assertEqual(md.count("data:image/png;base64,"), 2)
+        self.assertEqual(md.count("assets/"), 0)
+
+    def test_cli_end_to_end(self):
+        pdf = self.tmp / "visual.pdf"
+        make_fixtures.make_visual_pdf(pdf)
+        out_md = self.tmp / "visual.md"
+        with contextlib.redirect_stdout(io.StringIO()) as self.captured:
+            code = convert.main([str(pdf), "-o", str(out_md), "--ocr", "off", "--pdf-mode", "visual",
+                                 "--assets-dir", "整页图", "--json", "--quiet"])
+        self.assertEqual(code, 0)
+        md = out_md.read_text(encoding="utf-8")
+        self.assertNotIn("data:image", md)
+        self.assertIn("(整页图/", md)
+        self.assertEqual(md.count("(整页图/"), 2)                            # 两页都有链接
+        self.assertEqual(len(list((self.tmp / "整页图").iterdir())), 1)      # 两页渲染字节相同 → 内容寻址自然去重
+        report = json.loads(self.captured.getvalue())
+        self.assertEqual(report["images"], 2)              # 落盘不改图片计数口径
+        self.assertEqual(report["chars"], len(md))         # chars 描述交付的那份文件
+
+    def test_stdout_and_assets_dir_conflict(self):
+        # R7：管道里没有"相对谁的路径"，图片落盘等于偷偷往 cwd 写文件，直接拒。
+        pdf = self.tmp / "visual.pdf"
+        make_fixtures.make_visual_pdf(pdf)
+        self.assertEqual(
+            convert.main([str(pdf), "--stdout", "--assets-dir", "assets", "--ocr", "off"]), 2
+        )
+
+    def test_size_warning_falls_to_four_mb_and_offers_a_way_out(self):
+        # 基线设计稿 base64 ≈8.5MB，正好落在旧阈值 15MB 的静默区里。
+        self.assertEqual(convert.SIZE_WARN_CHARS, 4_000_000)
+        md = "![](data:image/png;base64," + "A" * (convert.SIZE_WARN_CHARS + 10) + ")\n"
+        report = convert.new_report(kind="pdf")
+        convert.analyze(md, "", report)
+        self.assertTrue(warnings_with(report, "--assets-dir"), report["warnings"])
+        self.assertTrue(warnings_with(report, "--no-images"), report["warnings"])
 
 
 class DesignSampleTest(unittest.TestCase):
