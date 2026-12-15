@@ -59,6 +59,7 @@ python3 "$SKILL_DIR/scripts/convert.py" "/path/设计稿.pdf" --assets-dir asset
 - `checks.replacement_chars` 必须为 0（即无 `�`）
 - `checks.mojibake_hints` 应为空（`锟斤拷`、`ï¿½`、`â€™` 等典型乱码）
 - `checks.cjk_missing_count` 必须为 0：把源文档里的中文字符集合与输出对比，确认没有整段丢字
+- `checks.empty_output` 必须为 `false`：转换到底有没有产出可见内容（`chars` 至少是 1，空判据看这个键，别看 `chars`）
 - `warnings` 里不应有“输出为空”“转换失败”
 
 PDF 通道另有 8 个字段（值 `-1` 表示“没测”，区别于“测了且合格”的 `0`）。**这些 PDF 专有字段只在 PDF 转换的
@@ -75,7 +76,7 @@ PDF 通道另有 8 个字段（值 `-1` 表示“没测”，区别于“测了�
 | `checks.pdf_spaced_cjk` | 合并掉的中文内部空格处数（PDF 按字形定位插的空格，不是原文排版） |
 | `checks.cjk_missing_soft` / `checks.replacement_soft` | 视觉模式**真发生软化时才写入**的 `true`：丢字/U+FFFD 已由整页图承载，降为警告不阻断；文本模式与其他格式没有这两个键，读取用 `.get()` |
 
-加 `--strict` 时，只有这四项**不合格才**返回退出码 3：`chars` 为 0（空输出）、`checks.replacement_chars`、
+加 `--strict` 时，只有这四项**不合格才**返回退出码 3：`checks.empty_output`（没产出任何可见内容）、`checks.replacement_chars`、
 `checks.mojibake_hints`、`checks.cjk_missing_count`。其余字段（`pdf_radical_chars`、`pdf_tables_dropped`、
 `pdf_spaced_cjk`、未闭合围栏提示、体积告警）只出警告、不阻断——它们是“该看一眼”的质量信号，不是内容缺失的
 证据；视觉模式还会把 `cjk_missing_count`/`replacement_chars` 降为警告（见上表的

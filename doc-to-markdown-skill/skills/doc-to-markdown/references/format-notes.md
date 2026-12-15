@@ -14,6 +14,7 @@ python3 "$SKILL_DIR/scripts/convert.py" "输入.docx" -o /tmp/out.md --json --st
 - `checks.replacement_chars == 0`
 - `checks.mojibake_hints == []`
 - `checks.cjk_missing_count == 0`
+- `checks.empty_output == false`（加密/损坏而什么都读不出来的 PDF 走这条阻断，不再被 `chars=1` 放过）
 - `warnings` 不含“输出为空”“转换失败”
 
 `--strict` 只在四项不合格时返回退出码 `3`：`chars` 为 0（空输出）、`checks.replacement_chars`、
@@ -136,8 +137,9 @@ python3 "$SKILL_DIR/scripts/convert.py" "输入.docx" -o /tmp/out.md --json --st
 | `checks` | 乱码与中文覆盖检查 |
 | `ocr` | 是否执行了 OCR |
 
-`checks` 里以 `pdf_` 开头的字段与 `pdf_mode`、`cjk_missing_soft`、`replacement_soft` 属 PDF 通道，
-**只在 PDF 转换的报告里出现**；其他格式的报告里没有这些键（既不是 `0` 也不是 `-1`）。
+`checks` 里以 `pdf_` 开头的字段与 `pdf_mode` 属 PDF 通道，**只在 PDF 转换的报告里出现**；其他格式的报告
+里没有这些键（既不是 `0` 也不是 `-1`）。`cjk_missing_soft`/`replacement_soft` 更窄一层：**视觉模式真发生软化时
+才写入**，文本模式 PDF 与非 PDF 报告都没有这两个键，读取一律 `.get()`。
 
 ## 安全边界
 

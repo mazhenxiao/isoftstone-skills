@@ -425,4 +425,9 @@ python3 -c "import sys; sys.path.insert(0,'doc-to-markdown-skill/skills/doc-to-m
 - [x] `evals/evals.json` 第 4 例（设计稿导出型 PDF）
 - [x] 版本 1.0.0 → 1.1.0（`package.json` + `.claude-plugin/marketplace.json`）
 - [x] `README.md` 文件树补 `pdf_layer.py`/`md_post.py`/`test_pdf_layer.py`
-- [ ] 门禁②：整分支终评 → `superpowers:finishing-a-development-branch`
+- [x] 门禁②：整分支终评 → **REQUEST CHANGES**（0 Critical / I-1..I-6 / M1..M10，报告 `final-review.md`）
+- [x] 终评修复轮：单个 subagent 一次收完 16 条 → commit `8a8341c`（155 单测 / 9 端到端全绿，非 PDF 通道逐字节不变）
+- [x] 修复轮 scoped 复评（`a965753..2dff77c`）：15 项里 14 项判定成立，**I-3 判「修了但修错」**
+      （locked.pdf 在 `--strict` 下返回 0）+ `chars == 0` 这道门结构性不可达 → 控制器按 breaker 规则亲自收口
+      （新增 `checks.empty_output` 真判据、OCR 缺页不再一律指上限、`assets_dir` 键只在落盘时出现）
+- [ ] `superpowers:finishing-a-development-branch`（合并方式由人决定）

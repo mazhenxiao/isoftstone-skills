@@ -631,10 +631,18 @@ def _ocr_pages(pages: list[Path], langs: list[str], total_pages: int, report: di
                 f"（还有 {left} 页没跑）：建议分页处理后分别转换，或用 --ocr off 跳过 OCR。"
             )
     elif total_pages > len(pages):
-        report["warnings"].append(
-            f"这份 PDF 共 {total_pages} 页，单次 OCR 只处理前 {len(pages)} 页"
-            f"（上限 {OCR_MAX_PAGES} 页）：建议分页处理后分别转换，或用 --ocr off 跳过 OCR。"
-        )
+        # 复评 new-minor：只有真撞到上限才指上限。pdftoppm 因别的原因为少数页时说"上限 120"
+        # 是把账算错了地方，用户会去翻一个并不存在的开关。
+        if len(pages) >= OCR_MAX_PAGES:
+            report["warnings"].append(
+                f"这份 PDF 共 {total_pages} 页，单次 OCR 只处理前 {len(pages)} 页"
+                f"（上限 {OCR_MAX_PAGES} 页）：建议分页处理后分别转换，或用 --ocr off 跳过 OCR。"
+            )
+        else:
+            report["warnings"].append(
+                f"这份 PDF 共 {total_pages} 页，栅格化只拿到 {len(pages)} 页可识别，其余页未跑 OCR"
+                "（未达到单次上限，是渲染环节缺页）：建议分页处理后分别转换，或用 --ocr off 跳过 OCR。"
+            )
     return texts
 
 
@@ -1034,7 +1042,11 @@ def analyze(md: str, source_text: str, report: dict) -> None:
         # -1 表示没有可比对的文本层（扫描件或未装 PyMuPDF），区别于校验通过的 0
         report["checks"]["cjk_source_chars"] = -1
 
-    if not md.strip():
+    # 复评 residual：`chars == 0` 这道门结构性不可达——main() 在 analyze 之前就把 md 规范成
+    # 至少 "\n"（`convert.py:1238-1240`），空输出永远是 chars=1。"文档没内容"因此必须有自己的
+    # 判据，否则 --strict 对一份读不出任何东西的 PDF 会绿（I-3 实测 locked.pdf 退出码 0）。
+    report["checks"]["empty_output"] = not md.strip()
+    if report["checks"]["empty_output"]:
         report["warnings"].append("输出为空，转换可能失败。")
     if report["checks"]["replacement_chars"]:
         # R28（Task 9 基线实测）：手册类 PDF 的文本层里，被裁掉的字形会以 U+FFFD 出现
@@ -1104,7 +1116,7 @@ def settle_externalized(report: dict, md: str, moved: int, assets_arg: str) -> N
 def has_blocking_issues(report: dict) -> bool:
     checks = report.get("checks", {})
     return bool(
-        not report.get("chars")
+        checks.get("empty_output")
         or (checks.get("replacement_chars") and not checks.get("replacement_soft"))
         or checks.get("mojibake_hints")
         or (checks.get("cjk_missing_count") and not checks.get("cjk_missing_soft"))
@@ -1250,8 +1262,8 @@ def main(argv: list[str] | None = None) -> int:
         if not assets.is_absolute():
             assets = out_path.parent / assets
         md, moved = externalize_images(md, assets, out_path)
-        report["assets_dir"] = str(assets) if moved else None
         if moved:
+            report["assets_dir"] = str(assets)
             settle_externalized(report, md, moved, args.assets_dir)
 
     if args.stdout:

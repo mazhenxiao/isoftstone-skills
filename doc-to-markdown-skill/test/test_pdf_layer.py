@@ -1787,6 +1787,35 @@ class SizeWarningTest(unittest.TestCase):
 
 
 @unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：加密 PDF 夹具造不出来")
+class EmptyOutputGateTest(unittest.TestCase):
+    """复评 residual：`chars == 0` 这道门结构性不可达——main() 在 analyze 之前就把 md 补成至少一个
+    换行，空输出永远是 `chars=1`，`--strict` 因此对「什么都没转出来」一路绿灯。判据换成
+    `checks.empty_output`，它必须是真会红的断言。"""
+
+    def test_whitespace_only_output_blocks(self):
+        report = convert.new_report(kind="docx")
+        convert.analyze("\n\n  \n", "", report)
+        self.assertTrue(report["checks"]["empty_output"], report)
+        self.assertEqual(report["chars"], 5)                    # chars 不是空判据
+        self.assertTrue(convert.has_blocking_issues(report))
+
+    def test_real_output_does_not_block(self):
+        report = convert.new_report(kind="docx")
+        convert.analyze("# 标题\n\n正文内容。\n", "", report)
+        self.assertFalse(report["checks"]["empty_output"], report)
+        self.assertFalse(convert.has_blocking_issues(report))
+
+    def test_non_pdf_reports_carry_no_pdf_keys(self):
+        # R34/M2：非 PDF 报告里一个 PDF 专有键都不该出现（既不是 0 也不是 -1）。
+        report = convert.new_report(kind="docx")
+        convert.analyze("正文\n", "", report)
+        leaked = [k for k in report["checks"]
+                  if k.startswith("pdf_") or k in ("ocr_ran", "cjk_missing_soft", "replacement_soft")]
+        self.assertEqual(leaked, [], report["checks"])
+        self.assertFalse(report["checks"]["empty_output"])
+        self.assertNotIn("assets_dir", report)
+
+
 class LockedPdfTest(unittest.TestCase):
     """终评 I-3：加密 PDF 先被 markitdown 裸抛，SKILL.md 承诺的归因分支是死代码。"""
 
@@ -1803,13 +1832,22 @@ class LockedPdfTest(unittest.TestCase):
     def test_cli_delivers_a_report_for_a_locked_pdf(self):
         # 修复前实测：exit 2、stdout 空、stderr 是上游 PdfConverter threw PDFPasswordIncorrect。
         result = run_cli(self.locked, self.tmp, "--json", "--strict")
-        self.assertEqual(result.returncode, 0, result.stderr)
+        # 复评 I-3「修了但修错」：修复前 exit 2（上游裸抛），修完变成 exit 0 —— 空输出被
+        # `chars == 1` 放过，strict 的"响亮失败"反而对这份输入退化了。现在走 checks.empty_output
+        # 阻断：交付合法报告（有归因、有 qpdf 出路）的同时，退出码必须仍然响。
+        self.assertEqual(result.returncode, 3, result.stderr)
         report = json.loads(result.stdout)                     # 有合法 JSON 报告才算交付
         self.assertEqual(report["checks"]["pdf_text_source"], "unreadable")
         self.assertTrue(warnings_with(report, "密码"), report["warnings"])
         self.assertFalse([w for w in report["warnings"] if "PDFPasswordIncorrect" in w],
                          report["warnings"])                  # 上游异常原文不当用户提示
         self.assertIn("qpdf", " ".join(report["warnings"]))     # 用户下一步能做什么：先解密
+
+    def test_locked_pdf_without_strict_still_exits_zero(self):
+        # 阻断只属于 --strict：默认模式仍然交付产物并返回 0，否则"给一份带警告的空 md"变成硬失败。
+        result = run_cli(self.locked, self.tmp, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue(json.loads(result.stdout)["checks"]["empty_output"])
 
     def test_locked_document_is_not_blamed_on_scanning(self):
         # 「可能是扫描件，去装 tesseract」对一份设了口令的文件是指错方向（blamed 守卫）；
@@ -1950,6 +1988,20 @@ class OcrLimitsTest(unittest.TestCase):
         self.assertIn("共 300 页", warning[0])
         self.assertIn(str(convert.OCR_MAX_PAGES), warning[0])
         self.assertIn("--ocr off", warning[0])
+
+    def test_shortfall_below_the_cap_does_not_blame_the_cap(self):
+        # 栅格化因故只出 40 页（远低于上限）时，警告不能把账算到"上限"头上——用户会去翻一个不存在的开关。
+        real = convert._ocr_image_file
+        convert._ocr_image_file = lambda path, langs: "文字"
+        try:
+            pages = [self.tmp / f"page-{index:03d}.png" for index in range(1, 41)]
+            convert._ocr_pages(pages, ["eng"], 300, self.report)
+        finally:
+            convert._ocr_image_file = real
+        warning = warnings_with(self.report, "栅格化")
+        self.assertEqual(len(warning), 1, self.report["warnings"])
+        self.assertIn("共 300 页", warning[0])
+        self.assertNotIn(str(convert.OCR_MAX_PAGES), warning[0])
 
     def test_time_budget_stops_the_remaining_pages(self):
         # 600 秒不可能真跑：注入一个每页 70 秒的钟 → 第 9 页越预算，剩 3 页不跑。

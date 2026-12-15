@@ -100,6 +100,7 @@ python3 "$SKILL_DIR/scripts/convert.py" "/path/设计稿.pdf" --assets-dir asset
 | `checks.replacement_chars` | `0`（无 `�`） |
 | `checks.mojibake_hints` | `[]`（无 `锟斤拷`、`ï¿½`、`â€™` 等典型乱码） |
 | `checks.cjk_missing_count` | `0`（源文档中文字符集全部出现在输出中） |
+| `checks.empty_output` | `false`（转换确实产出了可见内容；空输出看这个键，`chars` 至少为 1） |
 | `warnings` | 不含“输出为空”“转换失败” |
 
 PDF 通道追加的校验字段（`-1` = 没测，区别于 `0` = 测了且合格）。**这些字段只出现在 PDF 转换的报告里**：
@@ -116,7 +117,7 @@ PDF 通道追加的校验字段（`-1` = 没测，区别于 `0` = 测了且合�
 | `checks.pdf_spaced_cjk` | 合并掉的中文内部空格处数（修掉的个数，不是阈值告警） |
 | `checks.cjk_missing_soft` / `checks.replacement_soft` | **软化真发生时才写入**的 `true`：文本层缺陷已由整页图承载，降为警告；未软化则没有这两个键，读取用 `.get()` |
 
-加 `--strict` 时，只有 `chars` 为 0（空输出）、`replacement_chars`、`mojibake_hints`、`cjk_missing_count`
+加 `--strict` 时，只有 `empty_output`（空输出，注意不是 `chars == 0`）、`replacement_chars`、`mojibake_hints`、`cjk_missing_count`
 四项不合格返回退出码 `3`，适合批处理/CI；其余字段（含 `pdf_radical_chars`、`pdf_tables_dropped`、未闭合围栏
 提示、体积告警）只出警告、不阻断。视觉模式还会把缺字与 U+FFFD 降为警告（`cjk_missing_soft`/`replacement_soft`）。
 
