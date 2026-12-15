@@ -265,7 +265,7 @@ Expected: 设计稿基线 `table_lines` 从 237 降到 **< 40**（其余降级�
   - `pdf_layer.sanitize(md: str) -> tuple[str, dict]`
   - `report["checks"]` 新增 `pdf_cid_tokens` / `pdf_radical_chars` / `pdf_spaced_cjk` / `cjk_missing_soft`
 
-- [ ] **Step 1: 写字号分层与图片数用例**
+- [x] **Step 1: 写字号分层与图片数用例**
 
 夹具 `visual.pdf`：两页，每页 `insert_text` 三行（fontsize 64 / 28 / 12，`fontname="china-s"`）+ `draw_rect` 若干。断言：
 
@@ -281,21 +281,21 @@ self.assertIn("## ", md)
 self.assertNotIn("##### ", md)
 ```
 
-- [ ] **Step 2: 跑用例确认失败**
+- [x] **Step 2: 跑用例确认失败**
 
-- [ ] **Step 3: 实现 `sanitize`（两种模式都要过，不只是视觉模式）**
+- [x] **Step 3: 实现 `sanitize`（两种模式都要过，不只是视觉模式）**
 
 `pdf_layer.sanitize(md) -> tuple[str, dict]`：统计并清零 `(cid:N)` 令牌、部首补充区码位 `U+2E80–U+2FDF`、CJK 之间被空格拆开的片段（合并 `物 流 样 式` → `物流样式`，只处理 CJK↔CJK 单空格，不动英文排版）。写入 `checks.pdf_cid_tokens` / `pdf_radical_chars` / `pdf_spaced_cjk`，非零即追加 warning。基线实测设计稿的 CJK 空格污染只有 2–4 处，所以这里是**统计 + 保守合并**，不是激进去空格：断言 `pdf_spaced_cjk` 是"修掉的处数"而不是阈值告警。
 
-- [ ] **Step 4: 实现 `render_page_png` / `heading_level` / `visual_md`**
+- [x] **Step 4: 实现 `render_page_png` / `heading_level` / `visual_md`**
 
 分层阈值取自黑板结论：`>=60 → H2`、`22–36 → H3`、`19–21 → 加粗导语`、`15–18 → 正文`、`<=14 → <details> 折叠标注`；黑板没覆盖的 `37–59` 归 H2（设计稿里这一档只出现在跨页大标题，与 60 同级）。`heading_level` 对 `None`/异常字号返回 0（设计稿首页只有 1 个字号档、7 个字符，必须能空手而归）。`visual_md` 用 `page.get_text("dict")` 取带字号的 span 按上述分层落地，再在每页末尾追加该页整页 PNG（`scale=1.0`，基线 17 页 ≈ 6.33MB 原始 / ≈8.5MB base64），页序稳定 —— **文本与图并存**，不能只导图，否则 Markdown 变成不可检索的图片堆。
 
-- [ ] **Step 5: 接入 `convert_pdf`**
+- [x] **Step 5: 接入 `convert_pdf`**
 
 文本分支：`md = sanitize(md)[0]`。视觉分支：`md = visual_md(doc)` 后同样过 `sanitize`，写 `report["pdf_mode"]="visual"`；`report["images"]` 由 `analyze()` 的 `md.count("data:image/")` 自然得出（顶层键，不是 `checks.*`），视觉模式下应恰好等于页数 —— 断言结果而不是赋值。`pdf_mode` 的判定已在 Task 2 完成，本步只补输出。
 
-- [ ] **Step 6: 视觉模式下把「丢字」从阻断降为警告**
+- [x] **Step 6: 视觉模式下把「丢字」从阻断降为警告**
 
 整页 PNG 已经承载了页面内容，文本层缺字不再是"内容丢失"。规则：`report["pdf_mode"] == "visual"` 时，`cjk_missing_count > 0` 走 warning（文案点明"文本层缺 N 个字，已由整页图承载，可复制文本不全"）并置 `checks["cjk_missing_soft"] = True`；`text` 模式维持 Task 1 之后的硬阻断。
 
@@ -306,13 +306,13 @@ def test_text_mode_missing_glyphs_blocks_under_strict(self): ...   # has_blockin
 def test_visual_mode_missing_glyphs_warns_but_passes(self): ...    # cjk_missing_soft True，不阻断
 ```
 
-- [ ] **Step 7: `verify.py` 的 pdf 分支加断言 + 补视觉 e2e 用例**
+- [x] **Step 7: `verify.py` 的 pdf 分支加断言 + 补视觉 e2e 用例**
 
 `--format pdf --mode enhanced` 时要求 `pdf_cid_tokens == 0`、`pdf_radical_chars == 0`；`--mode visual` 时额外要求 `images >= pages`。`run.sh` 补 `run_case pdf visual.pdf visual --strict`（→ 共 7 条）。
 
-- [ ] **Step 8: 跑全套** → `bash doc-to-markdown-skill/test/run.sh` 全绿
+- [x] **Step 8: 跑全套** → `bash doc-to-markdown-skill/test/run.sh` 全绿
 
-- [ ] **Step 9: 基线复测（设计稿 + 手册）**
+- [x] **Step 9: 基线复测（设计稿 + 手册）**
 
 ```bash
 python3 .../convert.py <设计稿.pdf> -o /tmp/ui.md --json --strict   # 期望 exit 0，pdf_mode=visual，images==17（此前 0）
@@ -321,7 +321,7 @@ python3 .../convert.py <手册.pdf> -o /tmp/zt.md --json --strict     # 期望 e
 ```
 Expected: 三条都符合括号内结果 —— 视觉模式补回丢失的图片（黑板清单 ③），文本模式让覆盖度第一次成为真实数字（清单 ①）。设计稿本身 `missing=0`，因此两种模式都不该返回 3；真丢字的文档才阻断。
 
-- [ ] **Step 10: 提交** `feat(doc-to-markdown): PDF 视觉模式（整页图 + 字号分层 + 字形清洗）`
+- [x] **Step 10: 提交** `feat(doc-to-markdown): PDF 视觉模式（整页图 + 字号分层 + 字形清洗）`
 
 ---
 
@@ -397,15 +397,17 @@ python3 -c "import sys; sys.path.insert(0,'doc-to-markdown-skill/skills/doc-to-m
 - [x] 填充率分母改 `width × 数据行数`（R25）
 - [x] 断言助手放行 `:` 并补对齐行用例；`assert_characters_kept` 扩到全部降级用例 + 一次真夹具（R26）
 - [x] 视觉模式下 `pdf_tables_dropped = -1`
-- [ ] 门禁①：scoped re-review（`review-package e0602da..HEAD`）
+- [x] 门禁①：scoped re-review（两轮：4 条 Important 全修 + 复评通过）
 
 ### Task 4 视觉模式
 
-- [ ] `render_page_png`（DPI 由 `page_pt` 推）+ `heading_level` 字号分层：≥60/37–59→H2、22–36→H3、19–21→加粗导语、15–18→正文、≤14→`<details>`
-- [ ] `visual_md` 用文本层 span 重建正文；显式断言 md 里无 pdfplumber 表格残留（R21）
-- [ ] `sanitize` 落 `md_post.py`，`render_page_png`/`heading_level`/`visual_md` 留 `pdf_layer.py`（R24）
-- [ ] 丢字校验：视觉模式降为 warning，文本模式仍硬阻断（R6）
-- [ ] 顺手收 Task 2 deferred：`pdf_layer.py:168` 单边形状读取失败要判 unmeasured；`page_pt` 采样守卫
+- [x] `render_page_png(scale=1.0)` + `heading_level` 字号分层：≥37（含 37–59）→H2、22–36→H3、19–21→加粗导语、15–18→正文、≤14→`<details>` 折叠；H1 与 H4 永不产出
+- [x] `visual_md` 用文本层 span 重建正文 + 每页整页 PNG；显式断言 md 里无 pdfplumber 表格残留（R21）
+- [x] `sanitize` 落 `md_post.py`，`render_page_png`/`heading_level`/`visual_md` 留 `pdf_layer.py`（R24）
+- [x] 丢字校验：视觉模式降为 warning，文本模式仍硬阻断（R6）
+- [x] 视觉模式下 U+FFFD 同样降为 warning（`checks.replacement_soft`）——手册实测 2 处来自被裁字形，整页图已承载（R28）
+- [x] 顺手收 Task 2 deferred：单边形状读取失败判 unmeasured（四维度全读到才算画像）；`page_pt` 采样守卫
+- [x] 基线复测（设计稿 17 页 / 手册 33 页）：视觉模式 `images == pdf_pages`、`--pdf-mode text` 下 `cjk_source_chars=546`、三条全部 exit 0
 
 ### Task 5 图片出口与体积阈值
 

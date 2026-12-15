@@ -129,6 +129,21 @@ def main() -> None:
             fail(f"checks.ocr_ran 缺失或不是布尔：{checks.get('ocr_ran')!r}")
         if args.mode in ("enhanced", "cjk") and report.get("pdf_mode") != "text":
             fail(f"纯文本夹具被判成视觉主导：pdf_mode={report.get('pdf_mode')!r}")
+        for key in ("pdf_cid_tokens", "pdf_radical_chars"):
+            if checks.get(key, 0) != 0:
+                fail(f"字形污染没清干净：checks.{key}={checks.get(key)}")
+        if args.mode == "visual":
+            if report.get("pdf_mode") != "visual":
+                fail(f"--pdf-mode visual 没生效：pdf_mode={report.get('pdf_mode')!r}")
+            pages = checks.get("pdf_pages", -1)
+            if pages <= 0:
+                fail(f"视觉模式读不出页数：pdf_pages={pages}")
+            if report.get("images", 0) < pages:
+                fail(f"整页图少于页数：images={report.get('images')} < pdf_pages={pages}")
+            expect(md, ["data:image/png;base64,", "<!-- 第 1 页 -->", "<!-- 第 2 页 -->"])
+            forbid(md, ["##### ", "(cid:"])
+            if report.get("table_lines"):
+                fail(f"视觉模式不该再还原表格：table_lines={report['table_lines']}")
 
     print(f"OK: {args.format}/{args.mode} -> {args.md}")
 

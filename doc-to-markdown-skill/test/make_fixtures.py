@@ -320,6 +320,23 @@ def make_visual_pdf(path: Path) -> bool:
     return True
 
 
+def make_dirty_pdf(path: Path) -> bool:
+    """字形污染夹具：文本层里带 (cid:N) 令牌、部首补充区码位与被空格切开的中文。
+
+    `(cid:12)` 是 pdfplumber 在字体缺 ToUnicode 映射时吐出的内部字符 id，本机造不出真实缺映射的
+    字体，于是把令牌原样画进文本层 —— sanitize 处理的是字符串形态，污染从哪来不影响它该做的改写。
+    """
+    if pymupdf is None:
+        return _skip_without_pymupdf()
+    doc = pymupdf.open()
+    page = doc.new_page(width=800, height=600)
+    page.insert_text((40, 90), "物 流 样 式 与 UI 规范", fontname="china-s", fontsize=48)
+    page.insert_text((40, 160), "⼀ 级 方 案 ⻏ 侧 (cid:12) 残留", fontname="china-s", fontsize=16)
+    doc.save(str(path))
+    doc.close()
+    return True
+
+
 def make_broken_pdf(path: Path) -> None:
     """%PDF 头 + 垃圾字节：markitdown 容忍并产出文本，PyMuPDF 直接拒开。"""
     path.write_bytes(b"%PDF-1.4\n" + b"\x00 broken \xff body" * 8)

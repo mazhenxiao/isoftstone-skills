@@ -14,6 +14,7 @@ convert.py 只做编排，所有 PyMuPDF 调用集中在本模块。`import pymu
 
 from __future__ import annotations
 
+import base64
 import importlib.util
 import re
 import statistics
@@ -34,6 +35,14 @@ VISUAL_CHARS_MAX = 600
 WARNING_NO_PYMUPDF = "未安装 PyMuPDF：PDF 中文覆盖校验与视觉模式已跳过，当前仅 markitdown 文本。"
 WARNING_CANNOT_OPEN = "PyMuPDF 打不开这份 PDF（可能已损坏或使用了不支持的编码）：中文覆盖校验未执行。"
 WARNING_LOCKED = "这份 PDF 设了打开密码，PyMuPDF 读不出文本层：中文覆盖校验未执行。"
+# 字号分层（黑板结论 + 计划 Task 4）：>=H2_PT 归二级标题，>=H3_PT 归三级，
+# >=LEAD_PT 算加粗导语，>NOTE_PT 算正文，<=NOTE_PT 折进 <details>。
+# 37–59 是黑板没覆盖的一档：设计稿里只出现在跨页大标题，与 60 同级归 H2。
+HEADING_H2_PT = 37
+HEADING_H3_PT = 22
+LEAD_PT = 19
+NOTE_PT = 14
+
 WARNING_NO_TEXT = "PyMuPDF 打开了这份 PDF，但文本层为空（扫描件或文本层损坏）：中文覆盖校验未执行。"
 
 _WHITESPACE_RE = re.compile(r"\s")
@@ -165,7 +174,10 @@ def profile(doc) -> dict[str, int | float] | None:
                 pass
     except Exception:
         pass
-    if not chars or not (drawings or images):
+    # 四个维度都得真读到才算画像。只挡"全空"是不够的：get_drawings() 逐页失败而 get_images()
+    # 正常时，drawings_median 会是伪造的 0，is_visual 少一个 OR 输入还查不出来（门禁 R23 后的
+    # 同源问题）。宁可返回 None 让调用方出警告走文本模式，也不拿伪造值判视觉主导。
+    if not (chars and drawings and images and widths):
         return None
     return {
         "pages": pages,
@@ -181,3 +193,104 @@ def is_visual(p: dict[str, int | float]) -> bool:
     if p["chars_median"] >= VISUAL_CHARS_MAX:
         return False
     return p["drawings_median"] >= VISUAL_DRAWINGS_MIN or p["images_median"] >= VISUAL_IMAGES_MIN
+
+
+# ---------------------------------------------------------------- 视觉主导输出
+#
+# 设计稿型 PDF 的信息主体在矢量图形里：文本层每页只有几十到一千多字符，而位图一张都不外
+# （实测手册每页 5 张、设计稿单页最多 206 张内嵌位图，转出的 md 里 data:image 恒为 0）。
+# 所以视觉模式**文本与整页图并存**：只导图会得到不可检索的 base64 堆，只导文本就丢图形信息。
+
+def render_page_png(doc, index: int, scale: float = 1.0) -> bytes:
+    """整页渲染为 PNG 字节。任何一页渲染失败返回 b"" —— 一页坏不能拖垮整份输出。"""
+    pymupdf = import_pymupdf()
+    if doc is None or pymupdf is None:
+        return b""
+    try:
+        page = doc.load_page(index)
+        matrix = pymupdf.Matrix(scale, scale)
+        return page.get_pixmap(matrix=matrix, alpha=False).tobytes("png")
+    except Exception:
+        return b""
+
+
+def heading_level(size) -> int:
+    """字号（pt）→ 标题层级：2 / 3 / 0。0 = 不进标题层（导语、正文、标注都算 0）。
+
+    None、0、负数、非数字一律 0：设计稿首页只有 1 个字号档、7 个字符，必须能空手而归。
+    """
+    try:
+        value = float(size)
+    except (TypeError, ValueError):
+        return 0
+    if value >= HEADING_H2_PT:
+        return 2
+    if value >= HEADING_H3_PT:
+        return 3
+    return 0
+
+
+def _page_lines(doc, index: int) -> list[tuple[float, str]]:
+    """页内按 y、x 排序的文本行，每行取该行最大的字号定层级。
+
+    取 max 而不是首 span：设计稿里"大标题 + 同行小注"很常见，按首 span 定级会把整行降成正文。
+    读不出内容返回空表，不抛异常。
+    """
+    try:
+        raw = doc.load_page(index).get_text("dict")
+    except Exception:
+        return []
+    lines = []
+    for block in raw.get("blocks") or []:
+        for line in block.get("lines") or []:
+            spans = line.get("spans") or []
+            text = "".join(str(span.get("text") or "") for span in spans).strip()
+            if not text:
+                continue
+            try:
+                size = max(float(span.get("size") or 0) for span in spans)
+            except (TypeError, ValueError):
+                size = 0.0
+            try:
+                top = float((line.get("bbox") or (0, 0, 0, 0))[1]) // 8 * 8
+            except (TypeError, ValueError, IndexError):
+                top = 0.0
+            lines.append((top, text, size))
+    lines.sort(key=lambda item: item[0])
+    return [(size, text) for _, text, size in lines]
+
+
+def visual_md(doc) -> str:
+    """视觉主导 PDF 的 Markdown：每页 = 分层正文 + 该页整页 PNG，页序稳定。
+
+    正文来自文本层 span（带字号），所以输出里不会有 pdfplumber 推断出的表格残留：
+    设计稿那些"把状态数量切成单字"的假网格，在视觉模式下本来就该由整页图承载。
+    """
+    if doc is None:
+        return ""
+    parts: list[str] = []
+    for index in range(page_count(doc)):
+        notes: list[str] = []
+        chunk = [f"<!-- 第 {index + 1} 页 -->"]
+        for size, text in _page_lines(doc, index):
+            level = heading_level(size)
+            if level:
+                chunk.append(f"{'#' * level} {text}")
+            elif size > NOTE_PT:
+                chunk.append(f"**{text}**" if size >= LEAD_PT else text)
+            else:
+                notes.append(text)
+        if notes:
+            chunk.append(
+                f"<details>\n<summary>标注文本（≤{NOTE_PT}pt，共 {len(notes)} 条）</summary>\n\n"
+                + "\n\n".join(notes)
+                + "\n\n</details>"
+            )
+        png = render_page_png(doc, index)
+        if png:
+            data = base64.b64encode(png).decode("ascii")
+            chunk.append(f"![第 {index + 1} 页 整页](data:image/png;base64,{data})")
+        else:
+            chunk.append(f"<!-- 第 {index + 1} 页 整页渲染失败，仅保留文本层 -->")
+        parts.append("\n\n".join(chunk))
+    return "\n\n".join(parts) + "\n"

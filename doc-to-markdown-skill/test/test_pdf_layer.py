@@ -73,8 +73,8 @@ def warnings_with(report: dict, needle: str) -> list[str]:
     return [w for w in report["warnings"] if needle in w]
 
 
-# Task 4 才落地整页图与层级还原，此前 visual 分支只报告判定结果。
-VISUAL_PENDING = "视觉主导：整页图与层级还原在 Task 4 落地，当前仍为文本输出"
+# Task 4 落地后，visual 分支的正文由文本层 span 按字号分层重建 + 每页整页 PNG。
+VISUAL_BUILT = "视觉主导：正文按字号分层重建"
 
 
 @contextlib.contextmanager
@@ -456,13 +456,22 @@ class ProfileTest(unittest.TestCase):
         pages = [
             FakePage("x" * 30, drawings=40, images=1, fails=("drawings",)),
             FakePage("x" * 50, drawings=60, images=3, fails=("drawings",)),
+            FakePage("x" * 90, drawings=80, images=5),
         ]
         profile = pdf_layer.profile(FakeDoc(pages))
         self.assertIsNotNone(profile)
-        self.assertEqual(profile["pages"], 2)
-        self.assertEqual(profile["chars_median"], 40)     # 两页的字符数都还在
-        self.assertEqual(profile["images_median"], 2.0)   # 没失败的那一项照常统计
-        self.assertEqual(sum(page.reads for page in pages), 2)
+        self.assertEqual(profile["pages"], 3)
+        self.assertEqual(profile["chars_median"], 50)     # 三页的字符数都还在
+        self.assertEqual(profile["drawings_median"], 80)  # 失败的两页只是少证据，不伪造 0
+        self.assertEqual(profile["images_median"], 3)     # 没失败的那一项照常统计
+        self.assertEqual(sum(page.reads for page in pages), 3)
+
+    def test_shape_dimension_never_measured_is_no_profile(self):
+        # 采样窗口里 get_drawings() 每页都失败时，drawings_median 是伪造的 0：is_visual 少一个 OR
+        # 输入还查不出来。判 unmeasured（None），让调用方出警告走文本模式（R23 同源）。
+        self.assertIsNone(pdf_layer.profile(FakeDoc([
+            FakePage("x" * 30, drawings=50, images=2, fails=("drawings",)) for _ in range(2)
+        ])))
 
     def test_page_without_text_sample_is_no_profile(self):
         # 文本维度一个都没读到 → chars_median 会是"空的 0"，逃生阀失效，不许当成测量结果。
@@ -583,9 +592,9 @@ class PdfModeRoutingTest(unittest.TestCase):
         report = convert.new_report(kind="pdf")
         md, _ = convert.convert_pdf(self.visual_pdf, "off", report)
         self.assertEqual(report["pdf_mode"], "visual")
-        self.assertIn(VISUAL_PENDING, report["warnings"])
-        # 本任务只判定不产出：visual 分支仍是文本输出，没有整页 PNG
-        self.assertNotIn("data:image", md)
+        self.assertTrue(warnings_with(report, VISUAL_BUILT), report["warnings"])
+        # Task 4 起 visual 分支真的产出整页图：判定不再只是报告，图片必须落进 md。
+        self.assertEqual(md.count("data:image/png;base64,"), 2)   # 两页夹具 == 两张整页图
         self.assertIn("物流样式规范大标题", md)
 
     def test_forced_text_overrides_visual_profile(self):
@@ -598,7 +607,7 @@ class PdfModeRoutingTest(unittest.TestCase):
         report = convert.new_report(kind="pdf")
         convert.convert_pdf(self.cjk_pdf, "off", report, "visual")
         self.assertEqual(report["pdf_mode"], "visual")
-        self.assertIn(VISUAL_PENDING, report["warnings"])
+        self.assertTrue(warnings_with(report, VISUAL_BUILT), report["warnings"])
 
     def test_ocr_success_preempts_visual_for_scan(self):
         # 扫描件：文本层为空 → 先 OCR；OCR 出了文本就不再整页截图（同一页不交两遍）。
@@ -749,7 +758,7 @@ class ProfileCostTest(unittest.TestCase):
             convert.convert_pdf(self.cjk_pdf, "off", report, "visual")
         self.assertEqual(calls, [])
         self.assertEqual(report["pdf_mode"], "visual")
-        self.assertIn(VISUAL_PENDING, report["warnings"])
+        self.assertTrue(warnings_with(report, VISUAL_BUILT), report["warnings"])
 
     def test_successful_ocr_never_profiles(self):
         # 页数（doc.page_count）是扫描件阈值唯一的输入（R19）：profile() 不在场也照样判出
@@ -1087,6 +1096,309 @@ class GateWiringTest(unittest.TestCase):
         self.assertIsInstance(report["checks"]["pdf_tables_dropped"], int)
 
 
+# ---------------------------------------------------------------- Task 4：视觉模式与字形清洗
+
+HEADING_TIERS = (
+    (96, 2), (64, 2), (60, 2), (59, 2), (48, 2), (37, 2),   # 37–59 是黑板没覆盖的一档，归 H2
+    (36, 3), (28, 3), (22, 3),          # 22–36 → H3
+    (21, 0), (19, 0),                   # 19–21 加粗导语：不是标题层
+    (18, 0), (15, 0),                   # 15–18 正文
+    (14, 0), (12, 0), (8, 0), (0, 0), (-4, 0),   # <=14 折进 <details>
+)
+
+
+class HeadingTierTest(unittest.TestCase):
+    """字号阶梯的边界。37 与 22 是两个档位切换点，36/21 必须落在下面一档。"""
+
+    def test_ladder_boundaries(self):
+        for size, expected in HEADING_TIERS:
+            with self.subTest(size=size):
+                self.assertEqual(pdf_layer.heading_level(size), expected)
+
+    def test_heading_level_never_reaches_h1_or_h4(self):
+        # 整页图模式下 H1 留给文档标题、H4 以下没有意义；导语与标注靠 LEAD_PT / NOTE_PT 分层，不占标题位。
+        self.assertEqual({pdf_layer.heading_level(size) for size, _ in HEADING_TIERS}, {0, 2, 3})
+
+    def test_heading_level_survives_unusable_sizes(self):
+        for junk in (None, "", "big", [], float("nan")):
+            with self.subTest(junk=repr(junk)):
+                self.assertEqual(pdf_layer.heading_level(junk), 0)
+
+    def test_tier_constants_are_pinned(self):
+        # 与视觉判据、门槛阈值同一套纪律：分层数字具名入库，改口径只改这里。
+        self.assertEqual(
+            (pdf_layer.HEADING_H2_PT, pdf_layer.HEADING_H3_PT, pdf_layer.LEAD_PT, pdf_layer.NOTE_PT),
+            (37, 22, 19, 14),
+        )
+
+
+class SanitizeTest(unittest.TestCase):
+    """三类字形污染：清掉多少、漏下多少、代码块一律不碰。"""
+
+    def test_cid_tokens_are_removed_and_counted(self):
+        md, stats = md_post.sanitize("物流 (cid:12) 规范 (cid:7)\n")
+        self.assertEqual(md, "物流规范\n")
+        self.assertEqual(stats["pdf_cid_tokens"], 2)
+        self.assertNotIn("(cid:", md)
+
+    def test_radicals_are_normalized_when_a_mapping_exists(self):
+        # U+2F00 KANGXI RADICAL ONE → U+4E00 一（NFKC 可达）；U+2E8F ⻏ 无映射，只能留残留。
+        md, stats = md_post.sanitize("⼀ ⼝ 混排\n")
+        self.assertIn("一", md)
+        self.assertIn("口", md)
+        self.assertEqual(stats["pdf_radical_chars"], 0)
+        md2, stats2 = md_post.sanitize("⻏\n")
+        self.assertIn("⻏", md2)
+        self.assertEqual(stats2["pdf_radical_chars"], 1)
+
+    def test_spaced_cjk_is_merged_and_counted_as_fixes(self):
+        md, stats = md_post.sanitize("物 流 样 式 与 UI 规范\n")
+        self.assertEqual(md, "物流样式与 UI 规范\n")
+        self.assertEqual(stats["pdf_spaced_cjk"], 4)   # 修掉的处数，不是阈值告警
+        self.assertIn("UI 规范", md)                    # 英文与数字侧的空格是排版，不动
+
+    def test_clean_markdown_is_returned_untouched(self):
+        md = "# 标题\n\n一段正常的中文正文。\n| 状态 | 数量 |\n| --- | --- |\n| 已发布 | 12 |\n"
+        out, stats = md_post.sanitize(md)
+        self.assertEqual(out, md)
+        self.assertEqual(stats, {"pdf_cid_tokens": 0, "pdf_radical_chars": 0, "pdf_spaced_cjk": 0})
+
+    def test_code_blocks_are_never_rewritten(self):
+        # 围栏里的竖线与中文是原文内容，清洗它们等于改用户的代码。
+        src = "```text\n物 流 (cid:1) ⼀\n```\n\n~~~\n样 式\n~~~\n\n    排 版\n"
+        out, stats = md_post.sanitize(src)
+        self.assertEqual(out, src)
+        self.assertEqual(sum(stats.values()), 0)
+
+
+@unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：整页渲染用例跳过")
+class RenderPngTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempdir()
+        cls.visual_pdf = cls.tmp / "visual.pdf"
+        make_fixtures.make_visual_pdf(cls.visual_pdf)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_png_magic_bytes_and_scale_changes_size(self):
+        doc = pdf_layer.open_pdf(self.visual_pdf)
+        try:
+            one = pdf_layer.render_page_png(doc, 0)
+            two = pdf_layer.render_page_png(doc, 0, scale=2.0)
+        finally:
+            doc.close()
+        self.assertEqual(one[:8], b"\x89PNG\r\n\x1a\n")
+        self.assertGreater(len(two), len(one))
+
+    def test_unusable_input_returns_empty_instead_of_raising(self):
+        self.assertEqual(pdf_layer.render_page_png(None, 0), b"")
+        doc = pdf_layer.open_pdf(self.visual_pdf)
+        try:
+            self.assertEqual(pdf_layer.render_page_png(doc, 999), b"")   # 越界页号
+        finally:
+            doc.close()
+
+
+@unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：visual_md 用例跳过")
+class VisualMdTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempdir()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def test_pages_get_one_image_each_in_page_order(self):
+        make_fixtures.make_visual_pdf(self.tmp / "visual.pdf")
+        doc = pdf_layer.open_pdf(self.tmp / "visual.pdf")
+        try:
+            md = pdf_layer.visual_md(doc)
+        finally:
+            doc.close()
+        self.assertEqual(md.count("data:image/png;base64,"), 2)   # 页数 == 图数
+        self.assertLess(md.index("第 1 页"), md.index("第 2 页"))          # 页序稳定
+        self.assertIn("## ", md)
+        self.assertNotIn("##### ", md)
+        self.assertIn("<details>", md)                                    # 12pt 的标注折起来
+        self.assertEqual(md.count("<details>"), md.count("</details>"))   # 配平
+
+    def test_text_and_image_coexist(self):
+        # 只导图 = 不可检索的 base64 堆；只导文本 = 丢掉矢量画板信息。两者必须在同一页里并存。
+        make_fixtures.make_visual_pdf(self.tmp / "visual.pdf")
+        doc = pdf_layer.open_pdf(self.tmp / "visual.pdf")
+        try:
+            md = pdf_layer.visual_md(doc)
+        finally:
+            doc.close()
+        self.assertIn("## 物流样式规范大标题", md)
+        self.assertIn("### 小节标题文字", md)
+        self.assertIn("data:image/png;base64,", md)
+
+    def test_no_pdfplumber_table_survives_visual_mode(self):
+        # R21：视觉模式的正文来自文本层 span，不是 markitdown 的表格推断 —— 设计稿那 237 行假网格
+        # 在这里必须一张都不剩（Task 3 的门槛在 visual 分支不跑，靠的就是这一点）。
+        make_fixtures.make_grid_pdf(self.tmp / "grid.pdf")
+        doc = pdf_layer.open_pdf(self.tmp / "grid.pdf")
+        try:
+            md = pdf_layer.visual_md(doc)
+        finally:
+            doc.close()
+        self.assertEqual(table_lines(md), [])
+        self.assertIn("状态", md)                                         # 内容还在，只是不再是表格
+
+    def test_failed_page_render_says_so_instead_of_lying(self):
+        # 整页渲染失败时必须留痕：读者看到"只有文本层"才知道图不在了，而不是以为本来就两张图。
+        real = pdf_layer.render_page_png
+        pdf_layer.render_page_png = lambda doc, index, scale=1.0: b""
+        try:
+            make_fixtures.make_visual_pdf(self.tmp / "visual.pdf")
+            doc = pdf_layer.open_pdf(self.tmp / "visual.pdf")
+            try:
+                md = pdf_layer.visual_md(doc)
+            finally:
+                doc.close()
+        finally:
+            pdf_layer.render_page_png = real
+        self.assertNotIn("data:image", md)
+        self.assertEqual(md.count("整页渲染失败，仅保留文本层"), 2)
+
+    def test_no_document_yields_no_markdown(self):
+        self.assertEqual(pdf_layer.visual_md(None), "")
+
+
+@unittest.skipUnless(pdf_layer.HAVE_PYMUPDF, "未安装 PyMuPDF：视觉接线用例跳过")
+class VisualWiringTest(unittest.TestCase):
+    """--pdf-mode visual 走完 convert_pdf：图片计数、假表格消失、污染清洗、退出码口径。"""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempdir()
+        cls.visual_pdf = cls.tmp / "visual.pdf"
+        make_fixtures.make_visual_pdf(cls.visual_pdf)
+        cls.grid_pdf = cls.tmp / "grid.pdf"
+        make_fixtures.make_grid_pdf(cls.grid_pdf)
+        cls.dirty_pdf = cls.tmp / "dirty.pdf"
+        if not make_fixtures.make_dirty_pdf(cls.dirty_pdf):
+            raise unittest.SkipTest("未安装 PyMuPDF：字形污染夹具造不出来")
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_visual_mode_delivers_page_images(self):
+        report = convert.new_report(kind="pdf")
+        md, source = convert.convert_pdf(self.visual_pdf, "off", report, "visual")
+        convert.analyze(md, source, report)
+        self.assertEqual(report["pdf_mode"], "visual")
+        self.assertEqual(report["images"], 2)                    # analyze 的顶层计数 == 页数
+        self.assertEqual(report["checks"]["pdf_tables_dropped"], -1)
+        self.assertGreater(report["base64_chars"], 0)
+        self.assertTrue(warnings_with(report, "视觉主导"), report["warnings"])
+        self.assertTrue(source, "文本层仍要作为中文覆盖的比对基线")
+
+    def test_visual_mode_has_no_fake_tables(self):
+        report = convert.new_report(kind="pdf")
+        md, source = convert.convert_pdf(self.grid_pdf, "off", report, "visual")
+        convert.analyze(md, source, report)
+        self.assertEqual(table_lines(md), [])
+        self.assertEqual(report["table_lines"], 0)               # 假网格不再计入读者看到的表格行数
+
+    def test_both_modes_clean_glyph_pollution(self):
+        for mode in ("visual", "text"):
+            with self.subTest(mode=mode):
+                report = convert.new_report(kind="pdf")
+                md, source = convert.convert_pdf(self.dirty_pdf, "off", report, mode)
+                convert.analyze(md, source, report)
+                self.assertNotIn("(cid:", md)
+                self.assertGreater(report["checks"]["pdf_cid_tokens"], 0)
+                self.assertGreater(report["checks"]["pdf_spaced_cjk"], 0)
+                self.assertTrue(warnings_with(report, "cid"), report["warnings"])
+
+    def test_unrenderable_visual_document_falls_back_to_text(self):
+        # 整页渲染拿不出内容时不能交一份只有页号的空壳：回退文本模式，门槛照常跑，报告说实话。
+        real = pdf_layer.visual_md
+        pdf_layer.visual_md = lambda doc: ""
+        try:
+            report = convert.new_report(kind="pdf")
+            md, source = convert.convert_pdf(self.grid_pdf, "off", report, "visual")
+        finally:
+            pdf_layer.visual_md = real
+        convert.analyze(md, source, report)
+        self.assertEqual(report["pdf_mode"], "text")
+        self.assertTrue(warnings_with(report, "已回退文本模式输出"), report["warnings"])
+        self.assertEqual(report["checks"]["pdf_tables_dropped"], 1)
+        self.assertIn(md_post.TABLE_MARKER, md)
+
+    def test_text_mode_still_gates_tables_before_sanitize(self):
+        # 顺序是契约：门槛先降级（把竖线拿走），清洗后合并中文空格。反过来做会把假表格当正文合并。
+        report = convert.new_report(kind="pdf")
+        md, source = convert.convert_pdf(self.grid_pdf, "off", report, "text")
+        convert.analyze(md, source, report)
+        self.assertEqual(report["checks"]["pdf_tables_dropped"], 1)
+        self.assertIn(md_post.TABLE_MARKER, md)
+
+
+class MissingGlyphSeverityTest(unittest.TestCase):
+    """R6：丢字在文本模式硬阻断、在视觉模式降为警告。不靠夹具造丢字，直接喂 analyze()。"""
+
+    def analyze(self, pdf_mode: str) -> dict:
+        report = convert.new_report(kind="pdf")
+        report["pdf_mode"] = pdf_mode
+        convert.analyze("# 标题\n\n物流样式\n", "物流样式规范", report)
+        return report
+
+    def test_text_mode_missing_glyphs_blocks(self):
+        report = self.analyze("text")
+        self.assertEqual(report["checks"]["cjk_missing_count"], 2)     # 源文本有、md 里没有的「规」「范」
+        self.assertFalse(report["checks"]["cjk_missing_soft"])
+        self.assertTrue(convert.has_blocking_issues(report))
+
+    def test_visual_mode_missing_glyphs_warns_but_passes(self):
+        report = self.analyze("visual")
+        self.assertEqual(report["checks"]["cjk_missing_count"], 2)     # 数字照实记，不藏
+        self.assertTrue(report["checks"]["cjk_missing_soft"])
+        self.assertFalse(convert.has_blocking_issues(report))           # 整页图已承载内容
+        self.assertTrue(warnings_with(report, "整页图"), report["warnings"])
+
+    def test_visual_softening_does_not_touch_other_blockers(self):
+        # 阻断条件只增不减（Global Constraint 4）：软化仅限「文本层缺陷」这一类。乱码片段是编码
+        # 层面判错的证据，整页图救不回来，视觉模式下也必须阻断。
+        report = convert.new_report(kind="pdf")
+        report["pdf_mode"] = "visual"
+        convert.analyze("正文 锟斤拷 中文\n", "正文中文", report)
+        self.assertTrue(report["checks"]["mojibake_hints"])
+        self.assertTrue(convert.has_blocking_issues(report))
+
+    def test_visual_mode_unmapped_glyph_warns_but_passes(self):
+        # R28：手册实测 2 个 U+FFFD 来自被裁字形，整页图里有这个字，不该阻断交付。
+        report = convert.new_report(kind="pdf")
+        report["pdf_mode"] = "visual"
+        convert.analyze("### 常见问题\n\nIDAAS认证\ufffd\n\n本地认证\ufffd\n", "常见问题 IDAAS认证 本地认证", report)
+        self.assertEqual(report["checks"]["replacement_chars"], 2)   # 数字照实记，不藏
+        self.assertTrue(report["checks"]["replacement_soft"])
+        self.assertFalse(convert.has_blocking_issues(report))
+        self.assertTrue(warnings_with(report, "整页图"), report["warnings"])
+
+    def test_text_mode_unmapped_glyph_still_blocks(self):
+        report = convert.new_report(kind="pdf")
+        report["pdf_mode"] = "text"
+        convert.analyze("IDAAS认证\ufffd\n", "IDAAS认证", report)
+        self.assertFalse(report["checks"]["replacement_soft"])
+        self.assertTrue(convert.has_blocking_issues(report))
+
+    def test_other_formats_keep_blocking_on_replacement_chars(self):
+        report = convert.new_report(kind="docx")
+        convert.analyze("表格\ufffd 内容\n", "表格内容", report)
+        self.assertFalse(report["checks"]["replacement_soft"])
+        self.assertTrue(convert.has_blocking_issues(report))
+
+    def test_non_pdf_formats_are_unaffected(self):
+        report = convert.new_report(kind="docx")
+        convert.analyze("# 标题\n\n物流样式\n", "物流样式规范", report)
+        self.assertFalse(report["checks"]["cjk_missing_soft"])
+        self.assertTrue(convert.has_blocking_issues(report))
+
+
 class PdfModeCliTest(unittest.TestCase):
     """--pdf-mode 是 CLI 契约的一部分：能解析、能拒绝、能透传到报告。"""
 
@@ -1116,7 +1428,7 @@ class PdfModeCliTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         report = json.loads(result.stdout)
         self.assertEqual(report["pdf_mode"], "visual")
-        self.assertIn(VISUAL_PENDING, report["warnings"])
+        self.assertTrue(warnings_with(report, VISUAL_BUILT), report["warnings"])
 
 
 class DesignSampleTest(unittest.TestCase):
@@ -1142,6 +1454,12 @@ class DesignSampleTest(unittest.TestCase):
         # 实测本机设计稿样例：源 546 种、输出 546 种、missing=0。计划基线里的「输出 359 种」
         # 未能复现（359 恰好是手册样例的源种类数，疑为誊写串行），故此处断言"覆盖被真实测量"
         # 而非"必然丢字"——后者会随 markitdown 版本波动而假红。
+
+        # Task 4 在这份真实设计稿上要看到的效果：修复前 --strict 全绿而 images 恒为 0。
+        self.assertEqual(report["pdf_mode"], "visual")
+        self.assertEqual(report["images"], report["checks"]["pdf_pages"])
+        self.assertGreaterEqual(report["images"], 17)
+        self.assertEqual(report["table_lines"], 0)   # 237 行假网格不再冒充表格结构
 
 
 if __name__ == "__main__":

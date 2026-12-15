@@ -8,6 +8,7 @@ PDF 通道共用这一份表格判定，GFM 口径不会分叉。
 from __future__ import annotations
 
 import re
+import unicodedata
 
 # 判据阈值（计划 Task 3：fill >= 0.6 and 空列 == 0 and 单字列占比 < 0.5）。
 # 要改判定只改这两个数，单测钉的就是它们。
@@ -204,3 +205,88 @@ def gate_tables(md: str) -> tuple[str, int, str | None]:
             out.append("")
     warning = WARNING_UNCLOSED_FENCE if unclosed else None
     return "\n".join(out), dropped, warning
+
+
+# ---------------------------------------------------------------- 字形污染清洗
+#
+# markitdown/pdfplumber 从 PDF 抠字时会漏下三类脏东西，全是"读者看不出来、复制出来不能用"：
+#   - `(cid:12)`：字体没有 ToUnicode 映射时 pdfplumber 吐的内部字符 id
+#   - 部首补充区码位（U+2E80–U+2FDF）：字形回退产物，`⼀`(U+2F00) 本该是 `一`(U+4E00)
+#   - `物 流 样 式`：PDF 按字形定位插的空格被当成真空格，中文词被切碎
+# 两种 PDF 模式都要过这道工序：它们在文本层提取这一层是同一个来源。
+
+CID_TOKEN_RE = re.compile(r"\(cid:\d+\)")
+RADICAL_MIN, RADICAL_MAX = 0x2E80, 0x2FDF
+_CJK_CLASS = "".join(
+    f"{chr(o)}-{chr(hi)}"
+    for o, hi in ((0x3400, 0x4DBF), (0x4E00, 0x9FFF), (0xF900, 0xFAFF), (0x20000, 0x2FA1F))
+)
+_SPACES_RE = re.compile(r" {2,}")
+_SPACED_CJK_RE = re.compile(f"[{_CJK_CLASS}](?: {{1,2}})[{_CJK_CLASS}]")
+
+
+def is_radical_char(ch: str) -> bool:
+    """部首补充区 / Kangxi 部首区码位（正常中文排版不会出现）。"""
+    return RADICAL_MIN <= ord(ch) <= RADICAL_MAX
+
+
+def _normalize_radicals(text: str) -> tuple[str, int]:
+    """能靠 NFKC 映射回规范汉字的就改，改不动的原样留着并计入残留。"""
+    kept = []
+    residue = 0
+    for ch in text:
+        if not is_radical_char(ch):
+            kept.append(ch)
+            continue
+        mapped = unicodedata.normalize("NFKC", ch)
+        if len(mapped) == 1 and is_cjk_char(mapped):
+            kept.append(mapped)
+        else:
+            kept.append(ch)
+            residue += 1
+    return "".join(kept), residue
+
+
+def _join_spaced_cjk(text: str) -> tuple[str, int]:
+    """合并中文之间被字形定位插出来的空格。
+
+    只碰 CJK↔CJK 的 1–2 个空格，且必须**反复**替换：`物 流 样 式` 一次替换只吃掉第一处，
+    不循环就只剩 `物流 样式`。英文排版（`Hello World`）与非 CJK 两侧一律不动。
+    """
+    joined = text
+    merges = 0
+    while True:
+        step = _SPACED_CJK_RE.sub(lambda m: m.group(0)[0] + m.group(0)[-1], joined)
+        if step == joined:
+            return joined, merges
+        merges += len(_SPACED_CJK_RE.findall(joined))
+        joined = step
+
+
+def sanitize(md: str) -> tuple[str, dict]:
+    """清掉三类字形污染，返回 (改写后的 md, 统计)。
+
+    统计口径（Task 6 要写进 SKILL.md，别读成同一个意思）：
+      - `pdf_cid_tokens`  清掉的 (cid:N) 令牌数（清完后输出里为 0）
+      - `pdf_radical_chars` **残留**的部首区码位数，0 才算干净（能 NFKC 归一的已就地归一）
+      - `pdf_spaced_cjk`  合并掉的中文内部空格处数
+    代码围栏与缩进代码里的内容一个字节都不改：那是原文，不是提取污染。
+    """
+    lines = md.split("\n")
+    code, _ = code_flags(lines)
+    stats = {"pdf_cid_tokens": 0, "pdf_radical_chars": 0, "pdf_spaced_cjk": 0}
+    for index, line in enumerate(lines):
+        if code[index] or not line.strip():
+            continue
+        cleaned, hits = CID_TOKEN_RE.subn("", line)
+        if hits:
+            # 令牌删掉后剩下的空格是提取残骸，不是排版：连续的会挤歪中文合并判据，
+            # 行尾两个空格在 CommonMark 里还是硬换行。只在真的删过东西的行上收拾。
+            cleaned = _SPACES_RE.sub(" ", cleaned).rstrip()
+        cleaned, residue = _normalize_radicals(cleaned)
+        cleaned, merges = _join_spaced_cjk(cleaned)
+        stats["pdf_cid_tokens"] += hits
+        stats["pdf_radical_chars"] += residue
+        stats["pdf_spaced_cjk"] += merges
+        lines[index] = cleaned
+    return "\n".join(lines), stats

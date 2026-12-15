@@ -36,5 +36,7 @@ run_case pdf hello.pdf enhanced --strict
 # 装了 poppler+tesseract 的机器上 OCR 会整页替换输出，本用例要测的是画像判定，故关掉。
 run_case pdf cjk.pdf cjk --strict --ocr off
 run_case docx complex.docx simple --simple
+# visual 夹具是矢量重的设计稿形态：整页图必须补上（此前 images 恒为 0）。
+run_case pdf visual.pdf visual --strict --ocr off --pdf-mode visual
 
 echo "全部通过"

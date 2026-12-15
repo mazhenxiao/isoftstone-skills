@@ -638,10 +638,12 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto")
         if doc is None:
             label, warning = pdf_layer.text_source(None, "")
             pages = 0
+            report["checks"]["pdf_pages"] = -1   # 没打开文档就不知道页数，未测不写 0
         else:
             source = pdf_layer.text_layer(doc)
             label, warning = pdf_layer.text_source(doc, source)
             pages = pdf_layer.page_count(doc)
+            report["checks"]["pdf_pages"] = pages
         report["checks"]["pdf_text_source"] = label
         if warning:
             report["warnings"].append(warning)
@@ -681,14 +683,11 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto")
                     "无法判定是否视觉模式，本次按文本模式输出。"
                 )
         report["pdf_mode"] = _decide_pdf_mode(pdf_mode, profile, visual_possible)
-        if report["pdf_mode"] == "visual":
-            report["warnings"].append("视觉主导：整页图与层级还原在 Task 4 落地，当前仍为文本输出")
-        elif pdf_mode == "visual":
+        if pdf_mode == "visual" and report["pdf_mode"] == "text":
             report["warnings"].append(
                 "已请求 --pdf-mode visual，但本次不能整页截图（OCR 已补齐文本层，或 PyMuPDF 打不开这份 PDF），仍按文本模式输出。"
             )
-        # 门槛只过文本分支：visual 分支的表格在 Task 4 的整页图里，没有可降级成文本的对象。
-        # 两条分支都不许写 0 冒充「查过且合格」：visual 与未闭合围栏都记 -1（未测≠0）。
+        # 门槛只过文本分支：visual 分支的表格在整页图里，没有可降级成文本的对象，记 -1（未测≠0）。
         if report["pdf_mode"] == "text":
             md, dropped, gate_warning = md_post.gate_tables(md)
             report["checks"]["pdf_tables_dropped"] = -1 if gate_warning else dropped
@@ -700,6 +699,36 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto")
                 )
         else:
             report["checks"]["pdf_tables_dropped"] = -1
+            built = pdf_layer.visual_md(doc)
+            if built.strip():
+                md = built
+                report["warnings"].append(
+                    "视觉主导：正文按字号分层重建，并为每页追加整页 PNG。表格不再还原为 GFM，改由整页图承载。"
+                )
+            else:
+                report["pdf_mode"] = "text"
+                md, dropped, gate_warning = md_post.gate_tables(md)
+                report["checks"]["pdf_tables_dropped"] = -1 if gate_warning else dropped
+                report["warnings"].append(
+                    "判定为视觉主导，但整页渲染与文本层重建都没产出可用内容，已回退文本模式输出。"
+                )
+                if gate_warning:
+                    report["warnings"].append(gate_warning)
+        # 字形污染清洗两种模式都要过：脏文本层不会因为它走了 visual 分支就变干净。
+        md, glyph_stats = md_post.sanitize(md)
+        report["checks"].update(glyph_stats)
+        if glyph_stats["pdf_cid_tokens"]:
+            report["warnings"].append(
+                f"清理了 {glyph_stats['pdf_cid_tokens']} 处 (cid:N) 令牌：这份 PDF 的字体缺 ToUnicode 映射。"
+            )
+        if glyph_stats["pdf_radical_chars"]:
+            report["warnings"].append(
+                f"输出里仍有 {glyph_stats['pdf_radical_chars']} 个部首区码位（U+2E80–U+2FDF）无法归一成规范汉字，请核对用字。"
+            )
+        if glyph_stats["pdf_spaced_cjk"]:
+            report["warnings"].append(
+                f"合并了 {glyph_stats['pdf_spaced_cjk']} 处中文字符间的空格（PDF 按字形定位插入，不是原文排版）。"
+            )
     return md, source
 
 
@@ -805,6 +834,15 @@ def analyze(md: str, source_text: str, report: dict) -> None:
     report["checks"]["replacement_chars"] = md.count(REPLACEMENT)
     report["checks"]["mojibake_hints"] = [h for h in MOJIBAKE_HINTS if h in visible]
 
+    for key, default in (
+        ("pdf_cid_tokens", 0),
+        ("pdf_radical_chars", 0),
+        ("pdf_spaced_cjk", 0),
+        ("cjk_missing_soft", False),
+        ("replacement_soft", False),
+    ):
+        report["checks"].setdefault(key, default)
+
     if source_text:
         source_cjk = {ch for ch in source_text if _is_cjk(ch)}
         output_cjk = {ch for ch in visible if _is_cjk(ch)}
@@ -819,14 +857,32 @@ def analyze(md: str, source_text: str, report: dict) -> None:
     if not md.strip():
         report["warnings"].append("输出为空，转换可能失败。")
     if report["checks"]["replacement_chars"]:
-        report["warnings"].append(
-            f"输出含 {report['checks']['replacement_chars']} 个 U+FFFD 替换字符，原文可能编码异常。"
-        )
+        # R28（Task 9 基线实测）：手册类 PDF 的文本层里，被裁掉的字形会以 U+FFFD 出现
+        # （实测 33 页手册命中 2 处："IDAAS认证\ufffd"）。视觉模式下整页 PNG 已经承载了这个字，
+        # 所以和丢字走同一条软化规则；文本模式与其他格式仍硬阻断。
+        if report.get("pdf_mode") == "visual":
+            report["checks"]["replacement_soft"] = True
+            report["warnings"].append(
+                f"输出含 {report['checks']['replacement_chars']} 个 U+FFFD 替换字符（PDF 文本层缺字形映射），"
+                "已由整页图承载：可复制文本不全，需要完整可检索文本请用 --pdf-mode text。"
+            )
+        else:
+            report["warnings"].append(
+                f"输出含 {report['checks']['replacement_chars']} 个 U+FFFD 替换字符，原文可能编码异常。"
+            )
     if report["checks"]["mojibake_hints"]:
         report["warnings"].append("检测到疑似乱码片段：" + "、".join(report["checks"]["mojibake_hints"]))
     missing_count = report["checks"].get("cjk_missing_count", 0)
     if missing_count:
-        if report.get("mode") == "simple":
+        if report.get("pdf_mode") == "visual":
+            # R6：整页 PNG 已承载页面内容，文本层缺字不再是"内容丢失"，只是"可复制文本不全"。
+            # 文本模式仍走下面的硬阻断——降级只发生在内容确实有据可查的那条分支上。
+            report["checks"]["cjk_missing_soft"] = True
+            report["warnings"].append(
+                f"文本层缺 {missing_count} 个中文字符（示例：{report['checks']['cjk_missing_sample']}），"
+                "已由整页图承载：可复制文本不全，需要完整可检索文本请用 --pdf-mode text。"
+            )
+        elif report.get("mode") == "simple":
             report["warnings"].append(
                 f"简单模式跳过了页眉/页脚/脚注/批注等内容，因此有 {missing_count} 个中文字符未出现；需要完整内容请去掉 --simple。"
             )
@@ -844,9 +900,9 @@ def has_blocking_issues(report: dict) -> bool:
     checks = report.get("checks", {})
     return bool(
         not report.get("chars")
-        or checks.get("replacement_chars")
+        or (checks.get("replacement_chars") and not checks.get("replacement_soft"))
         or checks.get("mojibake_hints")
-        or checks.get("cjk_missing_count")
+        or (checks.get("cjk_missing_count") and not checks.get("cjk_missing_soft"))
     )
 
 
