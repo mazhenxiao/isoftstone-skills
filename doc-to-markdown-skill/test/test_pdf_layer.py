@@ -544,8 +544,6 @@ class PdfModeRoutingTest(unittest.TestCase):
         make_fixtures.make_scan_pdf(cls.scan_pdf)
         cls.visual_pdf = cls.tmp / "visual.pdf"
         make_fixtures.make_visual_pdf(cls.visual_pdf)
-        cls.grid_pdf = cls.tmp / "grid.pdf"
-        make_fixtures.make_grid_pdf(cls.grid_pdf)
 
     @classmethod
     def tearDownClass(cls):
@@ -705,8 +703,6 @@ class ProfileCostTest(unittest.TestCase):
         make_fixtures.make_scan_pdf(cls.scan_pdf)
         cls.visual_pdf = cls.tmp / "visual.pdf"
         make_fixtures.make_visual_pdf(cls.visual_pdf)
-        cls.grid_pdf = cls.tmp / "grid.pdf"
-        make_fixtures.make_grid_pdf(cls.grid_pdf)
 
     @classmethod
     def tearDownClass(cls):
@@ -813,15 +809,24 @@ NUMBERS = "| 1 | 2 | 3 |\n| --- | --- | --- |\n| 4 | 5 | 6 |\n"          # 纯�
 SHELL = "| 名称 | 说明 |\n| --- | --- |\n"                               # 只有表头 + 分隔行：没有正文
 
 
-# 降级只许拿走表格语法：竖线、分隔行的破折号、对齐行的冒号。其余非空白字符一个都不许消失。
-SYNTAX_CHARS = "|-:"
+MARKER_PREFIX = "> ⚠"
+
+
+def content_signature(md: str) -> Counter:
+    """去掉表格语法后的内容指纹：整行分隔行与所有竖线消失，空格不算内容。
+
+    按结构剔而不是按字符种类一概豁免 —— 后者会让"降级顺手吃掉了 2024-01 里的连字符"这类
+    bug 通过（`-` `:` 一旦进了豁免集，内容里的它们就永远无人核对）。
+    """
+    lines = [line for line in md.splitlines()
+             if not line.startswith(MARKER_PREFIX) and not md_post.is_separator_row(line)]
+    return Counter("".join("".join(line.split()) for line in lines).replace("|", ""))
 
 
 def characters_lost(before: str, after: str) -> dict:
-    """标记行自己带汉字，比对前先摘掉，否则"删了个表的字、加了标记的字"能蒙过计数比较。"""
-    after = after.replace(md_post.TABLE_MARKER, "")
-    lost = glyph_counts(before) - glyph_counts(after)
-    return {ch: n for ch, n in lost.items() if ch not in SYNTAX_CHARS}
+    """标记行自己带汉字，比对前按行摘掉，否则"删了个表的字、加了标记的字"能蒙过计数比较。"""
+    lost = content_signature(before) - content_signature(after)
+    return dict(lost)
 
 
 def table_lines(md: str) -> list[str]:
@@ -1070,7 +1075,6 @@ class GateWiringTest(unittest.TestCase):
         gated, _ = convert.convert_pdf(self.grid_pdf, "off", report, "text")
         self.assertNotEqual(gated, raw)                              # 门槛真的动过手
         self.assertEqual(report["checks"]["pdf_tables_dropped"], 1)  # 只降那张假的
-        self.assertEqual(characters_lost(raw, gated), {})            # 只吃表格语法，不吃字
         self.assertEqual(characters_lost(raw, gated), {})            # 只吃表格语法，不吃字
         kept = raw.split("\n\n")[0]                                   # 第 1 页那张真表格
         self.assertTrue(gated.startswith(kept), gated)                # 一字未改（含 markitdown 的填充空格）
