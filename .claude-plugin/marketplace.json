@@ -45,8 +45,8 @@
         "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
         "path": "doc-to-markdown-skill"
       },
-      "description": "文档转单文件 Markdown：docx/pptx/xlsx/pdf 增强，图片内联 base64，补齐页眉页脚/备注/合并单元格，并校验乱码与中文丢字",
-      "version": "1.0.0"
+      "description": "文档转单文件 Markdown：docx/pptx/xlsx/pdf 增强，图片内联 base64，补齐页眉页脚/备注/合并单元格；PDF 分文本/视觉两态（假表格降级、整页图与字号分层），并校验乱码与中文丢字",
+      "version": "1.1.0"
     }
   ]
 }

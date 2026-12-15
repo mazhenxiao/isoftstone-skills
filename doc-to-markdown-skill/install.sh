@@ -163,6 +163,9 @@ mods = {
     "lxml": "lxml",
     "Pillow": "PIL",
 }
+# PyMuPDF 是"软依赖"：缺了仍能转 PDF（走 markitdown 文本），只是中文覆盖校验与视觉模式跳过。
+# 所以它不进 mods 的硬失败名单，单独探测给提示（Global Constraint 3）。
+SOFT = {"PyMuPDF": "pymupdf"}
 missing = []
 for dist, mod in mods.items():
     try:
@@ -174,6 +177,14 @@ if missing:
     sys.exit(1)
 for dist in mods:
     print(dist, meta.version(dist))
+for dist, mod in SOFT.items():
+    try:
+        __import__(mod)
+        print(f"{dist} (可选): 已安装", meta.version(dist))
+    except ImportError:
+        print(f"{dist} (可选): 未安装 → PDF 只走 markitdown 文本，中文覆盖校验与视觉模式跳过")
+    except meta.PackageNotFoundError:
+        print(f"{dist} (可选): 已安装（版本元数据读不到）")
 PY
 
   for tool in soffice tesseract pdftoppm; do

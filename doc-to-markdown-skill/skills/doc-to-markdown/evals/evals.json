@@ -18,6 +18,12 @@
       "prompt": "先运行 `python3 doc-to-markdown-skill/test/make_fixtures.py --out /tmp/doc-to-markdown-evals`，然后把 demo.xlsx 转成 Markdown：里面有合并单元格，还有带竖线和换行的单元格，不要错位。",
       "expected_output": "合并单元格按锚点值展开；“含|竖线”被转义为“含\\|竖线”，换行变 <br>，表格列数对齐；批注与嵌入图片出现在表后；无 NaN 占位。",
       "files": []
+    },
+    {
+      "id": 4,
+      "prompt": "先运行 `python3 doc-to-markdown-skill/test/make_fixtures.py --out /tmp/doc-to-markdown-evals`，然后把生成的 visual.pdf（设计稿导出型：矢量画板 + 中文 + 多档字号）转成 Markdown，要能看到页面里的图形信息，中文不能乱码，输出到 /tmp/doc-to-markdown-evals/out/。",
+      "expected_output": "报告里 pdf_mode=visual、pdf_text_source=pymupdf；images >= pdf_pages（每页至少一张整页图，此前该分支 images 恒为 0）；正文按字号分层（出现 ## / ###，不出现 #####），小字号标注折进 <details>；checks.pdf_cid_tokens=0、pdf_radical_chars=0、cjk_missing_count=0；表格不再以 Markdown 表格出现（table_lines=0），且不得出现单字列的假表格；文本与图并存，不能只导出一堆不可检索的 base64。",
+      "files": []
     }
   ]
 }

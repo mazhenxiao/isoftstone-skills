@@ -66,7 +66,7 @@ python3 "$SKILL_DIR/scripts/convert.py" "输入.docx" -o /tmp/out.md --json --st
 
 - 每个工作表输出一个 `## 工作表：<名称>`；隐藏表标注“（隐藏）”。
 - 合并单元格按左上角锚点值展开到整个区域，因此会出现重复值。
-- 单元格内的 `|` 转义为 `\|`，换行转 `<br>`。
+- 单元格内的 竖线转义为 `\|`，换行转 `<br>`。
 - 公式单元格：有缓存值时输出值；无缓存值时输出 `` `=公式` ``。
 - 批注附在表后：``- `A1`（作者）：内容``。
 - 嵌入图片附在表后，标注行列位置。
@@ -75,8 +75,12 @@ python3 "$SKILL_DIR/scripts/convert.py" "输入.docx" -o /tmp/out.md --json --st
 
 ## PDF
 
-- 文本型 PDF 走 MarkItDown（pdfplumber）提取文字与表格。
-- 可见字符少于 20 个时视为“文本极少”，可能为扫描件：
+- 文本型 PDF 走 MarkItDown（pdfplumber）提取文字与表格；PyMuPDF 另读一遍文本层，用作中文覆盖校验的
+  比对依据，并按页面画像判定 `text`/`visual`（见 SKILL.md 的 pdf 行）。未装 PyMuPDF 时仍能转换，
+  报告里 `checks.pdf_text_source=none` 并出警告。
+- 文本模式的表格逐个过质量门槛（填充率 ≥0.6、无空列、单字列 <0.5）；不合格的不删内容，只去掉表格语法并留
+  `> ⚠` 标记，降级数记在 `checks.pdf_tables_dropped`。文档里有未闭合代码围栏时其后表格未被校验，该值写 `-1`。
+- 扫描件判定按页数缩放：**两侧**（PDF 文本层、markitdown 可见正文）都少于 `max(20, 40 × 页数)` 才算“文本极少”：
   - 有 `tesseract` + `pdftoppm`：`--ocr auto` 会自动尝试 OCR；`--ocr force` 强制 OCR。
   - 没有工具：报告会提示安装；不要假装转换完整。
 - 中文 OCR 需要 `tesseract` 的 `chi_sim` 语言包：

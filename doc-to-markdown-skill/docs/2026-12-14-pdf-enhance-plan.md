@@ -359,19 +359,19 @@ Expected: 三条都符合括号内结果 —— 视觉模式补回丢失的图�
 **Files:**
 - Modify: `requirements.txt`、`install.sh:155-169`、`SKILL.md`、`evals/evals.json`、`README.md`、`package.json`、`.claude-plugin/marketplace.json`、`docs/2026-12-10-doc-to-markdown-design.md`
 
-- [ ] **Step 1: `requirements.txt` 加 `PyMuPDF>=1.24,<2`**；`install.sh` 依赖探测表加 `"PyMuPDF": "pymupdf"` 一项（探测失败按既有风格给提示，不 hard fail）；`run.sh:10` 的导入探测加 `pymupdf`（测试套件按声明依赖硬校验，与 markitdown 等一致；`convert.py` 对最终用户仍是软降级）。
+- [x] **Step 1: `requirements.txt` 加 `PyMuPDF>=1.24,<2`**；`install.sh` 依赖探测表加 `"PyMuPDF": "pymupdf"` 一项（探测失败按既有风格给提示，不 hard fail）；`run.sh:10` 的导入探测加 `pymupdf`（测试套件按声明依赖硬校验，与 markitdown 等一致；`convert.py` 对最终用户仍是软降级）。
 
-- [ ] **Step 2: SKILL.md 四处同步**：默认增强表 pdf 行（写清 text/visual 两态与判据 `drawings>=20 或 images>=1，且 chars<600`）、参数表加 `--pdf-mode` / `--assets-dir`、校验字段清单加 7 个新 `checks.*`（`pdf_text_source` / `ocr_ran` / `pdf_tables_dropped` / `pdf_cid_tokens` / `pdf_radical_chars` / `pdf_spaced_cjk` / `cjk_missing_soft`）、已知边界加一条「设计稿导出型 PDF 的表格线为矢量绘制，结构不可自动还原，已降级为文本；正文充分的报告类 PDF 不会被判为视觉主导，需要整页图时显式 `--pdf-mode visual`」。
+- [x] **Step 2: SKILL.md 四处同步**：默认增强表 pdf 行（写清 text/visual 两态与判据 `drawings>=20 或 images>=1，且 chars<600`）、参数表加 `--pdf-mode` / `--assets-dir`、校验字段清单加 7 个新 `checks.*`（`pdf_text_source` / `ocr_ran` / `pdf_tables_dropped` / `pdf_cid_tokens` / `pdf_radical_chars` / `pdf_spaced_cjk` / `cjk_missing_soft`）、已知边界加一条「设计稿导出型 PDF 的表格线为矢量绘制，结构不可自动还原，已降级为文本；正文充分的报告类 PDF 不会被判为视觉主导，需要整页图时显式 `--pdf-mode visual`」。
 
-- [ ] **Step 3: 写明报告口径与退出码的行为变更**（Review Focus 第 5 条）：SKILL.md 与 README 各一段——修复前 `cjk_source_chars` 对 PDF 恒为 0，中文覆盖校验不可能被触发；修复后它是真实的汉字种类数，确实丢字的文档会返回 3，这是把「假通过」变成真失败，不是回归。顺带记录已知噪声：markitdown 的 pdfplumber 路径对某些字体每页刷 `Could not get FontBBox`（本机设计稿样本 782 行，`--strict` 不受影响），属上游行为，写进已知边界。
+- [x] **Step 3: 写明报告口径与退出码的行为变更**（Review Focus 第 5 条）：SKILL.md 与 README 各一段——修复前 `cjk_source_chars` 对 PDF 恒为 0，中文覆盖校验不可能被触发；修复后它是真实的汉字种类数，确实丢字的文档会返回 3，这是把「假通过」变成真失败，不是回归。顺带记录已知噪声：markitdown 的 pdfplumber 路径对某些字体每页刷 `Could not get FontBBox`（本机设计稿样本 782 行，`--strict` 不受影响），属上游行为，写进已知边界。
 
-- [ ] **Step 4: `evals/evals.json` 加第 4 例**「设计稿导出型 PDF」：prompt 用 `visual.pdf` 夹具；expected_output 断言 `pdf_cid_tokens == 0`、`radical == 0`、`images >= pages`、`cjk_missing_count == 0`、表格不得出现单字列。
+- [x] **Step 4: `evals/evals.json` 加第 4 例**「设计稿导出型 PDF」：prompt 用 `visual.pdf` 夹具；expected_output 断言 `pdf_cid_tokens == 0`、`radical == 0`、`images >= pages`、`cjk_missing_count == 0`、表格不得出现单字列。
 
-- [ ] **Step 5: 版本 1.0.0 → 1.1.0**：`doc-to-markdown-skill/package.json` 与 `.claude-plugin/marketplace.json` 的 `doc-to-markdown` 条目同步（lint 校验两者一致）；`test/run.sh` 通过数写进 README。
+- [x] **Step 5: 版本 1.0.0 → 1.1.0**：`doc-to-markdown-skill/package.json` 与 `.claude-plugin/marketplace.json` 的 `doc-to-markdown` 条目同步（lint 校验两者一致）；`test/run.sh` 通过数写进 README。
 
-- [ ] **Step 6: 设计文档 amendment**：在 `docs/2026-12-10-doc-to-markdown-design.md` 的「单文件交付优先」段后追加一句：`--assets-dir` 为显式 opt-in，默认不变，不推翻该决定。
+- [x] **Step 6: 设计文档 amendment**：在 `docs/2026-12-10-doc-to-markdown-design.md` 的「单文件交付优先」段后追加一句：`--assets-dir` 为显式 opt-in，默认不变，不推翻该决定。
 
-- [ ] **Step 7: 全量验证**
+- [x] **Step 7: 全量验证**（`scripts/skill-lint.sh` 在本分支不存在，改为等价自检：`/Users/` 绝对路径 0 处、frontmatter 三键齐全、Markdown 表格转义竖线逐行核对，见台账 Task 6）
 
 ```bash
 bash doc-to-markdown-skill/test/run.sh     # 期望：全部通过
@@ -379,7 +379,7 @@ bash scripts/skill-lint.sh                  # 期望：0 FAIL
 python3 -c "import sys; sys.path.insert(0,'doc-to-markdown-skill/skills/doc-to-markdown/scripts')"  # 无循环导入
 ```
 
-- [ ] **Step 8: 提交** `docs(doc-to-markdown): PDF 增强文档、evals 与依赖同步，升 1.1.0`
+- [x] **Step 8: 提交** `docs(doc-to-markdown): PDF 增强文档、evals 与依赖同步，升 1.1.0`
 
 ---
 
@@ -420,9 +420,9 @@ python3 -c "import sys; sys.path.insert(0,'doc-to-markdown-skill/skills/doc-to-m
 
 ### Task 6 对外契约与交付物
 
-- [ ] `install.sh` 探测表加 PyMuPDF
-- [ ] `SKILL.md` 四处同步（新 checks 键 / 新参数 / text-visual 判据 / 已知边界）+ `references/format-notes.md:79` 陈旧口径
-- [ ] `evals/evals.json` 第 4 例（设计稿导出型 PDF）
-- [ ] 版本 1.0.0 → 1.1.0（`package.json` + `.claude-plugin/marketplace.json`）
-- [ ] `README.md` 文件树补 `pdf_layer.py`/`md_post.py`/`test_pdf_layer.py`
+- [x] `install.sh` 探测表加 PyMuPDF
+- [x] `SKILL.md` 四处同步（新 checks 键 / 新参数 / text-visual 判据 / 已知边界）+ `references/format-notes.md:79` 陈旧口径
+- [x] `evals/evals.json` 第 4 例（设计稿导出型 PDF）
+- [x] 版本 1.0.0 → 1.1.0（`package.json` + `.claude-plugin/marketplace.json`）
+- [x] `README.md` 文件树补 `pdf_layer.py`/`md_post.py`/`test_pdf_layer.py`
 - [ ] 门禁②：整分支终评 → `superpowers:finishing-a-development-branch`

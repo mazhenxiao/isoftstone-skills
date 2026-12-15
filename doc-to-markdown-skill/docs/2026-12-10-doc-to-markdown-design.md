@@ -71,6 +71,11 @@ CLI 没有钩子补页眉页脚，也不返回结构化报告。`convert.py` 直
 
 单文件交付优先。base64 会让体积增大约 1/3，但避免了“md 和 assets 目录必须一起搬”的隐式依赖。超大文档用 `--no-images` 逃生。
 
+> **Amendment（2026-12-15，v1.1.0）**：PDF 视觉模式把每页整页 PNG 内联进来，实测设计稿单文件 8.07MB，
+> 只靠 `--no-images` 逃生等于在"丢内容"和"打不开的体积"之间二选一。新增 `--assets-dir` 作为**显式 opt-in**
+> 出口（图片落盘、md 改引相对路径），默认行为一字不变，仍然单文件交付优先；本决定不被推翻。
+> 体积告警阈值随之从 15MB 降到 4MB（基线 8.07MB 正好落在旧阈值的静默区里）。
+
 ### 3. docx 附加内容直接读 XML
 
 mammoth 不渲染页眉页脚，批注也不在正文。用 `zipfile` 读 `header*.xml`、`footer*.xml`、`footnotes.xml`、`comments.xml`、`document.xml` 中的 `w:txbxContent`，按章节追加。
