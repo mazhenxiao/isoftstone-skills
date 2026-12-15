@@ -29,6 +29,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
+import md_post
 import pdf_layer
 
 try:
@@ -160,24 +161,10 @@ def _strip_images(md: str) -> str:
     return DATA_IMAGE_RE.sub("", IMAGE_LINK_RE.sub("", md))
 
 
-def _table_cells(line: str) -> list[str]:
-    text = line.strip()
-    if text.startswith("|"):
-        text = text[1:]
-    if text.endswith("|"):
-        text = text[:-1]
-    return [cell.strip() for cell in re.split(r"(?<!\\)\|", text)]
-
-
-def _is_table_line(line: str) -> bool:
-    text = line.strip()
-    return text.startswith("|") and text.endswith("|")
-
-
-def _is_separator(line: str) -> bool:
-    if not _is_table_line(line):
-        return False
-    return all(re.fullmatch(r":?-{3,}:?", cell) for cell in _table_cells(line))
+# 表格原语在 md_post：PDF 门槛与这里的 docx 空表头提升共用一份 GFM 口径，避免两处判定分叉。
+_is_table_line = md_post.is_table_line
+_table_cells = md_post.table_cells
+_is_separator = md_post.is_separator_row
 
 
 def _promote_empty_headers(md: str) -> str:
@@ -707,14 +694,18 @@ def convert_pdf(path: Path, ocr_mode: str, report: dict, pdf_mode: str = "auto")
                 "已请求 --pdf-mode visual，但本次不能整页截图（OCR 已补齐文本层，或 PyMuPDF 打不开这份 PDF），仍按文本模式输出。"
             )
         # 门槛只过文本分支：visual 分支的表格在 Task 4 的整页图里，没有可降级成文本的对象。
-        report["checks"]["pdf_tables_dropped"] = 0
+        # 两条分支都不许写 0 冒充「查过且合格」：visual 与未闭合围栏都记 -1（未测≠0）。
         if report["pdf_mode"] == "text":
-            md, dropped = pdf_layer.gate_tables(md)
-            report["checks"]["pdf_tables_dropped"] = dropped
-            if dropped:
+            md, dropped, gate_warning = md_post.gate_tables(md)
+            report["checks"]["pdf_tables_dropped"] = -1 if gate_warning else dropped
+            if gate_warning:
+                report["warnings"].append(gate_warning)
+            elif dropped:
                 report["warnings"].append(
                     f"{dropped} 个表格未通过质量门槛（多为版面网格线被误判成表格线），已降级为普通文本，内容未删减。"
                 )
+        else:
+            report["checks"]["pdf_tables_dropped"] = -1
     return md, source
 
 

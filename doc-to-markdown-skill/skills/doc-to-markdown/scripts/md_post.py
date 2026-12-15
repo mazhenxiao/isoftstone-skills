@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""纯 Markdown 后处理原语：表格识别、质量门槛与降级。
+
+本模块只做字符串进出——不碰 PyMuPDF、不碰文件系统。convert.py（docx/pptx/xlsx 通道）与
+PDF 通道共用这一份表格判定，GFM 口径不会分叉。
+"""
+
+from __future__ import annotations
+
+import re
+
+# 判据阈值（计划 Task 3：fill >= 0.6 and 空列 == 0 and 单字列占比 < 0.5）。
+# 要改判定只改这两个数，单测钉的就是它们。
+TABLE_FILL_MIN = 0.6
+TABLE_SINGLE_COL_MAX = 0.5
+TABLE_MARKER = "> ⚠ 以下为表格线推断失败的原始文本，未还原为表格结构。"
+WARNING_UNCLOSED_FENCE = (
+    "Markdown 里有未闭合的代码围栏：其后的表格没有过质量门槛，本次降级数记为 -1（未校验），"
+    "不是「全部合格」。"
+)
+
+_PIPE_SPLIT_RE = re.compile(r"(?<!\\)\|")   # 单元格内的 \| 是转义竖线，不是列分隔
+_SEP_CELL_RE = re.compile(r":?-{3,}:?")     # GFM 分隔行单元：--- / :--- / ---: / :---:
+_FENCE_RE = re.compile(r"^( {0,3})(`{3,}|~{3,})")
+_INDENT_RE = re.compile(r"^(?: {4}|\t)")
+
+
+def is_table_line(line: str) -> bool:
+    text = line.strip()
+    return text.startswith("|") and text.endswith("|")
+
+
+def table_cells(line: str) -> list[str]:
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|"):
+        text = text[:-1]
+    return [cell.strip() for cell in _PIPE_SPLIT_RE.split(text)]
+
+
+def is_separator_row(line: str) -> bool:
+    if not is_table_line(line):
+        return False
+    cells = table_cells(line)
+    return bool(cells) and all(_SEP_CELL_RE.fullmatch(cell) for cell in cells)
+
+
+def is_single_cjk(text: str) -> bool:
+    """单个汉字（码位段与 convert._is_cjk 一致）。
+
+    ASCII 数字/字母刻意**不算**：「序号 1/2/3」这类列是真表格的常见形态，而设计稿里的数字网格
+    由填充率与空列拦下（实测设计稿 79 个表块全靠这两条），不必再放宽这一判据去误伤英文表格。
+    """
+    if len(text) != 1:
+        return False
+    o = ord(text)
+    return (
+        0x3400 <= o <= 0x4DBF
+        or 0x4E00 <= o <= 0x9FFF
+        or 0xF900 <= o <= 0xFAFF
+        or 0x20000 <= o <= 0x2FA1F
+    )
+
+
+def code_flags(lines: list[str]) -> tuple[list[bool], bool]:
+    """逐行标出「这行是代码内容吗」，并回答文档结尾是否还卡在未闭合的围栏里。
+
+    Markdown 里有三种代码：``` 围栏、~~~ 围栏（闭栏须同字符且不短于开栏）、以及块起点的
+    4 空格/Tab 缩进。门槛只处理表格语法，把代码里的竖线当表格改写出的是伪造内容。
+    """
+    flags: list[bool] = []
+    fence_char: str | None = None
+    fence_len = 0
+    in_indented = False
+    at_block_start = True  # 文件开头或上一行为空：此时缩进才是代码块，否则是段落延续
+    for line in lines:
+        body = line.strip()
+        if fence_char is not None:
+            flags.append(True)
+            if body and set(body) == {fence_char} and len(body) >= fence_len:
+                fence_char = None
+                at_block_start = True
+            continue
+        indented = bool(_INDENT_RE.match(line))
+        if in_indented:
+            if not body or indented:      # 块内空行也可能是代码块的一部分，先按代码留着
+                flags.append(True)
+                continue
+            in_indented = False
+        if not body:
+            flags.append(False)
+            at_block_start = True
+            continue
+        if indented and at_block_start:
+            in_indented = True
+            flags.append(True)
+            at_block_start = False
+            continue
+        match = _FENCE_RE.match(line)
+        if match:
+            fence_char = match.group(2)[0]
+            fence_len = len(match.group(2))
+            flags.append(True)
+            at_block_start = False
+            continue
+        flags.append(False)
+        at_block_start = False
+    return flags, fence_char is not None
+
+
+def table_is_fake(rows: list[list[str]]) -> bool:
+    """rows = 表头行 + 数据行（分隔行已剔除），任一判据不过即为假表格。
+
+    填充率的分母是「表头宽度 × 数据行数」，不是数据行实际单元数：各行参差的表块按自己短行的
+    长度算分母，fill 恒为 1.0，正好绕过门槛（评审实测）。没有数据行（只有表头 + 分隔线的
+    网格残骸）本身就是最典型的假表格。
+    """
+    if not rows:
+        return True
+    data = rows[1:]
+    width = max(len(row) for row in rows)
+    if not data or not width:
+        return True
+    filled = sum(1 for row in data for cell in row if cell)
+    fill = filled / (width * len(data))
+    empty_cols = single_cols = 0
+    for col in range(width):
+        present = [row[col] for row in rows if col < len(row) and row[col]]
+        if not present:
+            empty_cols += 1
+        elif all(is_single_cjk(cell) for cell in present):
+            single_cols += 1
+    return not (
+        fill >= TABLE_FILL_MIN
+        and empty_cols == 0
+        and single_cols / width < TABLE_SINGLE_COL_MAX
+    )
+
+
+def degrade_block(block: list[list[str]]) -> list[str]:
+    """表格块 → 每行单元格用空格拼接的普通文本；空行（整行无内容）不产出。"""
+    return [" ".join(cell for cell in row if cell) for row in block if any(row)]
+
+
+def gate_tables(md: str) -> tuple[str, int, str | None]:
+    """PDF Markdown 里的表格逐个过质量门槛，未通过的降级为文本。
+
+    返回 (改写后的 md, 降级数, 警告)。警告非空表示文档里有未闭合的围栏、其后的表格根本没被
+    检查，此时降级数只覆盖检查到的部分——调用方要把它记成 -1，因为本模块的约定是未测不写 0，
+    否则 0 会被读成「全查过且合格」。
+
+    只删表格语法（竖线、分隔行），不删任何一个内容字符；降级位置留一行标记，让读者知道这段
+    原本是表格线推断失败的产物。代码围栏与缩进代码里的竖线是原文内容，原样不动。
+    """
+    lines = md.split("\n")
+    code, unclosed = code_flags(lines)
+    out: list[str] = []
+    dropped = 0
+    marker_open = False  # 上一条输出还在这段"原始文本"里：连续降级不重复标记
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        if code[index]:
+            if line.strip():
+                marker_open = False
+            out.append(line)
+            index += 1
+            continue
+        next_line = lines[index + 1] if index + 1 < len(lines) else ""
+        if not is_table_line(line) or not is_separator_row(next_line):
+            if line.strip():
+                marker_open = False
+            out.append(line)
+            index += 1
+            continue
+        end = index + 2
+        while (end < len(lines) and not code[end]
+               and is_table_line(lines[end]) and not is_separator_row(lines[end])):
+            end += 1
+        block = lines[index:end]
+        rows = [table_cells(row) for row in block if not is_separator_row(row)]
+        index = end
+        if not table_is_fake(rows):
+            out.extend(block)
+            marker_open = False
+            continue
+        dropped += 1
+        text_rows = degrade_block(rows)
+        if not text_rows:  # 整块只有分隔线：没有内容可留，连标记行都不留
+            continue
+        if out and out[-1].strip():
+            out.append("")
+        if not marker_open:
+            out.extend((TABLE_MARKER, ""))
+            marker_open = True
+        out.extend(text_rows)
+        if end < len(lines) and lines[end].strip():
+            out.append("")
+    warning = WARNING_UNCLOSED_FENCE if unclosed else None
+    return "\n".join(out), dropped, warning
