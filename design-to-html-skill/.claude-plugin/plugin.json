@@ -1,0 +1,7 @@
+{
+  "name": "design-to-html",
+  "description": "设计图转 HTML 工作流：截图→YAML 规范→HTML 实现→视觉比对→迭代优化，强制传入图片路径与输出目录",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

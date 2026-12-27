@@ -1,0 +1,7 @@
+{
+  "name": "gbrain-workflow",
+  "description": "gbrain 知识管理与 AGENTS.md 集成工作流：开发前查规范、开发后沉淀经验，依赖 gbrain MCP 工具",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "git-commit",
+  "description": "按 cz-git（Conventional Commits）规范自动分析变更并生成中文 commit message，交互确认后提交并推送",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

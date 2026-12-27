@@ -1,0 +1,7 @@
+{
+  "name": "api-diff",
+  "description": "前端实际请求入参与后端 API 文档字段差异对比：顶层/子级字段逐项核验（匹配/未传/多余/无法核验）并给出汇总统计与结论",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

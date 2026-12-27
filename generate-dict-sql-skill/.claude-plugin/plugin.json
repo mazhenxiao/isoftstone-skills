@@ -1,0 +1,7 @@
+{
+  "name": "generate-dict-sql",
+  "description": "生成字典数据表 INSERT SQL 脚本（支持批量字典类型）：交互式收集字典类型与数据项，输出类型/数据/验证查询 SQL",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

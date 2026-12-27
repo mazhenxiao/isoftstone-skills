@@ -1,0 +1,7 @@
+{
+  "name": "code-self-test",
+  "description": "前端代码自测 Skill：YAML 配置测试用例，双引擎（LightPanda 快速接口/静态测试 + Chrome Bridge 完整页面交互/截图测试），生成 Markdown 测试报告",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

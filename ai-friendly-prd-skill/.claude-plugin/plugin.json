@@ -1,0 +1,7 @@
+{
+  "name": "ai-friendly-prd",
+  "description": "AI 友好型 PRD 文档生成：把需求分解结果转为可直接用于 AI Coding 的结构化产品文档（数据模型 YAML、状态机、接口契约、Given-When-Then 验收标准）",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "git-merge-sit",
+  "description": "一键完成「开发分支提交 → 合并到 sit-self 提测分支 → 推送」的 git 工作流，冲突保留现场、再次触发自动收尾",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "name": "pm-mobile-migration",
+  "description": "PM3.0 PC 端页面迁移到移动端 H5 的强制工作流：先盘点组件、梳理审批流配置表与字段映射清单，再生成代码",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

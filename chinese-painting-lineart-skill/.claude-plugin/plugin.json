@@ -1,0 +1,7 @@
+{
+  "name": "chinese-painting-lineart",
+  "description": "将中国国画图片转换为数字油画线稿图：颜色聚类分区、提取线条轮廓、标注颜料编号并输出色号对照表，支持工笔与写意模式",
+  "author": {
+    "name": "mazhenxiao"
+  }
+}

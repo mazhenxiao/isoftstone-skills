@@ -1,0 +1,12 @@
+name: "API 基础测试"
+baseUrl: "http://localhost:5173"
+auth:
+  mode: "manual"
+
+tests:
+  - name: "首页可访问"
+    engine: "lightpanda"
+    url: "/"
+    assertions:
+      - type: "html_contains"
+        text: "PM 3.0"

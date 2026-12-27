@@ -57,6 +57,106 @@
       },
       "description": "PRD + 设计图生成全栈开发引导文档：接口契约、数据模型 DDL、模块级实现指南与测试计划，前后端共享同一份需求事实，CK0–CK3 人工闸口 + 确定性脚本校验",
       "version": "1.1.0"
+    },
+    {
+      "name": "ai-friendly-prd",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "ai-friendly-prd-skill"
+      },
+      "description": "AI 友好型 PRD 文档生成：数据模型 YAML、状态机、接口契约、Given-When-Then 验收标准",
+      "version": "1.0.0"
+    },
+    {
+      "name": "api-diff",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "api-diff-skill"
+      },
+      "description": "对比前端实际请求入参与后端 API 文档字段差异，输出三段式对比表与结论",
+      "version": "1.0.0"
+    },
+    {
+      "name": "chinese-painting-lineart",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "chinese-painting-lineart-skill"
+      },
+      "description": "中国国画转数字油画线稿图：颜色分区、线条轮廓、颜料编号标注与色号对照表",
+      "version": "1.0.0"
+    },
+    {
+      "name": "code-self-test",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "code-self-test-skill"
+      },
+      "description": "前端代码自测：YAML 用例 + LightPanda/Chrome Bridge 双引擎，生成 Markdown 测试报告",
+      "version": "1.0.0"
+    },
+    {
+      "name": "design-to-html",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "design-to-html-skill"
+      },
+      "description": "设计图转 HTML：截图→YAML 规范→HTML 实现→视觉比对→迭代优化",
+      "version": "1.0.0"
+    },
+    {
+      "name": "gbrain-workflow",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "gbrain-workflow-skill"
+      },
+      "description": "gbrain 知识管理：开发前查规范、开发后沉淀经验的自动工作流",
+      "version": "1.0.0"
+    },
+    {
+      "name": "generate-dict-sql",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "generate-dict-sql-skill"
+      },
+      "description": "生成字典数据表 INSERT SQL 脚本，支持批量字典类型",
+      "version": "1.0.0"
+    },
+    {
+      "name": "git-commit",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "git-commit-skill"
+      },
+      "description": "按 cz-git 规范生成中文 commit message 并提交推送",
+      "version": "1.0.0"
+    },
+    {
+      "name": "git-merge-sit",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "git-merge-sit-skill"
+      },
+      "description": "开发分支提交→合并到 sit-self 提测分支→推送的一键 git 工作流",
+      "version": "1.0.0"
+    },
+    {
+      "name": "pm-mobile-migration",
+      "source": {
+        "source": "git-subdir",
+        "url": "https://github.com/mazhenxiao/isoftstone-skills.git",
+        "path": "pm-mobile-migration-skill"
+      },
+      "description": "PM3.0 PC 端页面迁移到移动端 H5 的强制工作流",
+      "version": "1.0.0"
     }
   ]
 }
