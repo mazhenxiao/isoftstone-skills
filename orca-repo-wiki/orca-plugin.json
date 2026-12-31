@@ -1,0 +1,133 @@
+{
+  "manifestVersion": 2,
+  "id": "repo-wiki",
+  "name": "Repo Wiki",
+  "version": "0.1.0",
+  "description": "Browse Qoder Repo Wiki docs in Orca, detect stale pages and dispatch regeneration to a workspace agent.",
+  "author": {
+    "name": "isoftstone"
+  },
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "repo-wiki",
+        "title": "Repo Wiki",
+        "icon": "book",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "commands": [
+      {
+        "id": "repo-wiki.generate",
+        "title": "Repo Wiki: Generate / Refresh Wiki",
+        "when": "workspace"
+      },
+      {
+        "id": "repo-wiki.refresh",
+        "title": "Repo Wiki: Refresh Status",
+        "when": "workspace"
+      }
+    ],
+    "events": [
+      {
+        "on": "workspace.changed"
+      },
+      {
+        "on": "agent.status.changed"
+      }
+    ],
+    "settings": [
+      {
+        "key": "agent",
+        "title": "Generation agent",
+        "description": "Agent launched to write and refresh the Repo Wiki.",
+        "type": "string",
+        "default": "qoder",
+        "enum": [
+          "qoder",
+          "claude",
+          "codex"
+        ],
+        "enumLabels": [
+          "Qoder",
+          "Claude Code",
+          "Codex"
+        ]
+      },
+      {
+        "key": "language",
+        "title": "Wiki language",
+        "description": "Language folder under .qoder/repowiki to show and generate (e.g. zh, en).",
+        "type": "string",
+        "default": "zh",
+        "enum": [
+          "zh",
+          "en"
+        ],
+        "enumLabels": [
+          "中文 (zh)",
+          "English (en)"
+        ]
+      },
+      {
+        "key": "template",
+        "title": "Wiki template",
+        "description": "Template recorded in wiki_plan.yaml when generating.",
+        "type": "string",
+        "default": "architecture",
+        "enum": [
+          "architecture",
+          "product_requirement"
+        ],
+        "enumLabels": [
+          "Architecture",
+          "Product requirement"
+        ]
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "repo-wiki-status",
+        "text": "Wiki",
+        "icon": "book",
+        "tone": "neutral",
+        "tooltip": "Repo Wiki status",
+        "command": "repo-wiki.refresh"
+      }
+    ]
+  },
+  "capabilities": [
+    {
+      "kind": "workspace:read"
+    },
+    {
+      "kind": "workspace:write"
+    },
+    {
+      "kind": "agent:read"
+    },
+    {
+      "kind": "agent:launch"
+    },
+    {
+      "kind": "notifications:show"
+    },
+    {
+      "kind": "storage:own"
+    },
+    {
+      "kind": "settings:own"
+    },
+    {
+      "kind": "terminal:send"
+    }
+  ]
+}

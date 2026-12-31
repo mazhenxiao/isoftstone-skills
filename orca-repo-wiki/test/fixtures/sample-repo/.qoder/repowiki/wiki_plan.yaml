@@ -1,0 +1,18 @@
+version: 1
+repowiki:
+  template: architecture
+  notes:
+    - text: Keep the overview short and link to details.
+      author: repo-wiki
+  documents:
+    - title: Overview
+      goal: High-level project overview
+    - title: Architecture
+      goal: Module layout and data flow
+knowledgecard:
+  notes: []
+scope:
+  include:
+    - src/**
+  exclude:
+    - node_modules/**

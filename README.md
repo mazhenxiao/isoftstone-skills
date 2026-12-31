@@ -233,6 +233,17 @@ PM3.0 PC 端页面迁移到移动端 H5 的强制工作流：先盘点组件、�
 
 完整说明：见 [pm-mobile-migration-skill/README.md](pm-mobile-migration-skill/README.md)。
 
+### repo-wiki（Orca 插件）
+
+Orca 侧边栏插件（非 Claude Code skill），兼容 Qoder Repo Wiki 的 `.qoder/repowiki/` 目录：浏览 `<lang>/content/*.md`、检测文档过期与人工修改，并通过 `agent.launch` 把生成/刷新派发给工作区 Agent（Qoder / Claude Code / Codex）。
+
+```bash
+# 在仓库根目录安装本地插件（Orca 会要求 --approve 授权）
+orca plugin install orca-repo-wiki
+```
+
+完整说明：见 [orca-repo-wiki/README.md](orca-repo-wiki/README.md)。
+
 ## 依赖
 
 - share-task：bash + node（JSON 操作，不依赖 jq）
@@ -248,6 +259,7 @@ PM3.0 PC 端页面迁移到移动端 H5 的强制工作流：先盘点组件、�
 - generate-dict-sql：无额外依赖
 - git-commit / git-merge-sit：git（`git-merge-sit` 复用 `git-commit`）
 - pm-mobile-migration：无额外依赖（模板见插件内 REFERENCE.md）
+- repo-wiki（Orca 插件）：Orca ≥ 1.4.248；需要工作区内的 `git` 与配置的 Agent（Qoder / Claude Code / Codex）
 - 以上依赖均按需安装；插件本身只读写本地文件，不上传文档内容
 
 ## 贡献：新增 / 修改 / 删除 skill

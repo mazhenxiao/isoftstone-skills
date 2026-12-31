@@ -5,6 +5,9 @@
 # 属于其他会话的工作区副本，误 add 会把整棵树塞进 main 的历史
 .qoder/
 
+# orca-repo-wiki 的 check 夹具需要一份 .qoder/repowiki 样本（其余 .qoder/ 仍忽略）
+!orca-repo-wiki/test/fixtures/**/.qoder/
+
 # 依赖目录（出现即说明有人在仓库里装了东西）
 node_modules/
 

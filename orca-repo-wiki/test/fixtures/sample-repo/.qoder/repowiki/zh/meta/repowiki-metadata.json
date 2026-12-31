@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "language": "zh",
+  "pages": [
+    { "path": "content/overview.md", "title": "Overview" },
+    { "path": "content/architecture.md", "title": "Architecture" }
+  ]
+}
