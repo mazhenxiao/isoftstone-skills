@@ -1511,11 +1511,22 @@ async function openSourceFile(
   repoPath?: string
 ): Promise<{ opened: boolean }> {
   const workspace = repoPath ? await workspaceForPath(orca, repoPath) : await resolveWorkspace(orca)
-  if (!workspace) throw pluginError('invalid_params', 'No focused workspace')
+  if (!workspace) {
+    throw pluginError(
+      'invalid_params',
+      repoPath ? `${repoPath} 不是 Orca 工作区，无法在编辑器中打开` : 'No focused workspace'
+    )
+  }
   const root = resolve(workspace.path)
   const target = resolve(root, String(file ?? '').replace(/\\/g, '/'))
   if (target === root || !target.startsWith(`${root}/`)) {
     throw pluginError('invalid_params', `Source file outside the repo: ${file}`)
+  }
+  try {
+    await stat(target)
+  } catch {
+    // 让面板自己报"这个仓里没有这个文件"，而不是等宿主弹 ENOENT
+    throw pluginError('not_found', `${relative(root, target)} 不在 ${workspace.path} 中，可能来自另一个仓库`)
   }
   await orca.host.call('editor.open', { workspaceId: workspace.id, path: relative(root, target) })
   return { opened: true }

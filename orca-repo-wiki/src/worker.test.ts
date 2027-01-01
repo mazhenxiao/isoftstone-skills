@@ -888,6 +888,11 @@ test('the page tree, empty directory nodes and guarded source opens', async () =
     workerHandle.request('wiki.openFile', { file: '../../etc/passwd', repo: fixture }),
     (error: unknown) => (error as { code?: string }).code === 'invalid_params'
   )
+  await assert.rejects(
+    workerHandle.request('wiki.openFile', { file: 'knowledge/zh/别的仓/概述.md', repo: fixture }),
+    (error: unknown) => (error as { code?: string }).code === 'not_found'
+  )
+  assert.equal(host.callsOf('editor.open').length, 1, '仓里没有的文件不该发起 editor.open')
 
   // 页面正文按 node.relPath 从磁盘读，越界缓存进不来；派发走既有 Agent 路径
   const dispatched = await workerHandle.request('wiki.regeneratePage', {

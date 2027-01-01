@@ -612,7 +612,7 @@ test('reacts to worker events pushed by the worker', async () => {
   await view.unmount()
 })
 
-test('the cards tab lists modules and cards, and opens a card body in the center editor', async () => {
+test('the cards tab groups cards by module and opens a card body in the center editor', async () => {
   const host = hostFor(makeState())
   const view = await openCards(host)
 
@@ -622,8 +622,12 @@ test('the cards tab lists modules and cards, and opens a card body in the center
   assert.equal(requestsOf(host, 'wiki.card').length, 0, '只出列表，不再拉卡片正文')
   assert.equal(view.find({ text: /公共能力封装一览/ }), null, '正文不在面板里渲染')
   assert.equal(view.findAll({ type: 'Tree' }).length, 1, '知识卡片视角只画模块树')
+  assert.ok(view.find({ text: /公共模块（3 张）/ }), '模块名只出现在分组标题')
+  assert.ok(view.find({ text: /仓库级（2 张）/ }), '仓库级卡片单独成组')
+  assert.equal(view.findAll({ type: 'List' }).length, 4, '每个模块一个列表')
+  assert.equal(view.find({ text: /公共模块概览/ }), null, '行标题不再重复模块名与类别')
 
-  await view.press({ label: '公共模块结构' })
+  await view.press({ label: '架构设计' })
   assert.deepEqual(requestsOf(host, 'wiki.openFile')[0]?.input, {
     file: '.qoder/repowiki/knowledge/zh/smartpark-common/架构设计.md',
     repo: '/tmp/sample'
@@ -637,18 +641,41 @@ test('the cards view filters cards locally and scopes the list to a module', asy
   const view = await openCards(host)
 
   await view.type({ type: 'Input' }, 'Redis', { replace: true })
-  assert.ok(view.find({ text: /Redis 封装概览/ }))
-  assert.equal(view.find({ text: /公共模块结构/ }), null, '过滤后未命中的卡片不再列出')
+  assert.ok(view.find({ text: /Redis 封装（1 张）/ }), '命中卡片仍带模块分组')
+  assert.equal(view.find({ label: '架构设计' }), null, '过滤后未命中的卡片不再列出')
   assert.ok(view.find({ text: /筛选出 1\/5 张卡片/ }))
 
   await view.type({ type: 'Input' }, '', { replace: true })
   await view.selectItem({ type: 'Tree' }, 'common')
   assert.ok(view.find({ text: /取消模块筛选/ }))
   assert.ok(view.find({ text: /筛选出 3\/5 张卡片/ }))
-  assert.equal(view.find({ text: /仓库概述/ }), null, '按模块筛选时不列仓库级卡片')
+  assert.equal(view.findAll({ type: 'List' }).length, 1, '按模块筛选后合成一个列表')
+  assert.equal(view.find({ text: /公共模块（3 张）/ }), null, '筛选后模块名已在树上，不再重复组标题')
+  assert.equal(view.find({ text: /仓库级（/ }), null, '按模块筛选时不列仓库级卡片')
 
   await view.press({ text: '取消模块筛选' })
-  assert.ok(view.find({ text: /仓库概述/ }), '取消筛选后仓库级卡片回来')
+  assert.ok(view.find({ text: /仓库级（2 张）/ }), '取消筛选后仓库级卡片回来')
+
+  await view.unmount()
+})
+
+test('switching the focused repo reloads the tree and cards instead of keeping the old repo', async () => {
+  const host = hostFor(makeState())
+  const view = await openCards(host)
+  const cardsBefore = requestsOf(host, 'wiki.cards').length
+  const treeBefore = requestsOf(host, 'wiki.tree').length
+
+  await view.post(
+    'wiki.state',
+    makeState({ workspace: { id: 'ws-2', name: 'other-one', branch: 'main', path: '/tmp/other-one' } })
+  )
+
+  assert.ok(requestsOf(host, 'wiki.cards').length > cardsBefore, '换仓后重拉知识卡片')
+  assert.ok(requestsOf(host, 'wiki.tree').length > treeBefore, '换仓后重拉目录')
+
+  await view.press({ label: '架构设计' })
+  const opened = requestsOf(host, 'wiki.openFile').at(-1)?.input as { repo?: string } | undefined
+  assert.equal(opened?.repo, '/tmp/other-one', '打开的是新仓，不会把旧仓的相对路径带过去')
 
   await view.unmount()
 })
