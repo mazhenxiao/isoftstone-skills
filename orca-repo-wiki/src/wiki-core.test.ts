@@ -1,7 +1,6 @@
 import { assert, test } from 'orca/testing'
 import {
   collectChangedFiles,
-  deriveStatus,
   firstHeading,
   hashText,
   pageTitle,
@@ -43,10 +42,4 @@ test('collects changed files and ignores the wiki directory', () => {
   assert.deepEqual(changed, ['docs/readme.md', 'src/app.ts'])
 })
 
-test('derives wiki status', () => {
-  assert.equal(deriveStatus({ hasWiki: false, changedFiles: [], generating: false }), 'missing')
-  assert.equal(deriveStatus({ hasWiki: true, changedFiles: [], generating: false }), 'ready')
-  assert.equal(deriveStatus({ hasWiki: true, changedFiles: ['src/a.ts'], generating: false }), 'stale')
-  assert.equal(deriveStatus({ hasWiki: false, changedFiles: ['src/a.ts'], generating: true }), 'generating')
-})
 

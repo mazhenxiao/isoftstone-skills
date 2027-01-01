@@ -1,4 +1,4 @@
-import type { WikiState, WikiStatus } from './protocol'
+import type { WikiState } from './protocol'
 
 export function firstHeading(markdown: string): string | null {
   for (const line of markdown.split(/\r?\n/)) {
@@ -76,13 +76,3 @@ export function collectChangedFiles(lists: readonly (readonly string[])[]): stri
   return [...changed].sort()
 }
 
-export function deriveStatus(args: {
-  hasWiki: boolean
-  changedFiles: readonly string[]
-  generating: boolean
-}): WikiStatus {
-  if (args.generating) return 'generating'
-  if (!args.hasWiki) return 'missing'
-  if (args.changedFiles.length > 0) return 'stale'
-  return 'ready'
-}

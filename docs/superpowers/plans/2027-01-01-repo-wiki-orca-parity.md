@@ -338,15 +338,17 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   export const STATUS_LABEL: Record<DomainStatus, string>
   ```
 
-- [ ] **Step 1：写失败测试** —— 断言优先级：`run.state` 为 `queued|running|cancelling` → `'generating'`；其次 `run.state==='failed'` 且 `failedCount>0` 且 `done>0` → `'partial'`；`!produced` → `'missing'`；`produced && baselineCommit===null` → `'unreadable'`；`baselineCommit !== head && changedCount>0` → `'stale'`；否则 `'ready'`。再断言 `errorCopy('creditsInsufficient').action === 'regenerate'` 且文案含"Credits"、`errorCopy('incrementalBaselineUnavailable').action === 'regenerate'`、`errorCopy('signedOut').action === 'login'`、未知 code 返回 `null`（界面退回通用"生成失败"）。
+- [x] **Step 1：写失败测试** —— 断言优先级：`run.state` 为 `queued|running|cancelling` → `'generating'`；其次 `run.state==='failed'` 且 `failedCount>0` 且 `done>0` → `'partial'`；`!produced` → `'missing'`；`produced && baselineCommit===null` → `'unreadable'`；`baselineCommit !== head && changedCount>0` → `'stale'`；否则 `'ready'`。再断言 `errorCopy('creditsInsufficient').action === 'regenerate'` 且文案含"Credits"、`errorCopy('incrementalBaselineUnavailable').action === 'regenerate'`、`errorCopy('signedOut').action === 'login'`、未知 code 返回 `null`（界面退回通用"生成失败"）。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现** —— `errorCopy` 表覆盖 spec 列出的码：`creditsInsufficient / creditsCheckFailed / planRestricted / teamsSubscriptionExpired / signedOut / unauthorized / operationConflict / modelUnavailable / daemonUnavailable / network / timeout / protocolMismatch / unsupportedMethod / repoWikiAutoUpdateRequiresGit / incrementalCommitLimit / incrementalFileLimit / incrementalBaselineUnavailable / nonGitUpdateUnavailable / regenerateRequired / repoWikiPullNoGitRemote / repoWikiPullAccessDenied / repoWikiPullUnrelated / importInterrupted / disk_space / homeDirectory`。
+- [x] **Step 3：实现** —— `errorCopy` 表覆盖 spec 列出的码：`creditsInsufficient / creditsCheckFailed / planRestricted / teamsSubscriptionExpired / signedOut / unauthorized / operationConflict / modelUnavailable / daemonUnavailable / network / timeout / protocolMismatch / unsupportedMethod / repoWikiAutoUpdateRequiresGit / incrementalCommitLimit / incrementalFileLimit / incrementalBaselineUnavailable / nonGitUpdateUnavailable / regenerateRequired / repoWikiPullNoGitRemote / repoWikiPullAccessDenied / repoWikiPullUnrelated / importInterrupted / disk_space / homeDirectory`。
 
-- [ ] **Step 4：跑测试确认通过**；断言 `stageLabel(null,'cards') === ''`（无阶段时界面只显示状态词）。
+- [x] **Step 4：跑测试确认通过**；断言 `stageLabel(null,'cards') === ''`（无阶段时界面只显示状态词）。
 
-- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 分域状态机与 Qoder 错误码文案表"`
+- [x] **Step 5：提交** `git commit -m "feat(repo-wiki): 分域状态机与 Qoder 错误码文案表"`
+
+**实测修正（已完成）**：除计划列出的 API 外另导出 `ERROR_CODES`（供测试与文档核对码面）与 `LegacyStatus`/`deriveLegacyStatus`——`src/worker.ts:545` 的整体状态口径在协议升级（Task 12）前仍只有 4 值，先由 status.ts 接管而不是留在 wiki-core。错误码查表做了归一化（去掉 `_`/`-`/大小写），因为 NDJSON 与旧日志里的写法不统一（`disk_space` / `DISK-SPACE` 都要命中）。
 
 ### Task 10: 多仓发现与摘要扫描
 

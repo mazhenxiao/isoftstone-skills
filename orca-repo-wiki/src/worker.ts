@@ -5,13 +5,13 @@ import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { WikiGenerating, WikiPageContent, WikiPageMeta, WikiState } from './protocol'
 import {
   collectChangedFiles,
-  deriveStatus,
   hashText,
   pageTitle,
   parseNameOnly,
   parsePorcelainPaths
 } from './wiki-core'
 import { buildGenerationGuide, buildGenerationPrompt, guidePath } from './prompt'
+import { deriveLegacyStatus } from './status'
 import { buildWikiTree } from './paths'
 import { detectTemplate, parseWikiPlan } from './wiki-plan'
 import { readRepowikiMeta, repowikiRoot } from './repowiki-fs'
@@ -542,10 +542,10 @@ async function computeState(
         branch: workspace.branch,
         path: workspace.path
       },
-      status: deriveStatus({
-        hasWiki: scan.hasWiki,
-        changedFiles: gitInfo.changedFiles,
-        generating: snapshot.generating !== null
+      status: deriveLegacyStatus({
+        produced: scan.hasWiki,
+        changedCount: gitInfo.changedFiles.length,
+        active: snapshot.generating !== null
       }),
       language: scan.language,
       languages: scan.languages,
