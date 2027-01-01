@@ -634,15 +634,30 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
 - Modify: `src/worker.ts`（`wiki.home` 后台扫描队列 + `wiki.rescan` + `wiki.pin`）
 - Test: `src/panel.test.tsx`、`src/worker.test.ts`
 
-- [ ] **Step 1：写失败测试** —— 断言 `wiki.home` 首屏返回：当前工作区条目已详扫、其余条目 `scanAt === 0`（待扫）而不是同步扫全部；队列每完成一个仓 `post` 一次合并补丁（一次 `wiki.home` 事件里携带 ≥1 个条目，禁止每仓一事件）；`pinned` 条目排序在最前；`scanError` 非空的条目状态标签为"读取失败"并带重试动作。
+- [x] **Step 1：写失败测试** —— 断言 `wiki.home` 首屏返回：当前工作区条目已详扫、其余条目 `scanAt === 0`（待扫）而不是同步扫全部；队列每完成一个仓 `post` 一次合并补丁（一次 `wiki.home` 事件里携带 ≥1 个条目，禁止每仓一事件）；`pinned` 条目排序在最前；`scanError` 非空的条目状态标签为"读取失败"并带重试动作。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现 `HomeView`** —— `SearchInput`（按 name/path 过滤）+ `Segmented`（卡片/列表）+ 状态 `Select`（全部/已生成/未生成/读取失败）；卡片用 `Card` + `KeyValue`（分支、页数、知识卡数、最近更新）+ `Badge`（状态标签取 `STATUS_LABEL`，两域不一致时显示更"差"的那个并加副标签）；hover 显示固定图标，固定态显示 ★。
+- [x] **Step 3：实现 `HomeView`** —— `SearchInput`（按 name/path 过滤）+ `Segmented`（卡片/列表）+ 状态 `Select`（全部/已生成/未生成/读取失败）；卡片用 `Card` + `KeyValue`（分支、页数、知识卡数、最近更新）+ `Badge`（状态标签取 `STATUS_LABEL`，两域不一致时显示更"差"的那个并加副标签）；hover 显示固定图标，固定态显示 ★。
 
-- [ ] **Step 4：跑 `orca plugin test` + `check` 通过**（Review Focus ⑤ 前半：30 仓夹具下首屏请求耗时断言 `< 300 ms`，用假 `git` 计时）。
+- [x] **Step 4：跑 `orca plugin test` + `check` 通过**（Review Focus ⑤ 前半：30 仓夹具下首屏请求耗时断言 `< 300 ms`，用假 `git` 计时）。
 
-- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 首页多仓卡片墙（搜索/筛选/固定/懒扫描）"`
+- [x] **Step 5：提交** `git commit -m "feat(repo-wiki): 首页多仓卡片墙（搜索/筛选/固定/懒扫描）"`
+
+**实测修正（Task 18 落地时确认）**
+
+- 懒扫描落在 worker 侧：首屏只 `scanRepo` 聚焦仓，其余条目命中索引缓存直接复用、否则给占位摘要
+  （`scanAt === 0` ⇒ UI 显式标"待扫描"，不谎报"未生成"），未扫条目进共享队列 `homePending`。
+- 队列由单个 drain 消费，同一仓不会被重复排队；每完成 `HOME_BATCH = 3` 个仓才 `post` 一次，收口再补一次；
+  `postHome` 先比对签名，内容没变不推事件（30 仓全程 ≤ 13 条事件，`< 30` 即"禁止每仓一事件"的实测口径）。
+- 事件载荷仍是**整份合并后的列表**而非增量补丁：面板 `plugin.on('wiki.home')` 直接替换 `homeAtom`，
+  省掉面板侧合并逻辑；测试因此只断言事件数远小于仓数、且每次载荷至少带一个条目。
+- `wiki.rescan` 区分两种：带 `path` ⇒ 只详扫该仓（卡片墙"重试"）；不带 ⇒ 全量重扫并等队列扫完再返回。
+- 宿主没有 `Segmented`，展示方式（卡片/列表）用 `RadioGroup`；面板层没有 hover 态，固定图标常驻 + 标题 ★ 前缀。
+- 主标签取 `worseStatus(wiki, cards)`（`status.ts` 新增按严重度排序），`scanError` 非空时最高优先判"读取失败"，
+  另加 `文档 X · 知识卡 Y` 副行；列表态用 `Table` + `onSelectionChange`/`onRowAction` 切仓库作用域。
+- `Button` 的文本要用 `{text}` 定位、`IconButton`/`ListItem` 才走 `{label}`；顶部条已有的状态 `Badge`
+  会干扰"过滤后不再出现某标签"这类断言，首页过滤一律按 `Card`/`Table` 行断言。
 
 ### Task 19: 操作区、二次确认、状态栏与 manifest
 
