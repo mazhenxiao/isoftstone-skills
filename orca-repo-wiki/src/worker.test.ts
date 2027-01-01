@@ -241,8 +241,13 @@ test('dispatches generation, submits qoder prompt and finishes on agent done eve
     assert.equal(launchCalls.length, 1)
     assert.equal(launchCalls[0].workspaceId, WORKSPACE_ID)
     assert.equal(launchCalls[0].agent, 'qoder')
-    assert.match(launchCalls[0].prompt ?? '', /\.qoder\/repowiki\/wiki_plan\.yaml/)
-    assert.match(launchCalls[0].prompt ?? '', /repowiki\.template: architecture/)
+    const prompt = launchCalls[0].prompt ?? ''
+    assert.match(prompt, /\.qoder\/repowiki\/wiki_plan\.yaml/)
+    assert.match(prompt, /generation-guide\.md/)
+    assert.ok(prompt.length <= 4096, `agent.launch prompt over budget: ${prompt.length}`)
+    const guide = await readFile(join(repo, '.qoder', 'repowiki', '.orca', 'generation-guide.md'), 'utf8')
+    assert.match(guide, /schema_version: 1/)
+    assert.match(guide, /repowiki:\n\s+template: architecture/)
 
     const sendCalls = host.callsOf('terminal.sendText') as {
       terminalId?: string

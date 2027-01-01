@@ -103,7 +103,7 @@ export function serializeWikiPlan(plan: WikiPlan): string {
   if (plan.template) repowiki.template = plan.template
   if (plan.notes.length > 0) repowiki.notes = plan.notes.map((note) => ({ ...note }))
   if (plan.documents.length > 0) repowiki.documents = plan.documents.map((doc) => ({ ...doc }))
-  const root: { [key: string]: YamlNode } = { version: '1' }
+  const root: { [key: string]: YamlNode } = { version: plan.version }
   if (Object.keys(repowiki).length > 0) root.repowiki = repowiki
   if (plan.cardNotes.length > 0) root.knowledgecard = { notes: plan.cardNotes.map((note) => ({ ...note })) }
   return toYaml(root)

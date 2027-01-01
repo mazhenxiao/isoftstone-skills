@@ -266,7 +266,13 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
 
 - [ ] **Step 4：跑测试确认通过**，并手工核对 `orca plugin test` 输出里打印出的提示词可读（把样例 prompt 写进 `--` 注释，不进仓库）。
 
-- [ ] **Step 5：提交** `git commit -m "fix(repo-wiki): 兜底生成提示词改用 Qoder 官方契约"`
+- [x] **Step 5：提交** `git commit -m "fix(repo-wiki): 兜底生成提示词改用 Qoder 官方契约"`
+
+> 实测修正（Task 7 执行时发现）：`agent.launch` 的 `prompt` 参数被宿主限制在 **4096 字符**以内，
+> 直接把字段级样例塞进提示词会挤掉变更文件/人工编辑清单。因此提示词只保留必读要点与动态清单，
+> 完整契约（wiki_plan / metadata / knowledge 三段样例，由序列化函数生成）由 worker 落盘到
+> `.qoder/repowiki/.orca/generation-guide.md`，提示词用相对路径引用它。
+> 相应导出：`buildGenerationGuide({ language, template })`、`guidePath(repoPath)`、`GUIDE_REL_PATH`。
 
 ---
 

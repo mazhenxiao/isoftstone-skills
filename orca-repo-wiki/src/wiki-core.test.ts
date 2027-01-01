@@ -1,6 +1,5 @@
 import { assert, test } from 'orca/testing'
 import {
-  buildGenerationPrompt,
   collectChangedFiles,
   deriveStatus,
   firstHeading,
@@ -10,7 +9,6 @@ import {
   parsePorcelainPaths,
   titleFromPath
 } from './wiki-core'
-import type { WikiState } from './protocol'
 
 test('derives page titles from headings or file names', () => {
   assert.equal(firstHeading('\n# Overview\n\nbody'), 'Overview')
@@ -52,35 +50,3 @@ test('derives wiki status', () => {
   assert.equal(deriveStatus({ hasWiki: false, changedFiles: ['src/a.ts'], generating: true }), 'generating')
 })
 
-test('builds a generation prompt compatible with Qoder Repo Wiki', () => {
-  const state: WikiState = {
-    workspace: { id: 'ws', name: 'repo', branch: 'main', path: '/repo' },
-    status: 'stale',
-    language: 'zh',
-    languages: ['zh'],
-    template: 'architecture',
-    pages: [
-      { path: 'content/overview.md', title: 'Overview', edited: true, bytes: 10, modifiedAt: 1 },
-      { path: 'content/api.md', title: 'API', edited: false, bytes: 20, modifiedAt: 2 }
-    ],
-    changedFiles: ['src/api.ts'],
-    head: 'abc',
-    generating: null,
-    lastGeneratedAt: 1
-  }
-  const prompt = buildGenerationPrompt({
-    state,
-    language: 'zh',
-    template: 'architecture',
-    kind: 'stale'
-  })
-  assert.match(prompt, /\.qoder\/repowiki\/wiki_plan\.yaml/)
-  assert.match(prompt, /\.qoder\/repowiki\/zh\/content\/\*\.md/)
-  assert.match(prompt, /\.qoder\/repowiki\/zh\/meta\/repowiki-metadata\.json/)
-  assert.match(prompt, /repowiki\.template: architecture/)
-  assert.match(prompt, /Simplified Chinese/)
-  assert.match(prompt, /src\/api\.ts/)
-  assert.match(prompt, /content\/overview\.md/)
-  assert.match(prompt, /Do NOT overwrite/)
-  assert.match(prompt, /Only create or modify files inside `.qoder\/repowiki\/`/)
-})

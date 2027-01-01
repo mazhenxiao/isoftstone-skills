@@ -1,10 +1,9 @@
 import { execFile } from 'node:child_process'
-import { cp, mkdir, readFile, readdir, realpath, stat } from 'node:fs/promises'
+import { cp, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import type { WikiGenerating, WikiPageContent, WikiPageMeta, WikiState } from './protocol'
 import {
-  buildGenerationPrompt,
   collectChangedFiles,
   deriveStatus,
   hashText,
@@ -12,7 +11,10 @@ import {
   parseNameOnly,
   parsePorcelainPaths
 } from './wiki-core'
-import { detectTemplate } from './wiki-plan'
+import { buildGenerationGuide, buildGenerationPrompt, guidePath } from './prompt'
+import { buildWikiTree } from './paths'
+import { detectTemplate, parseWikiPlan } from './wiki-plan'
+import { readRepowikiMeta, repowikiRoot } from './repowiki-fs'
 
 interface WorkspaceInfo {
   id: string
@@ -655,6 +657,28 @@ function startGeneration(
   return serialized(() => startGenerationNow(orca, kindInput))
 }
 
+async function buildFallbackPrompt(
+  repoPath: string,
+  language: string,
+  input: { kind: 'full' | 'update'; changedFiles: readonly string[]; pages: WikiPageMeta[]; template: string }
+): Promise<string> {
+  const meta = await readRepowikiMeta(repoPath, language)
+  const planText = await readText(join(repowikiRoot(repoPath), 'wiki_plan.yaml'))
+  const guideFile = guidePath(repoPath)
+  await mkdir(guideFile.slice(0, guideFile.lastIndexOf('/')), { recursive: true })
+  await writeFile(guideFile, buildGenerationGuide({ language, template: input.template }), 'utf8')
+  const plan = planText !== null ? parseWikiPlan(planText) : null
+  return buildGenerationPrompt({
+    language,
+    template: input.template,
+    kind: input.kind,
+    changedFiles: input.changedFiles,
+    nodes: meta ? buildWikiTree(meta.catalogs).nodes : [],
+    editedPages: input.pages.filter((page) => page.edited).map((page) => page.path),
+    cardNotes: (plan?.cardNotes ?? []).map((note) => note.text)
+  })
+}
+
 async function startGenerationNow(
   orca: OrcaWorkerApi,
   kindInput?: 'full' | 'stale'
@@ -667,11 +691,12 @@ async function startGenerationNow(
     throw pluginError('conflict', 'Repo Wiki generation is already running')
   }
   const kind = kindInput ?? (before.state.status === 'stale' ? 'stale' : 'full')
-  const prompt = buildGenerationPrompt({
-    state: before.state,
-    language: before.state.language || settings.language,
-    template: before.state.template ?? settings.template,
-    kind
+  const language = before.state.language || settings.language
+  const prompt = await buildFallbackPrompt(workspace.path, language, {
+    kind: kind === 'stale' ? 'update' : 'full',
+    changedFiles: before.state.changedFiles,
+    pages: before.state.pages,
+    template: before.state.template ?? settings.template
   })
   const launched = await orca.host.call('agent.launch', {
     workspaceId: workspace.id,

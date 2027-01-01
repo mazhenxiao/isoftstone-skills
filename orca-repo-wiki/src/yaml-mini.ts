@@ -247,6 +247,11 @@ function encodeScalar(value: string): string {
   return `"${value.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`
 }
 
+function encodeValue(value: unknown): string {
+  if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+  return encodeScalar(String(value))
+}
+
 function isPlainObject(value: YamlNode): value is { [key: string]: YamlNode } {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
@@ -270,7 +275,7 @@ function serialize(value: YamlNode, indent: number): string[] {
         lines.push(`${pad}-`)
         lines.push(...serialize(item, indent + 2))
       } else {
-        lines.push(`${pad}- ${encodeScalar(String(item))}`)
+        lines.push(`${pad}- ${encodeValue(item)}`)
       }
     }
     return lines
@@ -298,7 +303,7 @@ function serialize(value: YamlNode, indent: number): string[] {
       } else if (entry === null) {
         lines.push(`${pad}${encodedKey}:`)
       } else {
-        lines.push(`${pad}${encodedKey}: ${encodeScalar(String(entry))}`)
+        lines.push(`${pad}${encodedKey}: ${encodeValue(entry)}`)
       }
     }
     return lines
@@ -308,7 +313,7 @@ function serialize(value: YamlNode, indent: number): string[] {
     for (const line of value.split('\n')) lines.push(`${pad}  ${line}`)
     return lines
   }
-  return [`${pad}${encodeScalar(String(value))}`]
+  return [`${pad}${encodeValue(value)}`]
 }
 
 export function toYaml(value: YamlNode, opts?: { indent?: number }): string {
@@ -321,6 +326,7 @@ export function asString(value: YamlNode | undefined): string {
 }
 
 export function asNumber(value: YamlNode | undefined): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null
   if (typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value.trim())) return Number(value)
   return null
 }
