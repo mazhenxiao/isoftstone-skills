@@ -33,7 +33,6 @@ import {
   STATUS_LABEL,
   availableActions,
   type ActionItem,
-  type CardContent,
   type CardsViewResult,
   type CliInfo,
   type DomainStatus,
@@ -55,8 +54,6 @@ const langAtom = atom<string | null>(null)
 const treeAtom = atom<WikiTreeResult | null>(null)
 const selectedNodeAtom = atom<string | null>(null)
 const cardsAtom = atom<CardsViewResult | null>(null)
-const cardAtom = atom<CardContent | null>(null)
-const cardTabsAtom = atom<string[]>([])
 const cardQueryAtom = atom<string>('')
 const pageQueryAtom = atom<string>('')
 const changedExpandedAtom = atom<boolean>(false)
@@ -180,24 +177,7 @@ async function loadTree(): Promise<void> {
   }
 }
 
-async function selectCard(id: string): Promise<void> {
-  const state = read(stateAtom)
-  const repo = currentRepo(state) ?? state?.workspace?.path ?? ''
-  try {
-    const card = await plugin.request('wiki.card', {
-      path: repo,
-      lang: read(langAtom) ?? state?.language ?? '',
-      cardId: id
-    })
-    set(cardAtom, card)
-    if (!read(cardTabsAtom).includes(id)) set(cardTabsAtom, [...read(cardTabsAtom), id])
-  } catch (error) {
-    set(cardAtom, null)
-    set(errorMessageAtom, errorText(error))
-  }
-}
-
-/** 卡片视角：模块树/卡片列表/关系都来自文件层，过滤在本地做，不再请求 worker */
+/** 卡片视角只拉文件层快照：模块树/列表本地过滤，正文交中间编辑区 */
 async function loadCards(): Promise<void> {
   const state = read(stateAtom)
   const repo = currentRepo(state)
@@ -208,29 +188,14 @@ async function loadCards(): Promise<void> {
       ...(lang ? { lang } : {})
     })
     set(cardsAtom, cards)
-    const alive = new Set([...cards.cards, ...cards.repoCards].map((item) => item.id))
-    const tabs = read(cardTabsAtom).filter((id) => alive.has(id))
-    if (cards.status === 'missing' || cards.cards.length === 0) {
-      set(cardTabsAtom, [])
-      set(cardAtom, null)
-      return
+    const scope = read(cardScopeAtom)
+    if (scope !== null && !cards.modules.some((item) => item.path === scope)) {
+      set(cardScopeAtom, null)
     }
-    const wanted = tabs[tabs.length - 1] ?? cards.cards[0].id
-    set(cardTabsAtom, tabs.length > 0 ? tabs : [wanted])
-    await selectCard(wanted)
   } catch (error) {
     set(cardsAtom, null)
     set(errorMessageAtom, errorText(error))
   }
-}
-
-function closeCard(id: string): void {
-  const tabs = read(cardTabsAtom).filter((item) => item !== id)
-  set(cardTabsAtom, tabs)
-  if (read(cardAtom)?.id !== id) return
-  const next = tabs[tabs.length - 1]
-  if (next) void selectCard(next)
-  else set(cardAtom, null)
 }
 
 function filterCards(value: string): void {
@@ -291,6 +256,20 @@ async function openPage(path: string): Promise<void> {
     } else {
       await plugin.request('wiki.openPage', { path })
     }
+  } catch (error) {
+    set(errorMessageAtom, errorText(error))
+  }
+}
+
+/** 卡片正文是 knowledge 目录里的 md：走 openFile 交中间编辑区（openPage 只认 content/） */
+async function openCard(relPath: string): Promise<void> {
+  set(errorMessageAtom, null)
+  const repo = currentRepo(read(stateAtom))
+  try {
+    await plugin.request('wiki.openFile', {
+      file: `.qoder/repowiki/${relPath}`,
+      ...(repo ? { repo } : {})
+    })
   } catch (error) {
     set(errorMessageAtom, errorText(error))
   }
@@ -534,12 +513,9 @@ export default function Panel() {
     onSelectNode: selectNode,
     onPageQuery: (value) => set(pageQueryAtom, value),
     cards: read(cardsAtom),
-    card: read(cardAtom),
-    cardTabs: read(cardTabsAtom),
     cardQuery: read(cardQueryAtom),
     cardScope: read(cardScopeAtom),
-    onSelectCard: (id) => void selectCard(id),
-    onCloseCard: closeCard,
+    onOpenCard: (relPath) => void openCard(relPath),
     onCardQuery: filterCards,
     onCardScope: scopeCards,
     homeQuery: read(homeQueryAtom),

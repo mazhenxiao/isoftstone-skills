@@ -1,6 +1,5 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import type {
-  CardContent,
   CardsViewResult,
   CliInfo,
   HomeView,
@@ -181,19 +180,6 @@ const CARD_RELATIONS = [
   { from: 'common', to: 'system', kind: 'version_of', reason: '同一能力的历史版本' }
 ]
 
-const CARD_CONTENT: CardContent = {
-  id: 'card-overview',
-  title: '公共模块概览',
-  cardType: 'overview',
-  categoryLabel: '概述 · my_aspect',
-  body: '# 公共模块\n\n## 说明\n\n公共能力封装一览。\n',
-  truncated: false,
-  modulePath: 'common',
-  parents: ['system'],
-  children: ['common/redis'],
-  relations: CARD_RELATIONS
-}
-
 const CARDS: CardsViewResult = {
   language: 'zh',
   status: 'ready',
@@ -224,8 +210,7 @@ function hostFor(
   home: HomeView = makeHome([state.summary ?? makeSummary()]),
   tree: WikiTreeResult = makeTree(),
   page: WikiPageContent = pageFixture(),
-  cards: CardsViewResult = CARDS,
-  card: CardContent = CARD_CONTENT
+  cards: CardsViewResult = CARDS
 ) {
   return mockHost({
     requests: {
@@ -234,7 +219,6 @@ function hostFor(
       'wiki.tree': tree,
       'wiki.page': page,
       'wiki.cards': cards,
-      'wiki.card': card,
       'wiki.pin': home,
       'wiki.rescan': home,
       'wiki.generate': {
@@ -279,14 +263,6 @@ async function openCards(host: ReturnType<typeof mockHost>) {
   const view = await mount(panel, { host })
   await view.select({ type: 'Tabs' }, 'cards')
   return view
-}
-
-/** 详情区自绘 tab 条：每个已开卡片一个"关闭 xxx"按钮 */
-function closers(view: { findAll(query: unknown): { props: { label?: string } }[] }): string[] {
-  return view
-    .findAll({ type: 'IconButton' })
-    .map((item) => String(item.props.label ?? ''))
-    .filter((label) => label.startsWith('关闭 '))
 }
 
 /** 测试面没有 TreeItem 查询：目录结构从 Tree 的 props.items 读 */
@@ -636,57 +612,52 @@ test('reacts to worker events pushed by the worker', async () => {
   await view.unmount()
 })
 
-test('the cards tab shows the module tree, the card list and the selected card body', async () => {
+test('the cards tab lists modules and cards, and opens a card body in the center editor', async () => {
   const host = hostFor(makeState())
   const view = await openCards(host)
 
   assert.equal(requestsOf(host, 'wiki.cards').length, 1)
   assert.deepEqual(requestsOf(host, 'wiki.cards')[0]?.input, { path: '/tmp/sample', lang: 'zh' })
   assert.ok(view.find({ text: /知识卡片（7）/ }))
+  assert.equal(requestsOf(host, 'wiki.card').length, 0, '只出列表，不再拉卡片正文')
+  assert.equal(view.find({ text: /公共能力封装一览/ }), null, '正文不在面板里渲染')
   assert.equal(view.findAll({ type: 'Tree' }).length, 1, '知识卡片视角只画模块树')
-  assert.ok(view.find({ text: /公共模块概览/ }))
-  assert.ok(view.find({ text: /技术选型/ }))
-  assert.ok(view.find({ text: /公共能力封装一览/ }), '默认打开首张卡片正文')
-  assert.ok(view.find({ text: /概述 · my_aspect/ }), '自定义锚点在类别标签呈现')
-  const first = requestsOf(host, 'wiki.card')[0]
-  assert.deepEqual(first?.input, { path: '/tmp/sample', lang: 'zh', cardId: 'card-overview' })
+
+  await view.press({ label: '公共模块结构' })
+  assert.deepEqual(requestsOf(host, 'wiki.openFile')[0]?.input, {
+    file: '.qoder/repowiki/knowledge/zh/smartpark-common/架构设计.md',
+    repo: '/tmp/sample'
+  }, '点击卡片按 repowiki 根拼路径交中间编辑区')
 
   await view.unmount()
 })
 
-test('the cards view groups relations by kind and notes unreadable module dirs', async () => {
-  const view = await openCards(hostFor(makeState()))
-
-  assert.ok(view.find({ text: /依赖（2）/ }))
-  assert.ok(view.find({ text: /相关（1）/ }))
-  assert.ok(view.find({ text: /版本（1）/ }))
-  assert.ok(view.find({ text: /相似（1）/ }))
-  assert.ok(view.find({ text: /复用配置读取/ }), 'reason 以附注呈现')
-  assert.ok(view.find({ text: /system/ }))
-  assert.ok(view.find({ text: /1 个模块目录读不到/ }))
-
-  await view.unmount()
-})
-
-test('the cards view filters cards locally and keeps opened tabs', async () => {
+test('the cards view filters cards locally and scopes the list to a module', async () => {
   const host = hostFor(makeState())
   const view = await openCards(host)
-
-  assert.deepEqual(closers(view), ['关闭 公共模块概览'])
-  await view.press({ label: '公共模块结构' })
-  assert.ok(
-    requestsOf(host, 'wiki.card').some((call) => (call.input as { cardId?: string }).cardId === 'card-arch')
-  )
-  assert.deepEqual(closers(view), ['关闭 公共模块概览', '关闭 公共模块结构'])
-
-  await view.press({ label: '关闭 公共模块结构' })
-  assert.deepEqual(closers(view), ['关闭 公共模块概览'])
-  assert.ok(view.find({ text: /公共能力封装一览/ }))
 
   await view.type({ type: 'Input' }, 'Redis', { replace: true })
   assert.ok(view.find({ text: /Redis 封装概览/ }))
   assert.equal(view.find({ text: /公共模块结构/ }), null, '过滤后未命中的卡片不再列出')
   assert.ok(view.find({ text: /筛选出 1\/5 张卡片/ }))
+
+  await view.type({ type: 'Input' }, '', { replace: true })
+  await view.selectItem({ type: 'Tree' }, 'common')
+  assert.ok(view.find({ text: /取消模块筛选/ }))
+  assert.ok(view.find({ text: /筛选出 3\/5 张卡片/ }))
+  assert.equal(view.find({ text: /仓库概述/ }), null, '按模块筛选时不列仓库级卡片')
+
+  await view.press({ text: '取消模块筛选' })
+  assert.ok(view.find({ text: /仓库概述/ }), '取消筛选后仓库级卡片回来')
+
+  await view.unmount()
+})
+
+test('the cards view notes unreadable module dirs instead of failing', async () => {
+  const view = await openCards(hostFor(makeState()))
+
+  assert.ok(view.find({ text: /1 个模块目录读不到/ }))
+  assert.ok(view.find({ text: /knowledge\/zh\/gone-module\/_module\.yaml/ }))
 
   await view.unmount()
 })
