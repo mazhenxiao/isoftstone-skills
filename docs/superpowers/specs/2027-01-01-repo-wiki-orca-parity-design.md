@@ -1,7 +1,7 @@
 # Orca Repo Wiki 1:1 复刻设计（混合分层）
 
 日期：2027-01-01
-状态：待确认
+状态：已实施（`docs/superpowers/plans/2027-01-01-repo-wiki-orca-parity.md` 24 个 Task 全部落地，`orca-repo-wiki` 165 测试全绿）
 取代：`2026-12-31-repo-wiki-orca-plugin-design.md` 的非目标部分（"不提供页面在线编辑""不实现自动定时生成""不做多仓"在本设计中不再是非目标）
 
 ## 意图
@@ -292,8 +292,9 @@ UI 状态标签集合照抄 Qoder：未生成 / Wiki 未生成 / 知识卡未生
 - 效果评估降级为本地引用计数并标注口径；自动更新只提示不自动跑。
 - 索引存插件自己的 `storage`，绝不在仓库里落 `.orca-*` 文件。
 
-## 需要实测但不阻塞定稿
+## 需要实测但不阻塞定稿（实施后回写）
 
-1. `qoder wiki sync --export` 的产物是否覆盖 `knowledge/<lang>/`。
-2. `-o json` 事件里是否有进度百分比（否则退化为阶段文案 + `content/` 文件数增量）。
-3. `wiki_plan.yaml` 的 `documents[*].goal` 缺失时 Qoder 的具体降级行为（丢弃 vs 报错）。
+1. **`qoder wiki sync --export` 未能实测**：对 `qodercli-1.2.9` 做字符串面提取，`wiki` 子命令的 usage/flag 字面量一个都没有（`repowiki` 只出现在 AI 代码统计字段里）—— 当前 CLI 版本根本不提供 `qoder wiki generate|sync`。因此 CLI 通道保留但按"宽容解析"实现，生产者的真实路径是"IDE 写文件层 + Agent 兜底"，`detectQoder` 只跑 `--version`。官方 layout 与字段面改由**已解包的 `qoder-context` bundle** 与真实仓库现存产物反推，固化成 `test/fixtures/official-repo`。
+2. **进度百分比**：NDJSON 的 `level:"step"` 事件带 `data.index/total` 时用 `Math.round(index/total*100)`，`total` 缺失时 `percent === null` 而 `done` 继续递增，界面退化为"阶段文案 + 已完成计数"。字段面按约定实现，等真机 CLI 到位再校准。
+3. **`documents[*].goal` 缺失**：本插件侧按 `error` 处理（`validateWikiPlan`），因为缺 goal 的条目在 Qoder 侧无法推断写作意图；`parent` 指向不存在的 title 才是 `warn`（降级为根节点）。`scope` 官方不支持，序列化不写。
+4. 额外结论（原设计未列）：导入侧**不做**每模块哈希校验（bundle 里 `export-hash` 0 命中），所以插件手写的交换包不会被静默拒绝，`.export-hash` 相关设计作废；Orca 面板没有目录选择器与剪贴板 API，导入靠路径输入框、复制引用靠可见文本框。

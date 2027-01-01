@@ -10,7 +10,7 @@
 
 **Spec:** `docs/superpowers/specs/2027-01-01-repo-wiki-orca-parity-design.md`
 
-工作区：`/Users/issuser/orca/workspaces/isoftstone-skills/bonefish`（Orca worktree，分支 `mazhenxiao/bonefish`）。
+工作区：本仓库的 Orca worktree（分支 `mazhenxiao/bonefish`），插件目录 `orca-repo-wiki/`。
 
 ## Global Constraints
 
@@ -57,13 +57,13 @@
 - [ ] **Step 1：免费导出卡片样本**
 
 ```bash
-qoder wiki sync --repo "/Users/issuser/work/中国远洋/smartpark" --export -o json 2>&1 | tee /tmp/repo-wiki-orca/sample/sync-export.ndjson
-find "/Users/issuser/work/中国远洋/smartpark/.qoder/repowiki" -maxdepth 4 | sort > /tmp/repo-wiki-orca/sample/tree.txt
+qoder wiki sync --repo "<本地仓库绝对路径>" --export -o json 2>&1 | tee /tmp/repo-wiki-orca/sample/sync-export.ndjson
+find "<本地仓库绝对路径>/.qoder/repowiki" -maxdepth 4 | sort > /tmp/repo-wiki-orca/sample/tree.txt
 ```
 
 Expected: `ndjson` 里出现 `level:"success"` 或 `status` 字段；`tree.txt` 里出现 `knowledge/zh/_index.yaml` 与至少一个 `knowledge/zh/<dir>/_module.yaml`。
 
-- [ ] **Step 2：逐字段比对并写权威字段表**
+- [x] **Step 2：逐字段比对并写权威字段表**
 
 对样本里的 `repowiki-metadata.json` / `_index.yaml` / `_module.yaml` / `.export-hash` 逐个 `python3 -I -c 'import json,sys;print(sorted(json.load(open(sys.argv[1]))))'`（或 `jq keys`）列出键与值的实际类型，特别确认三件事：`parent_id` 是 `""` 还是 `null`、`dependent_files` 是 `string` 还是 `string[]`、正文路径是否真的按层级嵌套（`content/<祖先>/<自身>.md`）。结论写进 `sample/README.md`。
 
@@ -71,16 +71,18 @@ Expected: `ndjson` 里出现 `level:"success"` 或 `status` 字段；`tree.txt` 
 
 若 Step 1 未产出 `knowledge/`，或 `tree.txt` 显示正文为平铺（与逆向结论矛盾），停下来把差异报告给用户并申请一次受控全量生成（`qoder wiki --repo <用户指定小仓> --language zh -o json`）；否则继续。
 
-- [ ] **Step 4：裁剪成 `official-repo` 夹具**
+- [x] **Step 4：裁剪成 `official-repo` 夹具**
 
 从样本取 2 层以上目录嵌套、含中文标题、含至少 3 个卡片类别的最小集合，复制进 `test/fixtures/official-repo/`；把样本里的邮箱/绝对路径/时间戳换成固定值。原始样本留在 `/tmp`，不入库。
 
-- [ ] **Step 5：提交**
+- [x] **Step 5：提交**
 
 ```bash
 git add orca-repo-wiki/test/fixtures/official-repo
 git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
 ```
+
+**实测修正（Task 1 收尾时补记）：** Step 0/1/3 没有按计划字面执行 —— 对 `qodercli-1.2.9` 做字符串面提取后确认当前 CLI **不提供** `qoder wiki generate|sync`，`sync --export` 这条免费样本路径根本跑不起来（也因此没有产生任何 Credits 消耗）。权威字段表与 `official-repo` 夹具改由两处证据反推并入库：已解包的 `qoder-context` bundle 里的 `render*` / `parse*` 源码，以及真实仓库现存的 `.qoder/repowiki` 产物。原始探测件留在 `/tmp/repo-wiki-orca`，Task 24 Step 6 清理。
 
 ---
 
@@ -105,15 +107,15 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   export function asRecord(value: YamlNode | undefined): Record<string, YamlNode>
   ```
 
-- [ ] **Step 1：写失败测试** —— 覆盖：两层 map、序列 of map（`- text: "..."`）、inline list（`scope: [a, b]`）、带引号含 `:` 的串、`null`/空值、`#` 注释行、块标量 `|` 与 `>`（读到即保留换行/折成空格）、CRLF。
+- [x] **Step 1：写失败测试** —— 覆盖：两层 map、序列 of map（`- text: "..."`）、inline list（`scope: [a, b]`）、带引号含 `:` 的串、`null`/空值、`#` 注释行、块标量 `|` 与 `>`（读到即保留换行/折成空格）、CRLF。
 
-- [ ] **Step 2：跑测试确认失败** —— `orca plugin test orca-repo-wiki`，期望报 `yaml-mini` 模块/函数不存在。
+- [x] **Step 2：跑测试确认失败** —— `orca plugin test orca-repo-wiki`，期望报 `yaml-mini` 模块/函数不存在。
 
-- [ ] **Step 3：实现** —— 按缩进栈解析；键值只在"行首非 `- ` 且含 `:`"时切分，值里的 `:` 不切；序列化时含 `:`、`#`、前后空格、以 `- ` 开头的字符串必须加双引号（转义 `\` 与 `"`）。
+- [x] **Step 3：实现** —— 按缩进栈解析；键值只在"行首非 `- ` 且含 `:`"时切分，值里的 `:` 不切；序列化时含 `:`、`#`、前后空格、以 `- ` 开头的字符串必须加双引号（转义 `\` 与 `"`）。
 
-- [ ] **Step 4：跑测试确认通过**，再补一个 `parseYaml(toYaml(x))` 的往返断言。
+- [x] **Step 4：跑测试确认通过**，再补一个 `parseYaml(toYaml(x))` 的往返断言。
 
-- [ ] **Step 5：提交** `git add orca-repo-wiki/src/yaml-mini.ts orca-repo-wiki/src/yaml-mini.test.ts && git commit -m "feat(repo-wiki): 增加无依赖 YAML 子集解析器"`
+- [x] **Step 5：提交** `git add orca-repo-wiki/src/yaml-mini.ts orca-repo-wiki/src/yaml-mini.test.ts && git commit -m "feat(repo-wiki): 增加无依赖 YAML 子集解析器"`
 
 ### Task 3: 正文路径规则与目录树构建
 
@@ -135,15 +137,15 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   export function buildWikiTree(catalogs: readonly WikiCatalog[]): { nodes: WikiNode[]; truncated: boolean }
   ```
 
-- [ ] **Step 1：写失败测试** —— 断言：`sanitizeName('a/b:c*d?e"f<g>h|i') === 'a_b_c_d_e_f_g_h_i'`；中文标题原样保留；`contentRelPath(['架构','公共模块'],'Redis 封装') === 'content/架构/公共模块/Redis 封装.md'`（已按 `knowledge-background-worker.mjs` 里的 `replace(/[/\\:*?"<>|]/g,"_").trim()` 定稿：空格不改写，Orca 侧只对控制字符、点号开头、>80 字符加防护）；父链存在环时不死循环（返回 `truncated:true`）；同一父下 `order` 相同则按 `name` 稳定排序；`nodes.length > 2000` 时 `truncated:true` 且不抛。
+- [x] **Step 1：写失败测试** —— 断言：`sanitizeName('a/b:c*d?e"f<g>h|i') === 'a_b_c_d_e_f_g_h_i'`；中文标题原样保留；`contentRelPath(['架构','公共模块'],'Redis 封装') === 'content/架构/公共模块/Redis 封装.md'`（已按 `knowledge-background-worker.mjs` 里的 `replace(/[/\\:*?"<>|]/g,"_").trim()` 定稿：空格不改写，Orca 侧只对控制字符、点号开头、>80 字符加防护）；父链存在环时不死循环（返回 `truncated:true`）；同一父下 `order` 相同则按 `name` 稳定排序；`nodes.length > 2000` 时 `truncated:true` 且不抛。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现** —— 树用 `Map<id, node>` 两趟（先建索引再挂 `depth`）；`parentId` 归一化：`''`/`null`/`undefined`/不在 id 集合内 → 根（对齐 Qoder"未知 parent 降级"）；有子节点的目录节点自身也产出 `relPath`（`…/<name>/<name>.md`）。
+- [x] **Step 3：实现** —— 树用 `Map<id, node>` 两趟（先建索引再挂 `depth`）；`parentId` 归一化：`''`/`null`/`undefined`/不在 id 集合内 → 根（对齐 Qoder"未知 parent 降级"）；有子节点的目录节点自身也产出 `relPath`（`…/<name>/<name>.md`）。
 
-- [ ] **Step 4：加防穿越断言测试** —— 对 20 组随机标题（含 `..`、绝对路径、`%2e%2e`、超长 300 字）断言 `contentRelPath(...)` 以 `content/` 开头、不含 `..` 路径段、总长 ≤ 200 字符（超长时按 `sanitizeName` 后截断并加 8 位哈希后缀）。
+- [x] **Step 4：加防穿越断言测试** —— 对 20 组随机标题（含 `..`、绝对路径、`%2e%2e`、超长 300 字）断言 `contentRelPath(...)` 以 `content/` 开头、不含 `..` 路径段、总长 ≤ 200 字符（超长时按 `sanitizeName` 后截断并加 8 位哈希后缀）。
 
-- [ ] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 按层级嵌套规则解析 Wiki 正文路径"`
+- [x] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 按层级嵌套规则解析 Wiki 正文路径"`
 
 ### Task 4: `repowiki-metadata.json` 读写
 
@@ -163,15 +165,15 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   export function isWikiProduced(repoPath: string, lang: string): boolean
   ```
 
-- [ ] **Step 1：写失败测试** —— 三组夹具输入：官方样本、legacy（顶层 `version/language/pages[{id,title,path,summary,sourceFiles[]}]`）、损坏 JSON。断言：官方 → `baselineCommit` 与 `catalogs.length` 正确、`nonStandard === false`；legacy → 同样能出 `catalogs`（`sourceFiles → dependentFiles`）且 `nonStandard === true`；损坏 → `null` 不抛。
+- [x] **Step 1：写失败测试** —— 三组夹具输入：官方样本、legacy（顶层 `version/language/pages[{id,title,path,summary,sourceFiles[]}]`）、损坏 JSON。断言：官方 → `baselineCommit` 与 `catalogs.length` 正确、`nonStandard === false`；legacy → 同样能出 `catalogs`（`sourceFiles → dependentFiles`）且 `nonStandard === true`；损坏 → `null` 不抛。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现读取** —— 全程"未知字段忽略、已知字段类型宽容"：`dependent_files` 接受 `string | string[]`（串按 `,` 切并 `trim`），`parent_id` 接受 `"" | null | 缺失`，数值字段接受字符串数字。序列化输出用 Task 1 定稿的权威形状（不是 legacy）。
+- [x] **Step 3：实现读取** —— 全程"未知字段忽略、已知字段类型宽容"：`dependent_files` 接受 `string | string[]`（串按 `,` 切并 `trim`），`parent_id` 接受 `"" | null | 缺失`，数值字段接受字符串数字。序列化输出用 Task 1 定稿的权威形状（不是 legacy）。
 
-- [ ] **Step 4：跑测试确认通过**；补 `parseRepowikiMeta(JSON.parse(serializeRepowikiMeta(x)))` 的往返断言（`baselineCommit` 与 `catalogs` 的 `id/name/parentId/order` 必须等值）。
+- [x] **Step 4：跑测试确认通过**；补 `parseRepowikiMeta(JSON.parse(serializeRepowikiMeta(x)))` 的往返断言（`baselineCommit` 与 `catalogs` 的 `id/name/parentId/order` 必须等值）。
 
-- [ ] **Step 5：提交** `git commit -m "fix(repo-wiki): 按官方形状解析并序列化 repowiki-metadata"`
+- [x] **Step 5：提交** `git commit -m "fix(repo-wiki): 按官方形状解析并序列化 repowiki-metadata"`
 
 ### Task 5: `wiki_plan.yaml` 读写与校验
 
@@ -195,15 +197,15 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   export function detectTemplate(yaml: string): string | null   // 兼容旧调用点的轻量读取
   ```
 
-- [ ] **Step 1：写失败测试** —— 断言 `validateWikiPlan` 命中：`documents[*].goal` 为空 → `error`；`documents.length > 500` → `error`；某 doc 的 `parent` 不在任何 `title` 中 → `warn`（"会被降级为根节点"）；同一 `parent` 子项 > 80 → `warn`；`notes.length > 50` → `warn`；整体序列化 > 2 MB → `error`；标题 > 100 字符 → `warn`（截断）。
+- [x] **Step 1：写失败测试** —— 断言 `validateWikiPlan` 命中：`documents[*].goal` 为空 → `error`；`documents.length > 500` → `error`；某 doc 的 `parent` 不在任何 `title` 中 → `warn`（"会被降级为根节点"）；同一 `parent` 子项 > 80 → `warn`；`notes.length > 50` → `warn`；整体序列化 > 2 MB → `error`；标题 > 100 字符 → `warn`（截断）。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现** —— 解析必须同时接受 `notes: [{text: ...}]`（官方）与 `notes: ["..."]` / 裸串（现网 agent 写法）并归一化成 `{text}`；序列化**不写 `scope`**（官方声明不支持）。
+- [x] **Step 3：实现** —— 解析必须同时接受 `notes: [{text: ...}]`（官方）与 `notes: ["..."]` / 裸串（现网 agent 写法）并归一化成 `{text}`；序列化**不写 `scope`**（官方声明不支持）。
 
-- [ ] **Step 4：跑测试确认通过**；再加一条：`parseWikiPlan(serializeWikiPlan(plan))` 与原对象深度相等。
+- [x] **Step 4：跑测试确认通过**；再加一条：`parseWikiPlan(serializeWikiPlan(plan))` 与原对象深度相等。
 
-- [ ] **Step 5：提交** `git commit -m "fix(repo-wiki): wiki_plan 契约改为 title/goal/parent 并去掉 scope"`
+- [x] **Step 5：提交** `git commit -m "fix(repo-wiki): wiki_plan 契约改为 title/goal/parent 并去掉 scope"`
 
 ### Task 6: 知识卡片布局解析
 
@@ -230,15 +232,15 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   export function isCardsProduced(repoPath: string, lang: string): boolean
   ```
 
-- [ ] **Step 1：写失败测试** —— 断言：`_index.yaml` 的 `modules` map 按 `path` 建索引、`children` 挂成 `parentPath`；`_module.yaml` 的四种关系读成 `CardRelation`（含 `reason` 可选）；类别文件名映射回 `card_type`（`架构设计 → architecture_design`，`tech_stack → 架构设计` 反向同理，中文环境给中文显示名）；自定义锚点 `<!-- category:my_slug -->` 被识别、非法 slug（大写/含空格/超 64）返回 `null`；`_unnamed` 目录仍能被解析。
+- [x] **Step 1：写失败测试** —— 断言：`_index.yaml` 的 `modules` map 按 `path` 建索引、`children` 挂成 `parentPath`；`_module.yaml` 的四种关系读成 `CardRelation`（含 `reason` 可选）；类别文件名映射回 `card_type`（`架构设计 → architecture_design`，`tech_stack → 架构设计` 反向同理，中文环境给中文显示名）；自定义锚点 `<!-- category:my_slug -->` 被识别、非法 slug（大写/含空格/超 64）返回 `null`；`_unnamed` 目录仍能被解析。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现 `readCardsDomain`** —— 从 `knowledge/<lang>/_index.yaml` 起步，模块目录用 `fs.readdir` 递归但**深度上限 6**（对齐"6 层内找 `_module.yaml`"）；单模块解析失败不影响其余（收集进返回值的 `scanError` 字段或写日志，由实现者择一，测试只断言"部分坏不影响整体"）。
+- [x] **Step 3：实现 `readCardsDomain`** —— 从 `knowledge/<lang>/_index.yaml` 起步，模块目录用 `fs.readdir` 递归但**深度上限 6**（对齐"6 层内找 `_module.yaml`"）；单模块解析失败不影响其余（收集进返回值的 `scanError` 字段或写日志，由实现者择一，测试只断言"部分坏不影响整体"）。
 
-- [ ] **Step 4：`isCardsProduced`** —— 有 `_index.yaml` **且**至少一个 `_module.yaml` 才算有产物；只有目录没有索引 → `false`（对应"知识卡未生成"）。跑测试确认通过。
+- [x] **Step 4：`isCardsProduced`** —— 有 `_index.yaml` **且**至少一个 `_module.yaml` 才算有产物；只有目录没有索引 → `false`（对应"知识卡未生成"）。跑测试确认通过。
 
-- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 解析 knowledge 卡片导出布局"`
+- [x] **Step 5：提交** `git commit -m "feat(repo-wiki): 解析 knowledge 卡片导出布局"`
 
 ### Task 7: 兜底生成的契约提示词
 
@@ -258,13 +260,13 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   }): string
   ```
 
-- [ ] **Step 1：写失败测试** —— 断言提示词里逐字出现：`version: 1`、`documents:`、`goal:`、`knowledge/<lang>/_index.yaml`、`schema_version: 1`、以及"只允许改动 `.qoder/repowiki/` 下的文件"；断言 `editedPages` 非空时出现"不得覆盖"清单；断言提示词中**不含** `scope:`、不含 `path:` 作为 documents 字段、不含任何家目录绝对路径。
+- [x] **Step 1：写失败测试** —— 断言提示词里逐字出现：`version: 1`、`documents:`、`goal:`、`knowledge/<lang>/_index.yaml`、`schema_version: 1`、以及"只允许改动 `.qoder/repowiki/` 下的文件"；断言 `editedPages` 非空时出现"不得覆盖"清单；断言提示词中**不含** `scope:`、不含 `path:` 作为 documents 字段、不含任何家目录绝对路径。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现** —— 内嵌一段 `wiki_plan.yaml` 与 `repowiki-metadata.json` 的最小可用样例（从 Task 5 / Task 4 的序列化函数真实生成，而不是手写字符串 —— 用 `serializeWikiPlan` 拼进模板，保证契约单改一处即可）。
+- [x] **Step 3：实现** —— 内嵌一段 `wiki_plan.yaml` 与 `repowiki-metadata.json` 的最小可用样例（从 Task 5 / Task 4 的序列化函数真实生成，而不是手写字符串 —— 用 `serializeWikiPlan` 拼进模板，保证契约单改一处即可）。
 
-- [ ] **Step 4：跑测试确认通过**，并手工核对 `orca plugin test` 输出里打印出的提示词可读（把样例 prompt 写进 `--` 注释，不进仓库）。
+- [x] **Step 4：跑测试确认通过**，并手工核对 `orca plugin test` 输出里打印出的提示词可读（把样例 prompt 写进 `--` 注释，不进仓库）。
 
 - [x] **Step 5：提交** `git commit -m "fix(repo-wiki): 兜底生成提示词改用 Qoder 官方契约"`
 
@@ -816,13 +818,13 @@ Qoder 的"知识卡片对我的帮助"是服务端口径，拿不到。这里只
 - Modify: `docs/superpowers/specs/2027-01-01-repo-wiki-orca-parity-design.md`（状态改"已实施"，把 Task 1/20 实测结论回写进"需要实测但不阻塞定稿"）
 - Modify: `docs/superpowers/plans/2026-12-31-repo-wiki-orca-plugin.md`（顶部加"被 2027-01-01 计划取代"链接）
 
-- [ ] **Step 1：跑全套** —— `orca plugin types orca-repo-wiki && orca plugin validate orca-repo-wiki && orca plugin test orca-repo-wiki && orca plugin check orca-repo-wiki`，期望全部 `code 0` / `"ok": true`。
+- [x] **Step 1：跑全套** —— `orca plugin types orca-repo-wiki && orca plugin validate orca-repo-wiki && orca plugin test orca-repo-wiki && orca plugin check orca-repo-wiki`，期望全部 `code 0` / `"ok": true`。
 
-- [ ] **Step 2：跑仓库卫生** —— `bash scripts/skill-lint.sh`（期望 `0 FAIL`）；`git status --short` 确认无 `/tmp` 衍生物、无家目录绝对路径入库（`grep -rn "/Users/issuser" orca-repo-wiki/src` 期望无输出）。
+- [x] **Step 2：跑仓库卫生** —— `bash scripts/skill-lint.sh`（期望 `0 FAIL`）；`git status --short` 确认无 `/tmp` 衍生物、无家目录绝对路径入库（`grep -rn "$HOME" orca-repo-wiki/src docs/superpowers` 期望无输出）。
 
-- [ ] **Step 3：更新 README 与两份文档链接**。
+- [x] **Step 3：更新 README 与两份文档链接**。
 
-- [ ] **Step 4：提交** `git commit -m "docs(repo-wiki): 记录 1:1 复刻的契约、能力边界与实测结论"`
+- [x] **Step 4：提交** `git commit -m "docs(repo-wiki): 记录 1:1 复刻的契约、能力边界与实测结论"`
 
 - [ ] **Step 5：沉淀 gbrain** —— `rules/api-repowiki-export`（官方 layout + 字段权威表）、`rules/comp-orca-plugin-limits`（渲染上限 / 无 sqlite / 事件只有 5 个 / 探测红线）、`experiences/orca-repowiki-contract-drift`（旧插件产物 Qoder 拒收的根因与修法）。
 
