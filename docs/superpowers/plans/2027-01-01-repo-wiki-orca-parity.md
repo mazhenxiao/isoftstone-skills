@@ -372,17 +372,19 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   export function scanRepo(repoPath: string, opts: { branch: string | null; git: GitRunner; store: IndexStore; lang: string }): Promise<RepoSummary>
   ```
 
-- [ ] **Step 1：写失败测试** —— 用夹具目录 + `git` 假件断言：`discoverRepos` 按绝对路径去重并保留首次出现的 branch、对 `.qoder/repowiki` 不存在的目录仍然返回（状态会是 missing）；`scanRepo` 对 `legacy-repo` 返回 `wiki.nonStandard === true`、`cards.status === 'missing'` 且 `scanError === null`；对 `official-repo` 返回 `cardCount === 样本卡数`；`languages` 来自 `<lang>/meta/` 与 `knowledge/<lang>/` 的并集去重排序。
+- [x] **Step 1：写失败测试** —— 用夹具目录 + `git` 假件断言：`discoverRepos` 按绝对路径去重并保留首次出现的 branch、对 `.qoder/repowiki` 不存在的目录仍然返回（状态会是 missing）；`scanRepo` 对 `legacy-repo` 返回 `wiki.nonStandard === true`、`cards.status === 'missing'` 且 `scanError === null`；对 `official-repo` 返回 `cardCount === 样本卡数`；`languages` 来自 `<lang>/meta/` 与 `knowledge/<lang>/` 的并集去重排序。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现 `scanRepo`** —— 缓存优先：`fileStamp(metadata)` + `fileStamp(_index.yaml)` 与索引里存的 stamp 一致时直接返回缓存的 `RepoSummary`（只更新 `run`/`pinned` 两个易变字段）；git 调用复用现有 `execFile` 封装（`rev-parse HEAD`、`rev-parse --abbrev-ref HEAD`、`status --porcelain --untracked-files=all`、`diff --name-only <baseline>..HEAD`），非 git 目录 → `gitAvailable:false` 且 `changedFiles` 只取 `status` 不可用时的空数组。
+- [x] **Step 3：实现 `scanRepo`** —— 缓存优先：`fileStamp(metadata)` + `fileStamp(_index.yaml)` 与索引里存的 stamp 一致时直接返回缓存的 `RepoSummary`（只更新 `run`/`pinned` 两个易变字段）；git 调用复用现有 `execFile` 封装（`rev-parse HEAD`、`rev-parse --abbrev-ref HEAD`、`status --porcelain --untracked-files=all`、`diff --name-only <baseline>..HEAD`），非 git 目录 → `gitAvailable:false` 且 `changedFiles` 只取 `status` 不可用时的空数组。
 
-- [ ] **Step 4：Review Focus ② 的扫描面测试**：新增一条断言 —— 把 `official-repo` 的 `zh/meta/repowiki-metadata.json` 换成 `"{}"`（损坏 JSON）后 `scanRepo` 返回 `wiki.status === 'unreadable'`、`scanError` 非空、且进程不抛。
+- [x] **Step 4：Review Focus ② 的扫描面测试**：新增一条断言 —— 把 `official-repo` 的 `zh/meta/repowiki-metadata.json` 换成 `"{}"`（损坏 JSON）后 `scanRepo` 返回 `wiki.status === 'unreadable'`、`scanError` 非空、且进程不抛。
 
-- [ ] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 多仓发现与摘要扫描（带 mtime 缓存）"`
+- [x] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 多仓发现与摘要扫描（带 mtime 缓存）"`
 
 ---
+
+**实测修正（已完成）**：`RepoSummary` 多了一个可选 `cache: { branch, lang, meta, cards }`——stamp 缓存判据要跟摘要一起过索引层，另开键位反而多一处失效逻辑。`scanError` 只记仓库级失败（metadata 解析不出），单个模块目录坏掉留在 `CardsDomain.scanErrors` 里，否则 official 夹具会一直报"扫描失败"。损坏用例改用现成的 `broken-repo` 夹具（metadata 是半截 JSON），不去改写 official 夹具。缓存命中时会重写 `run`/`pinned`/`scanAt`，其余字段原样复用；`opts.branch` 与缓存分支不一致时强制重扫。
 
 ## Phase 3 · 生产者（M2）
 
