@@ -1,0 +1,10 @@
+version: 1
+repowiki:
+  template: architecture
+  notes:
+    - text: 只保留两个页面用于夹具
+  documents:
+    - title: 项目概览
+      goal: 说明仓库定位
+    - title: 数据模型
+      goal: 说明表结构约定
