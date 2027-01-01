@@ -134,6 +134,7 @@ function indexModules(index: Record<string, unknown>): { modules: CardModule[]; 
     ordinals.set(parent ?? '', ordinal + 1)
     const scope = stringsOf(record.scope).length > 0 ? stringsOf(record.scope) : stringsOf(asRecord(record.kk_meta).paths)
     const dirName = asString(record.dir_name)
+    const moduleId = asString(record.kk_module_id)
     out.push({
       path,
       dirName: dirName || dirNameFor(asString(record.title) || path),
@@ -141,7 +142,7 @@ function indexModules(index: Record<string, unknown>): { modules: CardModule[]; 
       scope,
       parentPath: parent,
       ordinal,
-      moduleId: asString(record.kk_module_id) || undefined
+      ...(moduleId ? { moduleId } : {})
     })
   }
   return { modules: out, raw: new Map(Object.entries(modules).map(([path, value]) => [path, asRecord(value)])) }
@@ -182,7 +183,8 @@ export async function readCardsDomain(repoPath: string, lang: string): Promise<C
       scanErrors.push(`knowledge/${lang}/${module.dirName}/_module.yaml`)
       continue
     }
-    module.moduleId = asString(file.kk_module_id) || module.moduleId
+    const fileId = asString(file.kk_module_id)
+    if (fileId) module.moduleId = fileId
     const ordinal = asNumber(file.kk_ordinal)
     if (ordinal !== null) module.ordinal = ordinal
     for (const type of stringsOf(file.kk_repo_cards)) {
