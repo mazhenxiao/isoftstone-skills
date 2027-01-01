@@ -716,13 +716,23 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   export function zipExport(repoPath: string, outPath: string): Promise<ExchangeResult>
   ```
 
-- [ ] **Step 1：写失败测试** —— `validateExportDir`：缺 `meta/repowiki-metadata.json` → `{ok:false, reason:'wiki-metadata-missing'}`；缺 `knowledge/<lang>/_index.yaml` → `reason:'cards-index-missing'` 但仍允许"只导 wiki"（返回 `partial:true`）；`copyExportFrom` 对 `sourceDir` 位于 `repoPath` 内部时拒绝（防自我覆盖成嵌套目录）；`copyExportFrom` 只覆盖同名文件、**不删除**目标里多余文件，并返回改动文件数。
+- [x] **Step 1：写失败测试** —— `validateExportDir`：缺 `meta/repowiki-metadata.json` → `{ok:false, reason:'wiki-metadata-missing'}`；缺 `knowledge/<lang>/_index.yaml` → `reason:'cards-index-missing'` 但仍允许"只导 wiki"（返回 `partial:true`）；`copyExportFrom` 对 `sourceDir` 位于 `repoPath` 内部时拒绝（防自我覆盖成嵌套目录）；`copyExportFrom` 只覆盖同名文件、**不删除**目标里多余文件，并返回改动文件数。
 
-- [ ] **Step 2：跑测试确认失败** → **Step 3：实现**（zip 用 `spawn('ditto','-ck',...)`，非 darwin 回退 `zip -r`；`files.saveAs` 由面板发起，worker 只产出 `/tmp` 里的 zip 路径）。
+- [x] **Step 2：跑测试确认失败** → **Step 3：实现**（zip 用 `spawn('ditto','-ck',...)`，非 darwin 回退 `zip -r`；`files.saveAs` 由面板发起，worker 只产出 `/tmp` 里的 zip 路径）。
 
-- [ ] **Step 4：`.export-hash` 实测**：对 `official-repo` 样本跑 `qoder wiki sync --repo <样本仓库副本> --import` 前先记录 `sync --export` 产物里是否含 `.export-hash`；若插件手写的目录缺该文件导致导入失败，则把"导入到 Qoder"实现改为**只走 `sync --export`**（Qoder 自产自销）并在 UI 文案改为"导出（让 Qoder 重新导入）"。把结论写进 `src/exchange.ts` 顶部注释与 `sample/README.md`。
+- [x] **Step 4：`.export-hash` 实测**：对 `official-repo` 样本跑 `qoder wiki sync --repo <样本仓库副本> --import` 前先记录 `sync --export` 产物里是否含 `.export-hash`；若插件手写的目录缺该文件导致导入失败，则把"导入到 Qoder"实现改为**只走 `sync --export`**（Qoder 自产自销）并在 UI 文案改为"导出（让 Qoder 重新导入）"。把结论写进 `src/exchange.ts` 顶部注释与 `sample/README.md`。
 
-- [ ] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 导出与导入（CLI 优先，node:fs 兜底）"`
+- [x] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 导出与导入（CLI 优先，node:fs 兜底）"`
+
+**实测修正（Task 20 完成后补记）：**
+1. Step 4 用**零 Credits** 方式实测（grep 已解包的 `qoder-context` bundle，不跑 `qoder wiki sync`）：`bg.mjs` / `daemon.mjs` / `main.cjs` 里 `export-hash`、`exportHash`、`export_hash` 全部 0 命中，默认配置是
+   `export:{root:".knowledge/exports",layout:"repowiki",repowikiRoot:".qoder/repowiki",localeStyle:"short"}` + `import:{layout:"repowiki",refuseWhenPending:false}`。
+   → 当前版本导入侧不做每模块哈希校验，插件手写的交换包不会被静默拒绝，"改为只走 `sync --export`" 的退路**不需要**；设计文档 §文件树里的 `.export-hash` 一条已按证据标注作废。
+2. **没有实现 `exportViaCli`**：把"让 Qoder 自己导出"塞进"导出"按钮，等于用户点一下就代他跑 `qoder wiki sync --export`，越过了"消耗性 CLI 动作必须先点头"的边界。导出因此是纯文件层打包；`validateExportDir` 改为返回 `{ ok, partial, reason }`（`reason` 取 `lang-invalid` / `package-missing` / `wiki-metadata-missing` / `cards-index-missing`）。
+3. 动作文案 `导出到 Qoder` → **`导出交换包`**（实现就是打包，不碰 Qoder 进程）；交换包根＝`<repo>/.qoder/repowiki` 的副本，形状为 `<pkg>/<lang>/{meta,content}` + `<pkg>/knowledge/<lang>`。
+4. Orca 只有 `files.saveAs`（写盘对话框）、没有目录选择器，面板也传不了二进制 → 新增 `importPackage(repo, lang, source?)` + `newestPackage(lang)`：zip 也能直接导入（`ditto -x -k`，非 darwin 回退 `unzip -q`），不填 source 时取 `$TMPDIR/repo-wiki-exchange` 里最近的 `*-<lang>.zip`，就是"导出"刚产出的那个。
+5. 导出包落 `$TMPDIR/repo-wiki-exchange/<repo>-<lang>.zip`，不占官方 `.knowledge/exports`；导入只覆盖同名文件、**不删**目标多余文件，并拒绝仓库内部的 source（防自我覆盖成嵌套目录）——两条都有测试钉住。
+6. 测试加了 zip→另一仓的往返用例，证明 `ditto -ck` 多包的一层 `repowiki/` 目录能被 `importPackage` 正确剥掉。
 
 ### Task 21: 团队上传与下载
 

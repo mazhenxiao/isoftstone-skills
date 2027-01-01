@@ -95,7 +95,7 @@ export function availableActions(
     const teamHint = teamOff ? '设置里已关闭团队同步' : NO_CLI
     items.push(
       item('regenerate', '重新生成', 'zap', 'neutral', { confirm: CREDIT_CONFIRM }),
-      item('export', '导出到 Qoder', 'file-text', 'neutral', {
+      item('export', '导出交换包', 'file-text', 'neutral', {
         enabled: cli.available,
         hint: cli.available ? null : NO_CLI
       }),

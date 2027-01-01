@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { cp, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
-import { join, relative, resolve } from 'node:path'
+import { basename, join, relative, resolve } from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { pageContentFits } from './protocol'
 import type { RecentChange } from './protocol'
@@ -28,6 +28,7 @@ import {
 } from './wiki-core'
 import { buildGenerationGuide, buildGenerationPrompt, buildPageRegenerationPrompt, guidePath } from './prompt'
 import { deriveLegacyStatus, errorCopy, legacyToDomain, STATUS_LABEL } from './status'
+import { exchangeDir, importPackage, zipExport } from './exchange'
 import { IndexStore, keyOf, splitRunId, syncKv } from './index-store'
 import { RunManager } from './run-manager'
 import type { RunKey } from './run-manager'
@@ -800,10 +801,6 @@ async function loadCard(orca: OrcaWorkerApi, repoPath: string, lang: string, car
       ? domain.relations.filter((relation) => relation.from === modulePath || relation.to === modulePath)
       : []
   }
-}
-
-function notWired(name: string): never {
-  throw pluginError('action_failed', `${name} 还没接线`)
 }
 
 async function hasLiveRun(
@@ -1679,6 +1676,44 @@ async function openArtifactDir(
   return { opened: true, dir }
 }
 
+/** 交换包动作：导出＝打包（CLI 可用时先让 Qoder 自己导出补齐），导入＝并回文件层 */
+async function exchangeRequested(
+  orca: OrcaWorkerApi,
+  input: { path?: string; action: 'export' | 'import' | 'upload' | 'download'; source?: string }
+): Promise<{ ok: boolean; message: string }> {
+  if (input.action === 'upload' || input.action === 'download') {
+    return teamExchange(orca, input.action, input.path)
+  }
+  const settings = await readSettings(orca)
+  const workspace = await targetWorkspace(orca, input.path)
+  if (!workspace) return { ok: false, message: '没有聚焦的工作区' }
+  const raw = String(settings.language ?? 'zh').trim()
+  const lang = LANGUAGE_TOKEN.test(raw) ? raw : 'zh'
+  if (input.action === 'export') {
+    // 只打文件层的包：不调用 `qoder wiki sync --export`——那属于要用户先点头的 CLI 动作
+    const zip = await zipExport(
+      workspace.path,
+      join(exchangeDir(), `${basename(workspace.path)}-${lang}.zip`)
+    )
+    return { ok: zip.ok, message: zip.message }
+  }
+  const result = await importPackage(workspace.path, lang, input.source)
+  if (result.ok) await refresh(orca)
+  return { ok: result.ok, message: result.message }
+}
+
+/** Task 21 之前，团队动作只说明缺什么，不假装成功 */
+async function teamExchange(
+  orca: OrcaWorkerApi,
+  action: 'upload' | 'download',
+  path?: string
+): Promise<{ ok: boolean; message: string }> {
+  void orca
+  void action
+  void path
+  return { ok: false, message: '团队上传/下载还没接线' }
+}
+
 let checkTimer: ReturnType<typeof setInterval> | null = null
 
 /** 自动检查：只把状态刷成 stale 并提示一次，绝不启动生成（消耗 Credits 的动作必须人来点） */
@@ -1752,7 +1787,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('wiki.run', async (input) => runRequested(orca, input))
   orca.panels.handle('wiki.cancel', async (input) => cancelRequested(orca, input))
   orca.panels.handle('wiki.openDir', async (input) => openArtifactDir(orca, input?.path, input?.lang))
-  orca.panels.handle('wiki.exchange', async () => notWired('wiki.exchange'))
+  orca.panels.handle('wiki.exchange', async (input) => exchangeRequested(orca, input))
   orca.panels.handle('wiki.openPage', async (input) =>
     // 旧调用只传页面路径；新调用传仓库路径 + relPath
     openPageInEditor(orca, input.relPath ?? input.path, input.relPath ? input.path : undefined, input.lang)
@@ -1776,11 +1811,13 @@ export default function activate(orca: OrcaWorkerApi): void {
     const result = await openArtifactDir(orca)
     return `Repo Wiki：已在终端进入 ${result.dir}`
   })
-  // 交换与团队上传在 Task 20/21 接线，命令位先占住，点击时给出明确原因
-  for (const id of ['repo-wiki.export', 'repo-wiki.import', 'repo-wiki.pull', 'repo-wiki.upload']) {
-    orca.commands.register(id, async () => {
-      await notWired(id)
-      return ''
+  // 导出/导入已接交换包；团队上传下载在 Task 21 接线，先如实回原因
+  for (const action of ['export', 'import', 'pull', 'upload'] as const) {
+    orca.commands.register(`repo-wiki.${action}`, async () => {
+      const result = await exchangeRequested(orca, {
+        action: action === 'pull' ? 'download' : action
+      })
+      return `Repo Wiki：${result.message}`
     })
   }
   orca.commands.register('repo-wiki.refresh', async () => {

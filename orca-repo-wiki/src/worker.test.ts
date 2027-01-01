@@ -1033,3 +1033,46 @@ test('the auto check stays silent when autoCheck is turned off', async () => {
     await rm(repo, { recursive: true, force: true })
   }
 })
+
+test('wiki.exchange exports a package and imports one back', async () => {
+  const repo = await initRepo()
+  const pkg = await mkdtemp(join(tmpdir(), 'repo-wiki-pkg-'))
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    await stampOfficialMeta(repo)
+    const host = hostFor(repo, {})
+    const workerHandle = await mountWorker(worker, { host })
+    await workerHandle.request('wiki.state')
+
+    const exported = await workerHandle.request('wiki.exchange', { action: 'export' })
+    assert.equal(exported.ok, true, exported.message)
+    assert.match(exported.message, /已导出交换包/)
+    assert.equal(host.callsOf('agent.launch').length, 0, '导出只是打包，不该惊动 CLI 或 Agent')
+
+    await mkdir(join(pkg, 'zh', 'meta'), { recursive: true })
+    await mkdir(join(pkg, 'zh', 'content'), { recursive: true })
+    await writeFile(
+      join(pkg, 'zh', 'meta', 'repowiki-metadata.json'),
+      JSON.stringify({ wiki_repo: { last_commit_id: 'b'.repeat(40) }, wiki_catalogs: [], wiki_items: [] }),
+      'utf8'
+    )
+    await writeFile(join(pkg, 'zh', 'content', '概述.md'), '# 概述\n\n交换包版本。\n', 'utf8')
+
+    const imported = await workerHandle.request('wiki.exchange', { action: 'import', source: pkg })
+    assert.equal(imported.ok, true, imported.message)
+    assert.match(
+      await readFile(join(repo, '.qoder', 'repowiki', 'zh', 'content', '概述.md'), 'utf8'),
+      /交换包版本/
+    )
+
+    const team = await workerHandle.request('wiki.exchange', { action: 'upload' })
+    assert.equal(team.ok, false)
+    assert.match(team.message, /还没接线/)
+
+    await workerHandle.deactivate()
+  } finally {
+    await rm(pkg, { recursive: true, force: true })
+    await rm(repo, { recursive: true, force: true })
+  }
+})

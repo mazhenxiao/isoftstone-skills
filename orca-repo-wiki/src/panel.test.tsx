@@ -583,7 +583,7 @@ test('the actions bar disables CLI-only actions and says why', async () => {
   const state = makeState({ changedFiles: ['src/api.ts'] })
   const view = await mount(panel, { host: hostFor(state, makeHome([state.summary])) })
 
-  assert.equal(view.find({ type: 'Button', text: '导出到 Qoder' })?.disabled, true)
+  assert.equal(view.find({ type: 'Button', text: '导出交换包' })?.disabled, true)
   assert.equal(view.find({ type: 'Button', text: '团队上传' })?.disabled, true)
   assert.ok(view.find({ text: /未检测到 qoder CLI/ }), '禁用必须给出原因')
   assert.equal(view.find({ type: 'Button', text: '刷新' })?.disabled, false)

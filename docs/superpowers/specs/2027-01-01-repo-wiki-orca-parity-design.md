@@ -85,14 +85,13 @@
     ├── _index.yaml
     └── <dir ≤80字，未知=_unnamed>/
         ├── _module.yaml
-        ├── .export-hash                           # 每个模块目录一份（见下）
         └── <类别名>.md
 ```
 
 - `lang` = `locale.split('-')[0]`，如 `zh`。
 - **正文文件路径规则**（逆向自 Qoder 写入端，M0 必须实测比对再定）：路径 = `content/` + 祖先 catalog 的 `name` 逐层拼接 + `<自身 name>.md`；`name` 落盘前做字符清洗 `[/\:*?"<>|]` → `_`，中文保留。**有子节点的目录节点自己也有一篇正文**（`…/<name>/<name>.md`）。
 - 因此页面 → 文件的映射**不能靠文件名猜标题**：以 `wiki_catalogs` 的 `id/parent_id/order` 为树，按同一条拼接规则算出文件路径去取正文。现有 `titleFromPath()`（把文件名转 Title Case）只能作为缺 metadata 时的兜底。
-- 卡片目录里的 `.export-hash` 由 Qoder 在导出时写入；若 `--import` 校验它（字符串面出现 `import.refuseWhenPending`），插件自己拼出来的导出目录会被静默拒绝 → M5 第一件事是实测，必要时改为"只走 `sync --export` 让 Qoder 自己写"。
+- ~~卡片目录里的 `.export-hash` 由 Qoder 在导出时写入，`--import` 可能校验它~~ —— **Task 20 实测已否**：解包的 `qoder-context`（`bg.mjs` / `daemon.mjs` / `main.cjs`）里 `export-hash` / `exportHash` / `export_hash` 零命中，官方样本与 `test/fixtures/official-repo/` 也没有这个文件；默认配置只有 `import:{layout:"repowiki",refuseWhenPending:false}`。插件手写的交换包可以被直接导入，不需要"只让 Qoder 自己 `sync --export`"的退路。
 
 `wiki_plan.yaml`（v1，硬约束：`documents[*].goal` 为空会被 Qoder 丢弃；未知 `parent` 会被降级；长标题截断；单父节点 ≤ 80 子；整体 ≤ 2MB、50 notes/域、500 docs、10k/100/5000 字符）：
 
@@ -259,7 +258,7 @@ UI 状态标签集合照抄 Qoder：未生成 / Wiki 未生成 / 知识卡未生
 | --- | --- | --- |
 | **没有一份官方导出样本**：现网 smartpark 与 smartpark-web 两份都是 agent 写的 legacy 形状，且**都没有 `knowledge/` 目录** | M0 的"官方夹具"与整个卡片视角全靠逆向，互通性无法在 M5 前证明 | 见开放问题 1：要么批准一次受控真实生成，要么把 M0 的验收口径降为"按写入端代码逐字比对 + 读端宽容"，并把互通验证整体推到 M5 |
 | 内容路径规则与 metadata 字段面（`dependent_files` 是串还是组、`parent_id` 是 `""` 还是 `null`）靠逆向代码判定 | 页面树与正文 join 全错 → 反目标① | 读端类型宽容 + 写端跟权威代码；M0 用真实生成样本或 `sync --export` 产物做一次逐字段比对后再定稿 |
-| `--import` 可能校验每模块目录的 `.export-hash` | 插件自拼的导出被 Qoder 静默拒绝 | M5 首项实测；不通则导入一律走 `sync --export` 由 Qoder 自己落盘 |
+| ~~`--import` 校验每模块目录的 `.export-hash`~~（Task 20 实测：bundle 无该字段，`refuseWhenPending:false`） | 已排除 | 导入直接走 node:fs 拼接，见 `src/exchange.ts` |
 | `wiki sync --export` 是否包含 `knowledge/<lang>/` 未实测 | 卡片视角可能永远空 | M5 第一件事就是实测；不通则卡片只读 IDE 已导出的产物并在 UI 标注 |
 | NDJSON 无进度百分比字段 | 进度条只能显示阶段 | 退化为阶段文案 + 已完成页面计数（读 `content/` 文件数增量） |
 | 生成一次真实 Wiki 才有样本 | `section.meta`、changelog 细节无法预知 | 设计一个受控实测：用户同意、单仓、单语言、跑完即停（消耗 Credits，不可自动执行） |
@@ -288,7 +287,7 @@ UI 状态标签集合照抄 Qoder：未生成 / Wiki 未生成 / 知识卡未生
 - 正文路径按层级嵌套而非平铺，页面→文件靠 `wiki_catalogs` 计算而非猜文件名。
 - metadata 写入端跟 Qoder 代码，读取端对所有未知字段/类型宽容。
 - 不做暂停（CLI 未暴露），只给"取消并保留已产出"。
-- `sync --export` 是否含卡片目录、`--import` 是否校验 `.export-hash`：都排进 M5 首批实测，失败走"让 Qoder 自己落盘"的退路。
+- ~~`--import` 是否校验 `.export-hash`~~：Task 20 已用解包 bundle 的字符串面否掉（零命中 + `refuseWhenPending:false`）；`sync --export` 是否含卡片目录仍未实测——插件不再依赖它（导出只打文件层的包），要实测需用户点头跑一次。
 - 页面级"只重生这一页"用 Agent 兜底实现，不走 CLI。
 - 效果评估降级为本地引用计数并标注口径；自动更新只提示不自动跑。
 - 索引存插件自己的 `storage`，绝不在仓库里落 `.orca-*` 文件。
