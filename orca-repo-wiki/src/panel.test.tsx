@@ -235,10 +235,8 @@ function hostFor(
       'wiki.page': page,
       'wiki.cards': cards,
       'wiki.card': card,
-      'wiki.openFile': { opened: true },
       'wiki.pin': home,
       'wiki.rescan': home,
-      'wiki.regeneratePage': { dispatched: true, reason: null },
       'wiki.generate': {
         terminalId: 'term-1',
         state: makeState({
@@ -248,7 +246,6 @@ function hostFor(
         })
       },
       'wiki.openPage': { opened: true },
-      'wiki.savePage': { saved: true, message: '已保存 content/概述.md' },
       'wiki.run': (input) => ({
         started: true,
         reason: null,
@@ -429,30 +426,36 @@ test('shows empty state and dispatches generation for a missing wiki', async () 
   await view.unmount()
 })
 
-test('the pages tab draws the catalog tree and loads the selected page body', async () => {
-  const host = hostFor(makeState())
+test('the pages tab draws only the catalog tree and opens pages in the center editor', async () => {
+  // c_arch 当作纯目录节点（没有自己的正文），用来验证点目录不开文件
+  const nodes = TREE_NODES.map((node) => (node.id === 'c_arch' ? { ...node, relPath: null } : node))
+  const host = hostFor(makeState(), makeHome([makeSummary()]), makeTree(nodes))
   const view = await openPages(host)
 
   assert.ok(view.find({ type: 'Tree' }), '页面视角渲染目录树')
   assert.ok(view.find({ text: /目录（4）/ }))
   assert.equal(flatten(treeItems(view)).length, 4)
   assert.ok(view.find({ text: /Redis 封装/ }))
-  assert.ok(view.find({ text: /项目概览/ }), '默认选中首个页面并渲染正文')
-  assert.ok(view.find({ text: /这是摘要正文/ }))
-  // 选中节点后按 nodeId 取正文，而不是把整页列表内联预览
+  assert.ok(view.find({ text: /点击页面即在 Orca 中间编辑区打开正文/ }))
+  assert.equal(view.find({ type: 'Markdown' }), null, '面板不再内联渲染正文')
+  // 打开列表不抢编辑器：加载目录时不取正文、也不自动开文件
+  assert.equal(requestsOf(host, 'wiki.openPage').length, 0, '加载目录不会自动打开文件')
   assert.ok(
-    requestsOf(host, 'wiki.page').some(
-      (call) => (call.input as { nodeId?: string })?.nodeId === 'c_overview'
-    )
+    requestsOf(host, 'wiki.page').every(
+      (call) => (call.input as { nodeId?: string }).nodeId === undefined
+    ),
+    '页面视角不再按 nodeId 拉正文（概览页的摘要除外）'
   )
 
   await view.selectItem({ type: 'Tree' }, 'c_common')
-  const pageCalls = requestsOf(host, 'wiki.page')
-  const picked = pageCalls.find(
-    (call) => (call.input as { nodeId?: string })?.nodeId === 'c_common'
-  )
-  assert.ok(picked, '切换节点按 nodeId 取正文')
-  assert.equal((picked?.input as { repo?: string })?.repo, '/tmp/sample')
+  const opened = requestsOf(host, 'wiki.openPage').at(-1)?.input as
+    | { relPath?: string; repo?: string }
+    | undefined
+  assert.equal(opened?.relPath, 'content/架构设计/公共模块/公共模块.md', '点击页面按相对路径打开')
+  assert.equal(opened?.path, '/tmp/sample', 'path 位带仓路径，worker 才不会开错仓')
+
+  await view.selectItem({ type: 'Tree' }, 'c_arch')
+  assert.equal(requestsOf(host, 'wiki.openPage').length, 1, '目录节点只选中展开，不开文件')
 
   await view.unmount()
 })
@@ -480,7 +483,6 @@ test('the pages view filters the catalog tree and keeps the matched branch', asy
   await view.unmount()
 })
 
-// Task 22：面板内的"编辑此页"——行内改正文并回写，编辑器打开仍是首选路径。
 // Task 23：概览页的"作用分布"必须写明口径，且没数据时不摆空表。
 test('the overview shows local effect counts with an honest caption', async () => {
   const bare = await mount(panel, { host: hostFor(makeState()) })
@@ -503,78 +505,10 @@ test('the overview shows local effect counts with an honest caption', async () =
   await view.unmount()
 })
 
-test('the pages view edits the body in place and saves it back', async () => {
-  const host = hostFor(makeState())
-  const view = await openPages(host)
-
-  assert.equal(view.find({ type: 'Textarea' }), null, '默认不给编辑框')
-  await view.press({ text: '编辑此页' })
-  const box = view.find({ type: 'Textarea' })
-  assert.ok(box, '编辑态给出正文输入框')
-  assert.match(String(box?.props.value ?? ''), /这是摘要正文/)
-
-  await view.type({ type: 'Textarea' }, '\n\n人工补了一段。')
-  await view.press({ text: '保存' })
-  const saved = requestsOf(host, 'wiki.savePage')[0]
-  assert.deepEqual(saved?.input, {
-    path: 'content/概述.md',
-    repo: '/tmp/sample',
-    nodeId: 'c_overview',
-    content: '# 项目概览\n\n这是摘要正文。\n\n人工补了一段。'
-  })
-  assert.equal(view.find({ type: 'Textarea' }), null, '保存后退出编辑态')
-
-  await view.press({ text: '编辑此页' })
-  await view.press({ text: '取消' })
-  assert.equal(view.find({ type: 'Textarea' }), null, '取消直接丢弃草稿')
-
-  await view.unmount()
-})
-
-test('the pages toolbar opens the source, quotes the page and dispatches it', async () => {
-  const host = hostFor(makeState())
-  const view = await openPages(host)
-
-  await view.press({ text: '源码' })
-  assert.ok(view.find({ type: 'CodeView' }), '源码态用 CodeView 展示 markdown')
-  await view.press({ text: '渲染' })
-  assert.equal(view.find({ type: 'CodeView' }), null)
-
-  await view.press({ text: '在编辑器打开' })
-  assert.ok(
-    requestsOf(host, 'wiki.openPage').some(
-      (call) => (call.input as { relPath?: string })?.relPath === 'content/概述.md'
-    )
-  )
-
-  await view.press({ text: '复制引用' })
-  const quote = view.find({ type: 'CodeView' })
-  assert.ok(quote, '复制引用给出可手抄的引用文本块')
-  assert.match(String(quote?.props.code ?? ''), /引用文件：README\.md/)
-
-  await view.press({ text: '作为上下文派发' })
-  const dispatch = requestsOf(host, 'wiki.regeneratePage')[0]
-  assert.deepEqual(dispatch?.input, { path: '/tmp/sample', lang: 'zh', nodeId: 'c_overview' })
-
-  await view.press({ label: 'README.md' })
-  const openFile = requestsOf(host, 'wiki.openFile')[0]
-  assert.deepEqual(openFile?.input, { file: 'README.md', repo: '/tmp/sample' })
-
-  await view.unmount()
-})
-
-test('the pages view marks stale nodes, manual edits and mermaid blocks', async () => {
+test('the pages view marks stale nodes in the tree', async () => {
   const staleTree = makeTree(TREE_NODES.map((node) => (node.id === 'c_arch' ? { ...node, stale: true } : node)))
-  const page = pageFixture({
-    edited: true,
-    stale: true,
-    content: '# 项目概览\n\n```mermaid\ngraph TD\n  A-->B\n```\n'
-  })
-  const view = await openPages(hostFor(makeState(), makeHome([makeSummary()]), staleTree, page))
+  const view = await openPages(hostFor(makeState(), makeHome([makeSummary()]), staleTree))
 
-  assert.ok(view.find({ text: /已手动编辑/ }))
-  assert.ok(view.find({ text: /引用文件有变更/ }))
-  assert.ok(view.find({ text: /图表需在编辑器预览/ }))
   const arch = flatten(treeItems(view)).find((item) => item.key === 'c_arch')
   assert.match(String(arch?.description ?? ''), /待更新/, 'stale 节点在树里带标记')
 
@@ -597,18 +531,6 @@ test('the pages view notes the tree cap instead of failing on a huge tree', asyn
   assert.ok(view.find({ text: /仅展示前 2000 项/ }))
   assert.equal(view.errors.length, 0)
   assert.equal(view.refusals.length, 0)
-
-  await view.unmount()
-})
-
-test('a directory node shows a hint instead of an empty body', async () => {
-  const tree = makeTree([{ ...TREE_NODES[1], relPath: null }])
-  const view = await openPages(
-    hostFor(makeState(), makeHome([makeSummary()]), tree, pageFixture({ content: '', emptyDir: true, path: '' }))
-  )
-
-  assert.ok(view.find({ text: /该节点是目录/ }))
-  assert.equal(view.find({ text: /这是摘要正文/ }), null)
 
   await view.unmount()
 })

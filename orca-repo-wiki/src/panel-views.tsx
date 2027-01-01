@@ -5,7 +5,6 @@ import {
   Button,
   Callout,
   Card,
-  CodeView,
   EmptyState,
   Grid,
   IconButton,
@@ -22,7 +21,6 @@ import {
   Skeleton,
   Spinner,
   Stack,
-  Textarea,
   Table,
   Text,
   Tree,
@@ -113,26 +111,17 @@ export interface PanelViewProps {
   home: HomeData | null
   /** 概览页的仓库摘要正文（首个 Wiki 页面），读不到时为 null，不影响其余区块 */
   overview: WikiPageContent | null
-  /** 页面视角的目录树、当前正文与展示模式 */
+  /** 页面视角的目录树与本地选中节点（正文一律在 Orca 中间编辑区打开，不在面板里渲染） */
   tree: WikiTreeResult | null
-  page: WikiPageContent | null
-  sourceMode: boolean
-  quote: string | null
-  /** 页面正文的行内编辑态（编辑此页 → 草稿 → 回写） */
-  editing: boolean
-  draft: string
-  onEdit: () => void
-  onDraft: (value: string) => void
-  onSavePage: () => void
-  onCancelEdit: () => void
+  selectedNode: string | null
+  /** 页面视角目录树的本地过滤条件 */
+  pageQuery: string
   /** 知识卡片视角：文件层快照、当前卡片、已开卡片 tab、本地过滤条件 */
   cards: CardsViewResult | null
   card: CardContent | null
   cardTabs: string[]
   cardQuery: string
   cardScope: string | null
-  /** 页面视角目录树的本地过滤条件 */
-  pageQuery: string
   /** 首页卡片墙的本地筛选态 */
   homeQuery: string
   repoScope: string
@@ -140,13 +129,9 @@ export interface PanelViewProps {
   homeLayout: string
   working: 'generate' | null
   onGenerate: (kind: 'full' | 'stale') => void
+  /** 在 Orca 中间编辑区打开页面正文 */
   onOpenPage: (path: string) => void
   onSelectNode: (nodeId: string) => void
-  onToggleSource: () => void
-  onOpenEditor: () => void
-  onOpenFile: (file: string) => void
-  onCopyQuote: () => void
-  onDispatch: () => void
   onSelectCard: (id: string) => void
   onCloseCard: (id: string) => void
   onCardQuery: (value: string) => void
@@ -646,10 +631,6 @@ function treeItems(nodes: readonly WikiTreeNode[], selected: string | null): Tre
   return walk(null)
 }
 
-function hasMermaid(content: string): boolean {
-  return /```\s*mermaid/i.test(content)
-}
-
 /** 目录树本地过滤：命中节点连同祖先一起保留，未命中的分支整枝剪掉 */
 function filterNodes(
   nodes: readonly WikiTreeNode[],
@@ -678,25 +659,13 @@ function filterNodes(
 export function PagesView({
   state,
   tree,
-  page,
-  sourceMode,
-  quote,
+  selectedNode,
   pageQuery,
   working,
   onGenerate,
   onPageQuery,
   onSelectNode,
-  onToggleSource,
-  onOpenEditor,
-  onOpenFile,
-  onCopyQuote,
-  onDispatch,
-  editing,
-  draft,
-  onEdit,
-  onDraft,
-  onSavePage,
-  onCancelEdit
+  onOpenPage
 }: PanelViewProps) {
   if (!state) return <Spinner label="正在读取页面列表" />
   if (state.pages.length === 0) {
@@ -719,9 +688,12 @@ export function PagesView({
   const nodes = tree?.nodes ?? []
   const { visible, hits } = filterNodes(nodes, pageQuery)
   const pageFiltering = pageQuery.trim() !== ''
-  const selected = page?.nodeId ?? null
-  const fitted = page && !page.emptyDir ? pageContentFits(page.content) : null
-  const mermaid = fitted !== null && hasMermaid(fitted.body)
+  // 正文不在面板里画：选中即交给你在中间编辑区看，目录节点只展开
+  const openNode = (key: string): void => {
+    onSelectNode(key)
+    const node = nodes.find((item) => item.id === key)
+    if (node?.relPath) onOpenPage(node.relPath)
+  }
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
@@ -733,164 +705,52 @@ export function PagesView({
       {tree === null ? (
         <Skeleton shape="block" lines={4} label="正在读取目录树" />
       ) : (
-        <Grid columns={2} gap="sm">
-          <Stack gap="xs">
-            <Row gap="sm" align="end" wrap>
-              <Input
-                label="搜索页面"
-                type="search"
-                value={pageQuery}
-                placeholder="按标题或路径过滤"
-                onChange={onPageQuery}
-              />
-              {pageFiltering ? (
-                <Button variant="ghost" size="xs" icon="delete" onPress={() => onPageQuery('')}>
-                  清空过滤
-                </Button>
-              ) : null}
-            </Row>
-            {pageFiltering ? (
-              <Text size="xs" muted>{`筛选出 ${hits} 个页面`}</Text>
-            ) : null}
-            {pageFiltering && hits === 0 ? (
-              <Text size="xs" muted>
-                没有符合条件的页面，换个关键词。
-              </Text>
-            ) : null}
-            <Tree
-              label="Repo Wiki 目录"
-              items={treeItems(visible, selected)}
-              selected={selected ?? undefined}
-              defaultExpanded={visible.filter((node) => node.hasChildren).map((node) => node.id)}
-              onSelect={(item) => onSelectNode(item.key)}
-              onAction={(item) => onSelectNode(item.key)}
-              maxHeight="lg"
+        <Stack gap="xs">
+          <Row gap="sm" align="end" wrap>
+            <Input
+              label="搜索页面"
+              type="search"
+              value={pageQuery}
+              placeholder="按标题或路径过滤"
+              onChange={onPageQuery}
             />
-            {tree.truncated ? (
-              <Text size="xs" tone="warning">
-                目录过长，仅展示前 2000 项
-              </Text>
+            {pageFiltering ? (
+              <Button variant="ghost" size="xs" icon="delete" onPress={() => onPageQuery('')}>
+                清空过滤
+              </Button>
             ) : null}
-            {tree.nonStandard ? (
-              <Text size="xs" muted>
-                元数据不是官方写入器格式，目录按页面文件推断。
-              </Text>
-            ) : null}
-          </Stack>
-          {page ? (
-            <Stack gap="xs">
-              <Row justify="between" align="center" wrap>
-                <Text weight="semibold" size="sm">
-                  {page.title || '未命名页面'}
-                </Text>
-                <Row gap="xs" align="center">
-                  <Button variant="ghost" size="xs" icon="code" onPress={onToggleSource}>
-                    {sourceMode ? '渲染' : '源码'}
-                  </Button>
-                  <Button variant="ghost" size="xs" icon="open-external" onPress={onOpenEditor}>
-                    在编辑器打开
-                  </Button>
-                  {page.emptyDir || editing ? null : (
-                    <Button variant="ghost" size="xs" icon="edit" onPress={onEdit}>
-                      编辑此页
-                    </Button>
-                  )}
-                  <Button variant="ghost" size="xs" icon="copy" onPress={onCopyQuote}>
-                    复制引用
-                  </Button>
-                  <Button variant="ghost" size="xs" icon="bot" onPress={onDispatch}>
-                    作为上下文派发
-                  </Button>
-                </Row>
-              </Row>
-              <Row gap="xs" align="center" wrap>
-                {page.edited ? <Badge tone="warning">已手动编辑</Badge> : null}
-                {page.stale ? <Badge tone="warning">引用文件有变更</Badge> : null}
-                {page.truncated ? <Badge tone="neutral">已截断</Badge> : null}
-                {page.path ? (
-                  <Text muted size="xs" truncate>
-                    {page.path}
-                  </Text>
-                ) : null}
-              </Row>
-              {effectNote(state, page.path ? `page:${page.path}` : null)}
-              {quote ? (
-                <CodeView
-                  code={quote}
-                  language="markdown"
-                  label="引用文本（Orca 面板没有剪贴板 API，请手动复制）"
-                />
-              ) : null}
-              {editing ? (
-                <Stack gap="xs">
-                  <Textarea
-                    label="正文（Markdown）"
-                    rows={14}
-                    value={draft}
-                    onChange={onDraft}
-                    onSubmit={onSavePage}
-                  />
-                  <Row gap="xs" align="center">
-                    <Button icon="check" onPress={onSavePage}>
-                      保存
-                    </Button>
-                    <Button variant="ghost" icon="close" onPress={onCancelEdit}>
-                      取消
-                    </Button>
-                    <Text size="xs" muted>
-                      只写当前语言 content 下的 Markdown，保存前会自动留一份原文快照。
-                    </Text>
-                  </Row>
-                </Stack>
-              ) : page.emptyDir ? (
-                <Text size="sm" muted>
-                  该节点是目录，没有正文；展开子节点查看页面。
-                </Text>
-              ) : sourceMode || mermaid ? (
-                <Stack gap="xs">
-                  <CodeView code={fitted?.body ?? ''} language="markdown" label="页面源码" maxHeight="lg" />
-                  {mermaid ? (
-                    <Text size="xs" muted>
-                      含 mermaid 图表，按源码展示；图表需在编辑器预览。
-                    </Text>
-                  ) : null}
-                </Stack>
-              ) : (
-                <Markdown content={fitted?.body ?? ''} />
-              )}
-              {fitted?.truncated ? (
-                <Button variant="ghost" size="xs" icon="open-external" onPress={onOpenEditor}>
-                  内容已截断，点击在编辑器查看
-                </Button>
-              ) : null}
-              <Separator />
-              <Text weight="semibold" size="sm">
-                {`引用文件（${page.dependentFiles.length}）`}
-              </Text>
-              {page.dependentFiles.length > 0 ? (
-                <List label="页面引用的源码文件">
-                  {page.dependentFiles.map((file) => (
-                    <ListItem
-                      key={file}
-                      title={file}
-                      description="点击在编辑器打开源码"
-                      icon="code"
-                      onPress={() => onOpenFile(file)}
-                    />
-                  ))}
-                </List>
-              ) : (
-                <Text size="xs" muted>
-                  该页面没有登记引用文件。
-                </Text>
-              )}
-            </Stack>
-          ) : (
-            <Text size="sm" muted>
-              选择左侧目录节点查看正文。
+          </Row>
+          {pageFiltering ? (
+            <Text size="xs" muted>{`筛选出 ${hits} 个页面`}</Text>
+          ) : null}
+          {pageFiltering && hits === 0 ? (
+            <Text size="xs" muted>
+              没有符合条件的页面，换个关键词。
             </Text>
-          )}
-        </Grid>
+          ) : null}
+          <Tree
+            label="Repo Wiki 目录"
+            items={treeItems(visible, selectedNode)}
+            selected={selectedNode ?? undefined}
+            defaultExpanded={visible.filter((node) => node.hasChildren).map((node) => node.id)}
+            onSelect={(item) => openNode(item.key)}
+            onAction={(item) => openNode(item.key)}
+            maxHeight="lg"
+          />
+          <Text size="xs" muted>
+            点击页面即在 Orca 中间编辑区打开正文，标注「目录」的节点只展开。
+          </Text>
+          {tree.truncated ? (
+            <Text size="xs" tone="warning">
+              目录过长，仅展示前 2000 项
+            </Text>
+          ) : null}
+          {tree.nonStandard ? (
+            <Text size="xs" muted>
+              元数据不是官方写入器格式，目录按页面文件推断。
+            </Text>
+          ) : null}
+        </Stack>
       )}
     </Stack>
   )
