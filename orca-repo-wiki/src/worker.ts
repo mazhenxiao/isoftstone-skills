@@ -65,6 +65,8 @@ interface Snapshot {
   head: string | null
   pageHashes: Record<string, string>
   edited: string[]
+  /** 面板"编辑此页"写入前的原文，键为 backup:<nodeId> */
+  backups?: Record<string, string>
   lastGeneratedAt: number | null
   generating: WikiGenerating | null
   /** 最近一次观察到的页面级变化（口径：本地快照差异） */
@@ -94,6 +96,7 @@ interface GitInfo {
 }
 
 const SNAPSHOT_PREFIX = 'snapshot:'
+const MAX_PAGE_BODY = 400_000
 const STATUS_BAR_ID = 'repo-wiki-status'
 const GENERATION_GRACE_MS = 15000
 const AGENT_POLL_MS = 300
@@ -190,6 +193,13 @@ function asSnapshot(raw: JsonValue | null): Snapshot | null {
   const edited = Array.isArray(record.edited)
     ? record.edited.filter((item): item is string => typeof item === 'string')
     : []
+  const backups: Record<string, string> = {}
+  const rawBackups = asRecord(record.backups)
+  if (rawBackups) {
+    for (const [key, value] of Object.entries(rawBackups)) {
+      if (key.startsWith('backup:') && typeof value === 'string') backups[key] = value
+    }
+  }
   let generating: WikiGenerating | null = null
   const rawGenerating = asRecord(record.generating)
   if (
@@ -209,6 +219,7 @@ function asSnapshot(raw: JsonValue | null): Snapshot | null {
     head: typeof record.head === 'string' ? record.head : null,
     pageHashes,
     edited,
+    backups,
     lastGeneratedAt: typeof record.lastGeneratedAt === 'number' ? record.lastGeneratedAt : null,
     generating
   }
@@ -1414,6 +1425,23 @@ async function openSourceFile(
   return { opened: true }
 }
 
+/**
+ * 面板可写的正文路径：只放过当前语言 content 目录下的 Markdown 文件。
+ * 传入可以是页面相对路径（`content/x.md`）或带语言前缀的（`zh/content/x.md`），
+ * 语言前缀必须等于当前语言；`wiki_plan.yaml`、`meta/*.json`、别的语言一律拒绝。
+ */
+export function assertEditableRelPath(relPath: string, lang: string): string | null {
+  const clean = String(relPath ?? '').replace(/\\/g, '/')
+  if (!clean || clean.startsWith('/') || clean.includes('\u0000')) return null
+  const parts = clean.split('/')
+  if (parts.includes('..') || parts.includes('')) return null
+  const locale = String(lang ?? '').trim()
+  const rel = locale && parts[0] === locale ? parts.slice(1) : parts
+  if (rel.length < 2 || rel[0] !== 'content') return null
+  if (!/\.md$/i.test(rel[rel.length - 1])) return null
+  return rel.join('/')
+}
+
 function safePagePath(pagePath: string): string | null {
   if (!pagePath || pagePath.includes('\\') || pagePath.startsWith('/')) return null
   if (pagePath.split('/').includes('..')) return null
@@ -1484,6 +1512,36 @@ async function openPageInEditor(
     path: relativePathInWorkspace
   })
   return { opened: true }
+}
+
+/** 面板内保存正文：先留原文快照，再落盘，最后刷新让 edited 徽标立刻生效 */
+async function savePage(
+  orca: OrcaWorkerApi,
+  input: { path: string; content: string; repo?: string; lang?: string; nodeId?: string | null }
+): Promise<{ saved: boolean; message: string }> {
+  const body = typeof input.content === 'string' ? input.content : ''
+  if (body.length > MAX_PAGE_BODY) {
+    throw pluginError('invalid_params', `正文超过 ${MAX_PAGE_BODY} 字符，请改用编辑器`)
+  }
+  const settings = await readSettings(orca)
+  const workspace = input.repo ? await workspaceForPath(orca, input.repo) : await resolveWorkspace(orca)
+  if (!workspace) throw pluginError('invalid_params', '没有聚焦的工作区')
+  const scan = await scanWiki(workspace.path, input.lang || settings.language)
+  const rel = assertEditableRelPath(input.path, scan.language)
+  if (!rel) throw pluginError('invalid_params', '只能保存当前语言 content 目录下的 Markdown 正文')
+  const file = pageFilePath(workspace.path, scan.language, rel)
+  if (!file) throw pluginError('invalid_params', 'Invalid wiki page path')
+  const page = scan.pages.find((item) => item.path === rel)
+  if (!page) throw pluginError('action_failed', `Wiki page not found: ${rel}`)
+  const snapshot = await loadSnapshot(orca, workspace.id)
+  const nodeId = String(input.nodeId ?? '').trim()
+  const before = await readText(file)
+  const backups = { ...(snapshot?.backups ?? {}) }
+  if (nodeId && before !== null) backups[`backup:${nodeId}`] = before
+  await writeFile(file, body, 'utf8')
+  if (snapshot) await saveSnapshot(orca, workspace.id, { ...snapshot, backups })
+  await refresh(orca, undefined, workspace.path, scan.language)
+  return { saved: true, message: `已保存 ${rel}` }
 }
 
 function markGenerationWorking(
@@ -1804,6 +1862,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('wiki.cancel', async (input) => cancelRequested(orca, input))
   orca.panels.handle('wiki.openDir', async (input) => openArtifactDir(orca, input?.path, input?.lang))
   orca.panels.handle('wiki.exchange', async (input) => exchangeRequested(orca, input))
+  orca.panels.handle('wiki.savePage', async (input) => savePage(orca, input))
   orca.panels.handle('wiki.openPage', async (input) =>
     // 旧调用只传页面路径；新调用传仓库路径 + relPath
     openPageInEditor(orca, input.relPath ?? input.path, input.relPath ? input.path : undefined, input.lang)

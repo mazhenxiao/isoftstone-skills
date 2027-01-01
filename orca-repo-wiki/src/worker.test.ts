@@ -276,6 +276,83 @@ test('reads pages, protects manual edits and detects staleness', async () => {
   }
 })
 
+// Task 22：页面编辑——只放过 <lang>/content 下的 Markdown，写入前把原文快照进 snapshot 键。
+test('saves page bodies and refuses anything but content markdown', async () => {
+  const repo = await initRepo()
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    await stampOfficialMeta(repo)
+    const polls = { count: 0 }
+    const host = hostFor(repo, {
+      'agents.list': agentList(polls, ['done', 'done', 'working']),
+      'terminal.sendText': { accepted: true }
+    })
+    const workerHandle = await mountWorker(worker, { host })
+    await workerHandle.request('wiki.state')
+
+    for (const bad of [
+      'wiki_plan.yaml',
+      '../wiki_plan.yaml',
+      'meta/repowiki-metadata.json',
+      'zh/meta/repowiki-metadata.json',
+      'content/overview.txt',
+      'content/.export-hash',
+      '/etc/passwd',
+      'en/content/overview.md',
+      'content/../../escape.md'
+    ]) {
+      await assert.rejects(
+        workerHandle.request('wiki.savePage', { path: bad, content: '# x\n' }),
+        (error: unknown) => (error as { code?: string }).code === 'invalid_params',
+        `${bad} 不该被当成可编辑正文`
+      )
+    }
+    assert.equal(host.callsOf('editor.open').length, 0, '被拒的写请求不该走到宿主')
+
+    const saved = await workerHandle.request('wiki.savePage', {
+      path: 'content/overview.md',
+      nodeId: 'c_overview',
+      content: '# Overview\n\n人工改写过。\n'
+    })
+    assert.equal(saved.saved, true, saved.message)
+    assert.match(
+      await readFile(join(repo, '.qoder', 'repowiki', 'zh', 'content', 'overview.md'), 'utf8'),
+      /人工改写过/
+    )
+    const snapshot = (host.data().storage as Record<string, Record<string, unknown>>)['snapshot:ws-1']
+    const backups = snapshot.backups as Record<string, string>
+    assert.match(backups['backup:c_overview'], /Initial overview body/, '写入前要留原文快照')
+    const state = await workerHandle.request('wiki.state')
+    assert.equal(
+      state.pages.find((page) => page.path === 'content/overview.md')?.edited,
+      true,
+      '插件自己写的正文也算人工编辑'
+    )
+
+    // 编辑过的页面必须进兜底 Agent 的保护清单，否则生成会把手工内容冲掉
+    await workerHandle.request('wiki.generate', {})
+    const launch = (host.callsOf('agent.launch') as { prompt?: string }[])[0]
+    assert.match(launch?.prompt ?? '', /不得覆盖/)
+    assert.match(launch?.prompt ?? '', /content\/overview\.md/)
+
+    await workerHandle.deactivate()
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+test('assertEditableRelPath keeps page paths inside content markdown only', () => {
+  assert.equal(worker.assertEditableRelPath('content/overview.md', 'zh'), 'content/overview.md')
+  assert.equal(worker.assertEditableRelPath('zh/content/子目录/部署.md', 'zh'), 'content/子目录/部署.md')
+  assert.equal(worker.assertEditableRelPath('zh\\content\\overview.md', 'zh'), 'content/overview.md')
+  assert.equal(worker.assertEditableRelPath('zh/content/overview.md', 'en'), null)
+  assert.equal(worker.assertEditableRelPath('content/deep/x.md', 'zh'), 'content/deep/x.md')
+  for (const bad of ['', 'content', 'content/x', 'content/x.txt', 'meta/a.md', '../content/a.md', '/content/a.md']) {
+    assert.equal(worker.assertEditableRelPath(bad, 'zh'), null, `${bad} 必须被拒`)
+  }
+})
+
 function agentList(polls: { count: number }, sequence: string[]) {
   return () => {
     polls.count += 1

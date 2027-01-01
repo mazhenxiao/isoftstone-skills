@@ -56,6 +56,8 @@ const treeAtom = atom<WikiTreeResult | null>(null)
 const pageAtom = atom<WikiPageContent | null>(null)
 const sourceModeAtom = atom<boolean>(false)
 const quoteAtom = atom<string | null>(null)
+const editingAtom = atom<boolean>(false)
+const draftAtom = atom<string>('')
 const cardsAtom = atom<CardsViewResult | null>(null)
 const cardAtom = atom<CardContent | null>(null)
 const cardTabsAtom = atom<string[]>([])
@@ -156,6 +158,7 @@ async function selectNode(nodeId: string): Promise<void> {
   const state = read(stateAtom)
   const repo = currentRepo(state)
   set(quoteAtom, null)
+  set(editingAtom, false)
   try {
     set(
       pageAtom,
@@ -258,6 +261,33 @@ function filterCards(value: string): void {
 
 function scopeCards(path: string | null): void {
   set(cardScopeAtom, path)
+}
+
+/** 行内编辑：草稿从当前正文起，切换节点或保存后都退出编辑态 */
+function startEdit(): void {
+  const page = read(pageAtom)
+  if (!page || page.emptyDir) return
+  set(draftAtom, page.content)
+  set(editingAtom, true)
+}
+
+async function savePageDraft(): Promise<void> {
+  const page = read(pageAtom)
+  if (!page) return
+  const repo = currentRepo(read(stateAtom))
+  try {
+    const result = await plugin.request('wiki.savePage', {
+      path: page.path,
+      content: read(draftAtom),
+      nodeId: page.nodeId,
+      ...(repo ? { repo } : {})
+    })
+    set(editingAtom, false)
+    set(noticeAtom, result.message)
+    await load()
+  } catch (error) {
+    set(errorMessageAtom, errorText(error))
+  }
 }
 
 async function openEditor(): Promise<void> {
@@ -616,6 +646,12 @@ export default function Panel() {
     onOpenFile: (file) => void openFile(file),
     onCopyQuote: copyQuote,
     onDispatch: () => void dispatchPage(),
+    editing: read(editingAtom),
+    draft: read(draftAtom),
+    onEdit: startEdit,
+    onDraft: (value) => set(draftAtom, value),
+    onSavePage: () => void savePageDraft(),
+    onCancelEdit: () => set(editingAtom, false),
     cards: read(cardsAtom),
     card: read(cardAtom),
     cardTabs: read(cardTabsAtom),

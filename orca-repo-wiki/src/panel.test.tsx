@@ -248,6 +248,7 @@ function hostFor(
         })
       },
       'wiki.openPage': { opened: true },
+      'wiki.savePage': { saved: true, message: '已保存 content/概述.md' },
       'wiki.run': (input) => ({
         started: true,
         reason: null,
@@ -452,6 +453,35 @@ test('the pages tab draws the catalog tree and loads the selected page body', as
   )
   assert.ok(picked, '切换节点按 nodeId 取正文')
   assert.equal((picked?.input as { repo?: string })?.repo, '/tmp/sample')
+
+  await view.unmount()
+})
+
+// Task 22：面板内的"编辑此页"——行内改正文并回写，编辑器打开仍是首选路径。
+test('the pages view edits the body in place and saves it back', async () => {
+  const host = hostFor(makeState())
+  const view = await openPages(host)
+
+  assert.equal(view.find({ type: 'Textarea' }), null, '默认不给编辑框')
+  await view.press({ text: '编辑此页' })
+  const box = view.find({ type: 'Textarea' })
+  assert.ok(box, '编辑态给出正文输入框')
+  assert.match(String(box?.props.value ?? ''), /这是摘要正文/)
+
+  await view.type({ type: 'Textarea' }, '\n\n人工补了一段。')
+  await view.press({ text: '保存' })
+  const saved = requestsOf(host, 'wiki.savePage')[0]
+  assert.deepEqual(saved?.input, {
+    path: 'content/概述.md',
+    repo: '/tmp/sample',
+    nodeId: 'c_overview',
+    content: '# 项目概览\n\n这是摘要正文。\n\n人工补了一段。'
+  })
+  assert.equal(view.find({ type: 'Textarea' }), null, '保存后退出编辑态')
+
+  await view.press({ text: '编辑此页' })
+  await view.press({ text: '取消' })
+  assert.equal(view.find({ type: 'Textarea' }), null, '取消直接丢弃草稿')
 
   await view.unmount()
 })

@@ -207,6 +207,10 @@ declare module 'orca' {
       output: { dispatched: boolean; reason: string | null }
     }
     /** 旧调用只给页面路径（聚焦仓）；新调用给仓路径 + relPath */
+    'wiki.savePage': {
+      input: { path: string; content: string; repo?: string; lang?: string; nodeId?: string | null }
+      output: { saved: boolean; message: string }
+    }
     'wiki.openPage': {
       input: { path: string; relPath?: string; lang?: string; repo?: string }
       output: { opened: boolean }

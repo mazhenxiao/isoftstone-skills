@@ -762,12 +762,24 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
 - Modify: `src/panel-views.tsx`（`Edited` 徽标 + `编辑此页` 按钮）
 - Test: `src/worker.test.ts`
 
-- [ ] **Step 1：写失败测试** —— 首次观察写入哈希后，改动正文 → 该节点 `edited === true`；`edited` 节点在 `buildGenerationPrompt` 的 `editedPages` 清单里；"编辑此页"仅允许写 `<lang>/content/**/*.md`（对 `wiki_plan.yaml` / `meta/*.json` 的写请求返回拒绝），且写入前把原内容快照到 `snapshot` 键的 `backup:<nodeId>`。
+- [x] **Step 1：写失败测试** —— 首次观察写入哈希后，改动正文 → 该节点 `edited === true`；`edited` 节点在 `buildGenerationPrompt` 的 `editedPages` 清单里；"编辑此页"仅允许写 `<lang>/content/**/*.md`（对 `wiki_plan.yaml` / `meta/*.json` 的写请求返回拒绝），且写入前把原内容快照到 `snapshot` 键的 `backup:<nodeId>`。
 
-- [ ] **Step 2：跑测试确认失败** → **Step 3：实现**（`editor.open` 打开原文为首选路径，面板内编辑用 `TextArea` 保存 → 复用 `safePagePath` 的替代：新函数 `assertEditableRelPath(relPath, lang)` 只放过 `content/**.md`）→ **Step 4：跑测试确认通过**。
+- [x] **Step 2：跑测试确认失败** → **Step 3：实现**（`editor.open` 打开原文为首选路径，面板内编辑用 `TextArea` 保存 → 复用 `safePagePath` 的替代：新函数 `assertEditableRelPath(relPath, lang)` 只放过 `content/**.md`）→ **Step 4：跑测试确认通过**。
 
-- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 人工编辑识别、保护与页面编辑入口"`
+- [x] **Step 5：提交** `git commit -m "feat(repo-wiki): 人工编辑识别、保护与页面编辑入口"`
 
+**实测修正（Task 22 完成后补记）：**
+1. `assertEditableRelPath(relPath, lang)` 放在 `src/worker.ts` 并导出（面板与 worker 同仓，不必新开文件）：
+   接受 `content/x.md` 与 **当前语言前缀**的 `zh/content/x.md` 两种写法，反斜杠先归一；
+   拒绝空串、无扩展名、非 `.md`、`meta/`、`wiki_plan.yaml`、`..`、绝对路径、以及**别的语言**前缀。
+   `pageFilePath()` 本来就会把目标锁在 `<lang>/content` 内，写盘是双重校验。
+2. 新增请求 `wiki.savePage { path, content, repo?, lang?, nodeId? } → { saved, message }`：
+   写入前把原文快照进 snapshot 记录的 `backups['backup:<nodeId>']`（`Snapshot` 多一个可选字段，
+   `asSnapshot` 只收 `backup:` 前缀的字符串项，避免被别的键污染）；正文上限 400k 字符，超过就让人去编辑器。
+3. 插件自己保存的正文**也算人工编辑**：写完立刻 `refresh`，哈希比对把该页标成 `edited`，
+   下一次生成的 prompt 里就会带上"不得覆盖、不得删除"清单——这条有 worker 测试钉住（断 `agent.launch` 的 prompt）。
+4. 面板"编辑此页"是 `Textarea` 行内草稿（`onSubmit` = Cmd/Ctrl+Enter 保存），切换节点即退出编辑态，
+   避免把上一页的草稿写到新页上；"在编辑器打开"仍是首选路径（`editor.open`），行内编辑只补 Orca 面板没有文件写入口的短板。
 ### Task 23: 本地作用计数（效果评估的降级等价物）
 
 Qoder 的"知识卡片对我的帮助"是服务端口径，拿不到。这里只做本插件可自证的事实：页面/卡片被引用的次数，并在标题旁写明口径。

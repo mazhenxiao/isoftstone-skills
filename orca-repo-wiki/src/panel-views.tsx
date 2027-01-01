@@ -22,6 +22,7 @@ import {
   Skeleton,
   Spinner,
   Stack,
+  Textarea,
   Table,
   Text,
   Tree,
@@ -117,6 +118,13 @@ export interface PanelViewProps {
   page: WikiPageContent | null
   sourceMode: boolean
   quote: string | null
+  /** 页面正文的行内编辑态（编辑此页 → 草稿 → 回写） */
+  editing: boolean
+  draft: string
+  onEdit: () => void
+  onDraft: (value: string) => void
+  onSavePage: () => void
+  onCancelEdit: () => void
   /** 知识卡片视角：文件层快照、当前卡片、已开卡片 tab、本地过滤条件 */
   cards: CardsViewResult | null
   card: CardContent | null
@@ -594,7 +602,13 @@ export function PagesView({
   onOpenEditor,
   onOpenFile,
   onCopyQuote,
-  onDispatch
+  onDispatch,
+  editing,
+  draft,
+  onEdit,
+  onDraft,
+  onSavePage,
+  onCancelEdit
 }: PanelViewProps) {
   if (!state) return <Spinner label="正在读取页面列表" />
   if (state.pages.length === 0) {
@@ -664,6 +678,11 @@ export function PagesView({
                   <Button variant="ghost" size="xs" icon="open-external" onPress={onOpenEditor}>
                     在编辑器打开
                   </Button>
+                  {page.emptyDir || editing ? null : (
+                    <Button variant="ghost" size="xs" icon="edit" onPress={onEdit}>
+                      编辑此页
+                    </Button>
+                  )}
                   <Button variant="ghost" size="xs" icon="copy" onPress={onCopyQuote}>
                     复制引用
                   </Button>
@@ -689,7 +708,28 @@ export function PagesView({
                   label="引用文本（Orca 面板没有剪贴板 API，请手动复制）"
                 />
               ) : null}
-              {page.emptyDir ? (
+              {editing ? (
+                <Stack gap="xs">
+                  <Textarea
+                    label="正文（Markdown）"
+                    rows={14}
+                    value={draft}
+                    onChange={onDraft}
+                    onSubmit={onSavePage}
+                  />
+                  <Row gap="xs" align="center">
+                    <Button icon="check" onPress={onSavePage}>
+                      保存
+                    </Button>
+                    <Button variant="ghost" icon="close" onPress={onCancelEdit}>
+                      取消
+                    </Button>
+                    <Text size="xs" muted>
+                      只写当前语言 content 下的 Markdown，保存前会自动留一份原文快照。
+                    </Text>
+                  </Row>
+                </Stack>
+              ) : page.emptyDir ? (
                 <Text size="sm" muted>
                   该节点是目录，没有正文；展开子节点查看页面。
                 </Text>
