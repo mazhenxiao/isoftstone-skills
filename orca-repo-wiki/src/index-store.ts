@@ -180,3 +180,62 @@ export class IndexStore {
     writeBlob(this.kv, 'pinned', JSON.stringify(ids))
   }
 }
+
+export interface AsyncKv {
+  get(key: string): Promise<unknown>
+  set(key: string, value: unknown): Promise<void>
+}
+
+/** 宿主 storage 是异步的、IndexStore 是同步读的：这层把整片预取进内存，写入先落内存再异步刷盘 */
+export function syncKv(source: AsyncKv): { kv: Kv; prime: (key: string) => Promise<void> } {
+  const mem = new Map<string, unknown>()
+  const loading = new Map<string, Promise<void>>()
+  const once = (key: string): Promise<void> => {
+    if (mem.has(key)) return Promise.resolve()
+    let task = loading.get(key)
+    if (!task) {
+      task = source
+        .get(key)
+        .then((value) => {
+          if (value !== undefined && value !== null) mem.set(key, value)
+        })
+        .catch(() => {
+          // 读不到就当没有，下一次扫描会重建
+        })
+      loading.set(key, task)
+    }
+    return task
+  }
+  return {
+    prime: async (key: string): Promise<void> => {
+      await once(key)
+      const head = mem.get(key) as Blob | undefined
+      // parts=1 时正文就在 head 里，没有分片
+      const parts = head && typeof head.parts === 'number' ? Math.max(0, head.parts - 1) : 0
+      for (let index = 0; index < parts; index += 1) await once(`${key}:${index}`)
+    },
+    kv: {
+      get<T>(key: string): T | undefined {
+        return mem.get(key) as T | undefined
+      },
+      set(key: string, value: unknown): void {
+        if (value === undefined || value === null) mem.delete(key)
+        else mem.set(key, value)
+        void source
+          .set(key, value ?? null)
+          .catch(() => {
+            // 索引丢了能重扫，不让落盘失败冒泡到界面
+          })
+      }
+    }
+  }
+}
+
+/** 运行键 `path#branch#lang#domain`：domain 恒在最后一段，前面的都归属缓存键 */
+export function splitRunId(id: string): { key: string; domain: Domain } | null {
+  const parts = String(id ?? '').split('#')
+  if (parts.length < 4) return null
+  const domain = parts[parts.length - 1]
+  if (domain !== 'wiki' && domain !== 'cards') return null
+  return { key: parts.slice(0, parts.length - 1).join('#'), domain }
+}

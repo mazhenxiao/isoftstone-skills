@@ -10,8 +10,15 @@ import {
   parseNameOnly,
   parsePorcelainPaths
 } from './wiki-core'
-import { buildGenerationGuide, buildGenerationPrompt, guidePath } from './prompt'
-import { deriveLegacyStatus } from './status'
+import { buildGenerationGuide, buildGenerationPrompt, buildPageRegenerationPrompt, guidePath } from './prompt'
+import { deriveLegacyStatus, errorCopy } from './status'
+import { IndexStore, keyOf, splitRunId, syncKv } from './index-store'
+import { RunManager } from './run-manager'
+import type { RunKey } from './run-manager'
+import { detectQoder } from './cli'
+import type { CliInfo } from './cli'
+import type { RunView } from './status'
+import type { WikiNode } from './paths'
 import { buildWikiTree } from './paths'
 import { detectTemplate, parseWikiPlan } from './wiki-plan'
 import { readRepowikiMeta, repowikiRoot } from './repowiki-fs'
@@ -27,6 +34,9 @@ interface PluginSettings {
   agent: string
   language: string
   template: string
+  /** qoder wiki CLI 路径；留空表示只用 Agent 兜底 */
+  wikiCliCommand: string
+  fallbackToAgent: boolean
 }
 
 interface Snapshot {
@@ -204,10 +214,16 @@ async function readSettings(orca: OrcaWorkerApi): Promise<PluginSettings> {
     const value = raw[key]
     return typeof value === 'string' && value.length > 0 ? value : fallback
   }
+  const flag = (key: string, fallback: boolean): boolean => {
+    const value = raw[key]
+    return typeof value === 'boolean' ? value : fallback
+  }
   return {
     agent: pick('agent', 'qoder'),
     language: pick('language', 'zh'),
-    template: pick('template', 'architecture')
+    template: pick('template', 'architecture'),
+    wikiCliCommand: pick('wikiCliCommand', ''),
+    fallbackToAgent: flag('fallbackToAgent', true)
   }
 }
 
@@ -446,6 +462,16 @@ async function isGenerationDone(
   }
 }
 
+async function hasLiveRun(
+  orca: OrcaWorkerApi,
+  workspace: WorkspaceInfo,
+  lang: string
+): Promise<boolean> {
+  const store = await runStore(orca)
+  const key = keyOf(workspace.path, workspace.branch ?? null, lang)
+  return isLive(store.run(key, 'wiki')) || isLive(store.run(key, 'cards'))
+}
+
 async function computeState(
   orca: OrcaWorkerApi,
   explicitDone?: { terminalId: string; at: number }
@@ -545,7 +571,7 @@ async function computeState(
       status: deriveLegacyStatus({
         produced: scan.hasWiki,
         changedCount: gitInfo.changedFiles.length,
-        active: snapshot.generating !== null
+        active: snapshot.generating !== null || (await hasLiveRun(orca, workspace, scan.language))
       }),
       language: scan.language,
       languages: scan.languages,
@@ -653,8 +679,175 @@ function refresh(
 function startGeneration(
   orca: OrcaWorkerApi,
   kindInput?: 'full' | 'stale'
-): Promise<{ terminalId: string; state: WikiState }> {
+): Promise<{ terminalId: string | null; state: WikiState }> {
   return serialized(() => startGenerationNow(orca, kindInput))
+}
+
+// ---- 生产者通道：qoder wiki CLI 优先，Agent 只做兜底 ----
+// RunManager 的 cli 在构造时注入且只读，这里传一个可变引用、探测完改写，
+// 不为一个字段去动已经测过的编排层。
+const LIVE_STATES: RunView['state'][] = ['queued', 'running', 'cancelling']
+
+let api: OrcaWorkerApi | null = null
+let storeHandle: { orca: OrcaWorkerApi; store: IndexStore } | null = null
+let managerHandle: RunManager | null = null
+let cliCache: { command: string; info: CliInfo } | null = null
+const cliRef = { available: false, command: 'qoder' }
+
+function isLive(run: RunView | null): boolean {
+  return run !== null && LIVE_STATES.includes(run.state)
+}
+
+function normalizePath(value: string): string {
+  return String(value ?? '').replace(/\\/g, '/').replace(/\/+$/, '')
+}
+
+async function runStore(orca: OrcaWorkerApi): Promise<IndexStore> {
+  if (!storeHandle || storeHandle.orca !== orca) {
+    const bridge = syncKv({
+      get: async (key) => await orca.storage.get(key),
+      set: async (key, value) => {
+        await orca.storage.set(key, value as JsonValue)
+      }
+    })
+    // 运行态是界面与恢复逻辑唯一的共享面，先把它读进内存
+    await bridge.prime('runs')
+    storeHandle = { orca, store: new IndexStore(bridge.kv) }
+    managerHandle = null
+  }
+  return storeHandle.store
+}
+
+async function runManager(orca: OrcaWorkerApi): Promise<RunManager> {
+  const store = await runStore(orca)
+  if (!managerHandle) {
+    managerHandle = new RunManager({
+      store,
+      cli: cliRef,
+      // 运行态一变就重扫：状态与进度都从 RunView 推导，不再另存一份
+      onPatch: () => {
+        void refresh(orca).catch((error) => logError(orca, 'wiki.run.patch', error))
+      }
+    })
+  }
+  return managerHandle
+}
+
+async function ensureCli(orca: OrcaWorkerApi, settings: PluginSettings): Promise<CliInfo> {
+  const command = settings.wikiCliCommand.trim()
+  if (!command) {
+    cliRef.available = false
+    cliRef.command = 'qoder'
+    cliCache = null
+    return { available: false, command, version: null, checkedAt: Date.now() }
+  }
+  if (!cliCache || cliCache.command !== command) {
+    cliCache = { command, info: await detectQoder(command) }
+  }
+  cliRef.available = cliCache.info.available
+  cliRef.command = command
+  return cliCache.info
+}
+
+async function workspaceForPath(orca: OrcaWorkerApi, path: string): Promise<WorkspaceInfo | null> {
+  const focused = await resolveWorkspace(orca)
+  if (focused && normalizePath(focused.path) === normalizePath(path)) return focused
+  const result = await orca.host.call('workspace.list', { includeStatus: false })
+  const wanted = normalizePath(path)
+  const hit = result.workspaces.find((item) => normalizePath(item.path) === wanted)
+  if (!hit) return null
+  return { id: hit.id, name: hit.name, branch: hit.branch, path: hit.path }
+}
+
+/** Agent 派发：终端起来还要等它就绪再补一次回车，这段是原 startGeneration 的派发部分 */
+export async function dispatchAgent(args: {
+  path: string
+  prompt: string
+  kind?: 'full' | 'stale'
+}): Promise<{ terminalId: string | null }> {
+  const orca = api
+  if (!orca) throw pluginError('action_failed', 'Repo Wiki worker is not running')
+  const workspace = await workspaceForPath(orca, args.path)
+  if (!workspace) throw pluginError('invalid_params', 'No workspace for this repository')
+  const settings = await readSettings(orca)
+  const launched = await orca.host.call('agent.launch', {
+    workspaceId: workspace.id,
+    agent: settings.agent,
+    prompt: args.prompt
+  })
+  const snapshot: Snapshot = (await loadSnapshot(orca, workspace.id)) ?? {
+    head: null,
+    pageHashes: {},
+    edited: [],
+    lastGeneratedAt: null,
+    generating: null
+  }
+  snapshot.generating = {
+    terminalId: launched.terminalId,
+    startedAt: Date.now(),
+    kind: args.kind ?? 'full',
+    submittedAt: null,
+    workingAt: null
+  }
+  await saveSnapshot(orca, workspace.id, snapshot)
+  try {
+    const delivery = await submitPromptWhenReady(orca, workspace.id, launched.terminalId)
+    snapshot.generating = { ...snapshot.generating, ...delivery }
+  } catch (error) {
+    snapshot.generating = null
+    await saveSnapshot(orca, workspace.id, snapshot)
+    await refreshNow(orca).catch((refreshError) => logError(orca, 'wiki.generate.rollback', refreshError))
+    throw error
+  }
+  await saveSnapshot(orca, workspace.id, snapshot)
+  return { terminalId: launched.terminalId }
+}
+
+/** Qoder SingleItemRegeneration 的等价物：只喂该节点的依赖文件与现有正文 */
+export async function regeneratePage(args: {
+  path: string
+  lang: string
+  node: WikiNode
+  current: string
+}): Promise<{ dispatched: boolean; reason: string | null }> {
+  const orca = api
+  if (!orca) return { dispatched: false, reason: 'Repo Wiki worker is not running' }
+  if (!args.node || !args.node.relPath) return { dispatched: false, reason: '缺少要重生成的页面路径' }
+  const workspace = await workspaceForPath(orca, args.path)
+  if (!workspace) return { dispatched: false, reason: 'No workspace for this repository' }
+  const settings = await readSettings(orca)
+  const store = await runStore(orca)
+  const key = keyOf(workspace.path, workspace.branch ?? null, args.lang)
+  if (isLive(store.run(key, 'wiki'))) return { dispatched: false, reason: '该仓库已有生成任务在跑' }
+  await ensureCli(orca, settings)
+  // CLI 没有单页重生成 flag（Task 11 实测），这条路径只能走 Agent
+  if (!settings.fallbackToAgent) {
+    return { dispatched: false, reason: errorCopy('cliNotDetected')?.text ?? '未检测到 qoder wiki CLI' }
+  }
+  const prompt = buildPageRegenerationPrompt({ language: args.lang, node: args.node, current: args.current })
+  const run: RunView = {
+    state: 'running',
+    operation: 'generate',
+    domain: 'wiki',
+    stage: 'content',
+    done: 0,
+    total: null,
+    percent: null,
+    errorCode: null,
+    retriable: false,
+    startedAt: Date.now(),
+    message: `单页重生成：${args.node.title || args.node.relPath}`,
+    pid: null
+  }
+  store.putRun(key, 'wiki', run)
+  try {
+    await dispatchAgent({ path: workspace.path, prompt })
+  } catch (error) {
+    store.putRun(key, 'wiki', null)
+    return { dispatched: false, reason: error instanceof Error ? error.message : String(error) }
+  }
+  await refresh(orca).catch((refreshError) => logError(orca, 'wiki.regeneratePage', refreshError))
+  return { dispatched: true, reason: null }
 }
 
 async function buildFallbackPrompt(
@@ -682,7 +875,7 @@ async function buildFallbackPrompt(
 async function startGenerationNow(
   orca: OrcaWorkerApi,
   kindInput?: 'full' | 'stale'
-): Promise<{ terminalId: string; state: WikiState }> {
+): Promise<{ terminalId: string | null; state: WikiState }> {
   const workspace = await resolveWorkspace(orca)
   if (!workspace) throw pluginError('invalid_params', 'No focused workspace')
   const settings = await readSettings(orca)
@@ -692,45 +885,31 @@ async function startGenerationNow(
   }
   const kind = kindInput ?? (before.state.status === 'stale' ? 'stale' : 'full')
   const language = before.state.language || settings.language
+  const manager = await runManager(orca)
+  await ensureCli(orca, settings)
+  const runKey: RunKey = {
+    path: workspace.path,
+    branch: workspace.branch ?? null,
+    lang: language,
+    domain: 'wiki'
+  }
+  const started = manager.start(runKey, kind === 'stale' ? 'update' : 'generate')
+  if (started.ok) {
+    return { terminalId: null, state: await refreshNow(orca) }
+  }
+  if (started.reason === 'conflict') throw pluginError('conflict', 'Repo Wiki generation is already running')
+  if (started.reason === 'bad-args') throw pluginError('invalid_params', '生成参数不完整')
+  if (!settings.fallbackToAgent) {
+    throw pluginError('action_failed', errorCopy('cliNotDetected')?.text ?? '未检测到 qoder wiki CLI')
+  }
   const prompt = await buildFallbackPrompt(workspace.path, language, {
     kind: kind === 'stale' ? 'update' : 'full',
     changedFiles: before.state.changedFiles,
     pages: before.state.pages,
     template: before.state.template ?? settings.template
   })
-  const launched = await orca.host.call('agent.launch', {
-    workspaceId: workspace.id,
-    agent: settings.agent,
-    prompt
-  })
-  const snapshot: Snapshot = (await loadSnapshot(orca, workspace.id)) ?? {
-    head: before.state.head,
-    pageHashes: {},
-    edited: before.state.pages.filter((page) => page.edited).map((page) => page.path),
-    lastGeneratedAt: before.state.lastGeneratedAt,
-    generating: null
-  }
-  snapshot.generating = {
-    terminalId: launched.terminalId,
-    startedAt: Date.now(),
-    kind,
-    submittedAt: null,
-    workingAt: null
-  }
-  await saveSnapshot(orca, workspace.id, snapshot)
-  let delivery: { submittedAt: number; workingAt: number }
-  try {
-    delivery = await submitPromptWhenReady(orca, workspace.id, launched.terminalId)
-  } catch (error) {
-    snapshot.generating = null
-    await saveSnapshot(orca, workspace.id, snapshot)
-    await refreshNow(orca).catch((refreshError) => logError(orca, 'wiki.generate.rollback', refreshError))
-    throw error
-  }
-  snapshot.generating = { ...snapshot.generating, ...delivery }
-  await saveSnapshot(orca, workspace.id, snapshot)
-  const state = await refreshNow(orca)
-  return { terminalId: launched.terminalId, state }
+  const dispatched = await dispatchAgent({ path: workspace.path, prompt, kind })
+  return { terminalId: dispatched.terminalId, state: await refreshNow(orca) }
 }
 
 function safePagePath(pagePath: string): string | null {
@@ -843,6 +1022,14 @@ async function finishGenerationForWorkspaceNow(
     generating: null
   }
   await saveSnapshot(orca, workspaceId, updated)
+  const store = await runStore(orca)
+  const prefix = `${normalizePath(workspace.path)}#`
+  for (const [id, run] of Object.entries(store.runs())) {
+    // 只清 Agent 兜底登记的那条（pid 为空）；CLI 运行由 run-manager 自己收尾
+    if (!run || run.pid || !id.startsWith(prefix)) continue
+    const split = splitRunId(id)
+    if (split) store.putRun(split.key, split.domain, null)
+  }
   await notifyUpdated(orca, {
     ...emptyState(settings.language),
     workspace: {
@@ -855,6 +1042,7 @@ async function finishGenerationForWorkspaceNow(
 }
 
 export default function activate(orca: OrcaWorkerApi): void {
+  api = orca
   orca.panels.handle('wiki.state', async () => refresh(orca))
   orca.panels.handle('wiki.refresh', async () => refresh(orca))
   orca.panels.handle('wiki.page', async (input) => readPage(orca, input.path))
@@ -863,7 +1051,9 @@ export default function activate(orca: OrcaWorkerApi): void {
 
   orca.commands.register('repo-wiki.generate', async () => {
     const result = await startGeneration(orca)
-    return `Repo Wiki generation started in terminal ${result.terminalId}`
+    return result.terminalId
+      ? `Repo Wiki generation started in terminal ${result.terminalId}`
+      : 'Repo Wiki generation started through the qoder wiki CLI'
   })
   orca.commands.register('repo-wiki.refresh', async () => {
     const state = await refresh(orca)
@@ -896,5 +1086,22 @@ export default function activate(orca: OrcaWorkerApi): void {
     }
   })
 
+  void recoverRuns(orca).catch((error) => logError(orca, 'activate.recover', error))
   void refresh(orca).catch((error) => logError(orca, 'activate', error))
+}
+
+/** 上次 worker 被杀掉时留下的运行态：按 pid 判活，别让它一直显示"正在生成" */
+async function recoverRuns(orca: OrcaWorkerApi): Promise<void> {
+  const manager = await runManager(orca)
+  const recovered = manager.recover()
+  if (recovered.length > 0) await refresh(orca)
+}
+
+export function deactivate(): void {
+  if (managerHandle) managerHandle.dispose()
+  managerHandle = null
+  storeHandle = null
+  cliCache = null
+  cliRef.available = false
+  api = null
 }

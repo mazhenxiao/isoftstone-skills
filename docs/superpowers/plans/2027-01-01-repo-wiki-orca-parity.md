@@ -474,15 +474,23 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   ```
   `regeneratePage` 是 Qoder `SingleItemRegeneration` 的等价物（CLI 无对应 flag）：只喂该节点的 `dependentFiles` + 现有正文，走 Agent 派发，并登记一条 `operation:'generate'` 的 `RunView`。
 
-- [ ] **Step 1：写失败测试** —— 断言：`cli.available === true` 时 `wiki.generate` 走 CLI，**不**调用 `agent.launch`；`available === false && fallbackToAgent === true` 时调用 `agent.launch` 且 prompt 来自 `buildGenerationPrompt`（断言其中含 `goal:`）；`fallbackToAgent === false` 时返回 `{ok:false}` 且带 `errorCopy('daemonUnavailable')` 之外的新文案（提示"未检测到 qoder CLI"）；`regeneratePage` 的 prompt 中**只**出现该节点的 `dependentFiles`，且含"保留其他页面不改动"。
+- [x] **Step 1：写失败测试** —— 断言：`cli.available === true` 时 `wiki.generate` 走 CLI，**不**调用 `agent.launch`；`available === false && fallbackToAgent === true` 时调用 `agent.launch` 且 prompt 来自 `buildGenerationPrompt`（断言其中含 `goal:`）；`fallbackToAgent === false` 时返回 `{ok:false}` 且带 `errorCopy('daemonUnavailable')` 之外的新文案（提示"未检测到 qoder CLI"）；`regeneratePage` 的 prompt 中**只**出现该节点的 `dependentFiles`，且含"保留其他页面不改动"。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现** —— 兜底路径同样登记 `RunView{state:'running', operation, percent:null}`（Agent 路径拿不到百分比，只显示阶段文案）；`agent.status.changed` 收到 `done` 后强制重扫该仓并使 `wiki`/`cards` 两域各产出一条 `DomainSummary` 更新。
+- [x] **Step 3：实现** —— 兜底路径同样登记 `RunView{state:'running', operation, percent:null}`（Agent 路径拿不到百分比，只显示阶段文案）；`agent.status.changed` 收到 `done` 后强制重扫该仓并使 `wiki`/`cards` 两域各产出一条 `DomainSummary` 更新。
 
-- [ ] **Step 4：跑测试确认通过** 并 **提交** `git commit -m "refactor(repo-wiki): 生成优先走 qoder wiki CLI，Agent 仅作兜底"`
+- [x] **Step 4：跑测试确认通过** 并 **提交** `git commit -m "refactor(repo-wiki): 生成优先走 qoder wiki CLI，Agent 仅作兜底"`
 
 ---
+
+**实测修正（已完成）**：
+- CLI 通道改成显式开启：设置项 `wikiCliCommand` 默认为空，为空就直接判 `no-cli`。Task 11 已实测 qodercli 1.2.9 没有 `wiki` 子命令，若按"默认命令名 qoder + `--version` 探测"来实现，探测会真的成功而把生成派到一个不存在的子命令上；探测只在用户填了路径后才跑（且只跑 `--version`）。
+- `dispatchAgent` 实际签名多一个可选 `kind`：终端起来到提交回车之间要落 `snapshot.generating`，沿用原 `startGeneration` 的时序才不让"已 launch 未提交"这段可恢复。
+- `buildPageRegenerationPrompt` 落在 `src/prompt.ts` 而不是 worker：提示词长度上限（4000 字符）与相对路径过滤本来就是那一层的职责。
+- 兜底关闭时的失败面统一走 `pluginError('action_failed', ...)`（面板按 code 渲染），文案新增错误码 `cliNotDetected`，`wiki.generate` 不返回 `{ok:false}`；`regeneratePage` 按计划返回 `{dispatched:false, reason}`。
+- `IndexStore` 增加 `syncKv()`（宿主 storage 异步、索引层同步读，按片预取 `runs`）与 `splitRunId()`；`RunManager` 的 `publish` 改为直接吃运行键 id 并新增 `dispose()`，worker 的 `deactivate` 调它——重载后不留孤儿进程。
+- `computeState` 的 `active` 现在也认落盘的运行态（`store.run(key,'wiki'|'cards')` 处于 queued/running/cancelling），否则 CLI 运行期间状态仍是 ready；Agent 收活（`agent.status.changed` → done）时只清 `pid` 为空的运行条目。
 
 ## Phase 4 · 呈现层（M3 + M4）
 

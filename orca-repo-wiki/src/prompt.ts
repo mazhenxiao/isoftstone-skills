@@ -114,7 +114,7 @@ export function buildGenerationGuide(args: { language: string; template: string 
   const contract = [
     `1) .qoder/repowiki/wiki_plan.yaml（字段面必须一致）`,
     fenced('yaml', serializeWikiPlan(samplePlan(template))),
-    '- documents[*].goal 不能为空，缺 goal 的条目会被 Qoder 丢弃。',
+    '- 每条形如 `- title: 页面名` 紧跟 `- goal: 这一页要回答什么`；goal: 不能为空，缺 goal 的条目会被 Qoder 丢弃。',
     '- 层级用 `parent: <父条目 title>` 表达；计划文件没有扫描范围块，写了会被忽略。',
     '',
     `2) .qoder/repowiki/${lang}/content/ 正文按章节层级嵌套`,
@@ -171,7 +171,7 @@ export function buildGenerationPrompt(args: PromptArgs): string {
 
   const targets = [
     '产出四个位置（键名与层级照契约）：',
-    `- \`${root}/wiki_plan.yaml\`：documents[*].goal 不能为空，缺 goal 的条目会被 Qoder 丢弃。`,
+    `- \`${root}/wiki_plan.yaml\`：每条形如 \`- title: 页面名\` 紧跟 \`- goal: 这一页写什么\`；goal: 为空会被 Qoder 丢弃。`,
     `- \`${root}/${lang}/content/\`：有子章节的父章节写 \`content/<父链>/<章节名>/<章节名>.md\`，叶子章节写 \`content/<父链>/<章节名>.md\`；章节名保留空格与中文，只把 / \\ : * ? " < > | 换成下划线。`,
     `- \`${root}/${lang}/meta/repowiki-metadata.json\`：顶层键 wiki_catalogs / wiki_items / knowledge_relations / wiki_repo。`,
     `- \`${root}/knowledge/${lang}/_index.yaml\` + 模块目录下 \`_module.yaml\` 与中文类别文件（概述.md / 架构设计.md / 技术栈.md / 编码规范.md / 特殊配置与命令.md）。`,
@@ -245,4 +245,50 @@ ${tail}`
     body = assemble(blocks)
   }
   return body
+}
+
+const PAGE_SOURCE_LIMIT = 40
+const PAGE_EXCERPT_CHARS = 1500
+
+function repoRelative(list: readonly string[]): string[] {
+  return list.filter((file) => file && !file.startsWith('/') && !/^[A-Za-z]:[\\/]/.test(file))
+}
+
+/**
+ * Qoder 的 SingleItemRegeneration 等价物：CLI 没有对应 flag，只能喂给 Agent 单页重写。
+ * 只给这一页的 dependentFiles 与现有正文摘要，避免 Agent 顺手改掉其它页面。
+ */
+export function buildPageRegenerationPrompt(args: {
+  language: string
+  node: WikiNode
+  current: string
+}): string {
+  const lang = args.language || 'zh'
+  const relPath = args.node.relPath ?? ''
+  const files = repoRelative(args.node.dependentFiles ?? []).slice(0, PAGE_SOURCE_LIMIT)
+  const excerpt = String(args.current ?? '').slice(0, PAGE_EXCERPT_CHARS)
+  const sources =
+    files.length > 0
+      ? ['依据这些源文件重写（其余文件不要读进这一页）：', ...files.map((file) => `- ${file}`)].join('\n')
+      : '元数据没有登记该页的依赖文件：先按页面主题在仓库里自行定位相关源码，再重写。'
+  const body = [
+    `按 Qoder Repo Wiki 契约为本仓库重写单个页面的正文（${languageLabel(lang)}）。`,
+    '',
+    `目标文件：.qoder/repowiki/${lang}/content/${relPath}`,
+    `页面主题：${args.node.title || args.node.sectionName || relPath}`,
+    '',
+    sources,
+    '',
+    '保留其他页面不改动：只写上面这一个文件，不新建/删除/重命名其它页面，不改 `meta/repowiki-metadata.json`、`wiki_plan.yaml` 与 `knowledge/` 目录。',
+    '',
+    '现有正文（沿用其中仍然成立的事实，改掉与代码不符的部分，标题层级保持不变）：',
+    '```markdown',
+    excerpt,
+    '```',
+    '',
+    '边界：内容必须来自仓库里真实存在的代码与配置，无法确认的小节直接省略；路径一律写仓库内相对路径；不做 git 提交。',
+    '',
+    '完成后用一两句话说明改了哪些段落。'
+  ].join('\n')
+  return body.length > MAX_PROMPT_CHARS ? body.slice(0, MAX_PROMPT_CHARS) : body
 }

@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
@@ -63,7 +63,7 @@ async function commitAll(repo: string, message: string): Promise<void> {
   await run(repo, ['commit', '-qm', message])
 }
 
-function hostFor(repo: string, extra: Record<string, unknown> = {}) {
+function hostFor(repo: string, extra: Record<string, unknown> = {}, options: Record<string, unknown> = {}) {
   return mockHost({
     results: {
       'workspace.readContext': {
@@ -88,7 +88,8 @@ function hostFor(repo: string, extra: Record<string, unknown> = {}) {
       'agent.launch': { terminalId: 'term-1' },
       'editor.open': { opened: true },
       ...extra
-    }
+    },
+    ...options
   })
 }
 
@@ -243,6 +244,7 @@ test('dispatches generation, submits qoder prompt and finishes on agent done eve
     assert.equal(launchCalls[0].agent, 'qoder')
     const prompt = launchCalls[0].prompt ?? ''
     assert.match(prompt, /\.qoder\/repowiki\/wiki_plan\.yaml/)
+    assert.match(prompt, /goal:/)
     assert.match(prompt, /generation-guide\.md/)
     assert.ok(prompt.length <= 4096, `agent.launch prompt over budget: ${prompt.length}`)
     const guide = await readFile(join(repo, '.qoder', 'repowiki', '.orca', 'generation-guide.md'), 'utf8')
@@ -372,4 +374,162 @@ test('reports no workspace when none is focused', async () => {
     (error: unknown) => (error as { code?: string }).code === 'invalid_params'
   )
   await workerHandle.deactivate()
+})
+
+// Task 13：生产者选择——配了 CLI 走 CLI，没配才走 Agent 兜底，关掉兜底就直接报错。
+async function fakeCli(body: string): Promise<{ dir: string; file: string }> {
+  const dir = await mkdtemp(join(tmpdir(), 'repo-wiki-cli-'))
+  const file = join(dir, 'fake-qoder.sh')
+  await writeFile(file, `#!/bin/sh\n${body}\n`, 'utf8')
+  await chmod(file, 0o755)
+  return { dir, file }
+}
+
+test('routes generation to the qoder wiki CLI instead of the agent', async () => {
+  const repo = await initRepo()
+  let cli: { dir: string; file: string } | null = null
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    cli = await fakeCli([
+      'if [ "$1" = "--version" ]; then echo "fake-qoder 9.9.9"; exit 0; fi',
+      'echo \'{"level":"step","category":"content","message":"生成正文","data":{"stage":"content","index":2,"total":5}}\'',
+      'exec sleep 30'
+    ].join('\n'))
+    const host = hostFor(repo, {}, { settings: { wikiCliCommand: cli.file } })
+    const workerHandle = await mountWorker(worker, { host })
+
+    const started = await workerHandle.request('wiki.generate', {})
+    assert.equal(started.terminalId, null)
+    assert.equal(started.state.status, 'generating')
+    assert.equal(started.state.generating, null)
+    assert.equal(host.callsOf('agent.launch').length, 0)
+    assert.equal(host.callsOf('terminal.sendText').length, 0)
+
+    // 运行态是共享的：worker 重启后这条运行会被判成 interrupted，而不是永远转圈
+    await assert.rejects(
+      workerHandle.request('wiki.generate', {}),
+      (error: unknown) => (error as { code?: string }).code === 'conflict'
+    )
+
+    await workerHandle.deactivate()
+  } finally {
+    if (cli) await rm(cli.dir, { recursive: true, force: true })
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+test('refuses generation when the agent fallback is turned off', async () => {
+  const repo = await initRepo()
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    const host = hostFor(repo, {}, { settings: { fallbackToAgent: false } })
+    const workerHandle = await mountWorker(worker, { host })
+
+    await assert.rejects(
+      workerHandle.request('wiki.generate', {}),
+      (error: unknown) =>
+        (error as { code?: string }).code === 'action_failed' &&
+        /qoder CLI/.test((error as Error).message)
+    )
+    assert.equal(host.callsOf('agent.launch').length, 0)
+    const state = await workerHandle.request('wiki.state')
+    assert.equal(state.status, 'ready')
+    await workerHandle.deactivate()
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+test('regenerates one page with only that page dependent files', async () => {
+  const repo = await initRepo()
+  try {
+    await seedWiki(repo)
+    await writeFile(join(repo, 'src', 'overview.ts'), 'export const overview = 1\n', 'utf8')
+    await writeFile(join(repo, 'src', 'other.ts'), 'export const other = 1\n', 'utf8')
+    await commitAll(repo, 'init wiki')
+    const polls = { count: 0 }
+    const host = hostFor(
+      repo,
+      {
+        'agents.list': agentList(polls, ['done', 'done', 'working']),
+        'terminal.sendText': { accepted: true }
+      }
+    )
+    const workerHandle = await mountWorker(worker, { host })
+
+    const result = await worker.regeneratePage({
+      path: repo,
+      lang: 'zh',
+      node: {
+        id: 'c1',
+        parentId: null,
+        ordinal: 0,
+        sectionName: '概述',
+        title: '概述',
+        relPath: 'content/概述.md',
+        dependentFiles: ['src/overview.ts'],
+        relatedCommits: [],
+        depth: 0,
+        hasChildren: false
+      },
+      current: '# 概述\n\n旧正文：写了已经作废的启动方式。'
+    })
+
+    assert.equal(result.dispatched, true)
+    assert.equal(result.reason, null)
+    const launchCalls = host.callsOf('agent.launch') as { prompt?: string }[]
+    assert.equal(launchCalls.length, 1)
+    const prompt = launchCalls[0].prompt ?? ''
+    assert.match(prompt, /src\/overview\.ts/)
+    assert.match(prompt, /content\/概述\.md/)
+    assert.match(prompt, /保留其他页面不改动/)
+    assert.doesNotMatch(prompt, /src\/other\.ts/)
+    assert.ok(prompt.length <= 4096, `agent.launch prompt over budget: ${prompt.length}`)
+
+    const state = await workerHandle.request('wiki.state')
+    assert.equal(state.status, 'generating')
+
+    await workerHandle.deactivate()
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+test('does not dispatch a page regeneration when the fallback is off', async () => {
+  const repo = await initRepo()
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    const host = hostFor(repo, {}, { settings: { fallbackToAgent: false } })
+    const workerHandle = await mountWorker(worker, { host })
+
+    const result = await worker.regeneratePage({
+      path: repo,
+      lang: 'zh',
+      node: {
+        id: 'c1',
+        parentId: null,
+        ordinal: 0,
+        sectionName: '概述',
+        title: '概述',
+        relPath: 'content/概述.md',
+        dependentFiles: ['src/main.ts'],
+        relatedCommits: [],
+        depth: 0,
+        hasChildren: false
+      },
+      current: '# 概述\n'
+    })
+
+    assert.equal(result.dispatched, false)
+    assert.match(result.reason ?? '', /qoder CLI/)
+    assert.equal(host.callsOf('agent.launch').length, 0)
+    const state = await workerHandle.request('wiki.state')
+    assert.equal(state.status, 'ready')
+    await workerHandle.deactivate()
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
 })

@@ -5,10 +5,10 @@
 import { kill as signalPid } from 'node:process'
 import { eventToRunView, startWikiRun } from './cli'
 import type { RunningChild, WikiCliEvent } from './cli'
-import { keyOf } from './index-store'
+import { keyOf, splitRunId } from './index-store'
 import type { IndexStore } from './index-store'
 import { errorCopy } from './status'
-import type { Domain, RunView } from './status'
+import type { RunView } from './status'
 
 export interface RunKey {
   path: string
@@ -54,7 +54,6 @@ function defaultAlive(pid: number): boolean {
 }
 
 interface LiveRun {
-  key: RunKey
   run: RunView
   child: RunningChild
 }
@@ -122,7 +121,7 @@ export class RunManager {
         if (!entry) return
         run = eventToRunView(event, run)
         entry.run = run
-        this.publish(id, key, run, run.state === 'failed')
+        this.publish(id, run, run.state === 'failed')
       },
       onError: (message) => {
         const entry = this.live.get(id)
@@ -135,15 +134,15 @@ export class RunManager {
           retriable: run.retriable || isRetriable(run.errorCode)
         }
         entry.run = run
-        this.publish(id, key, run, true)
+        this.publish(id, run, true)
       },
       onExit: (code) => this.finish(id, code)
     })
 
     run = { ...run, pid: child.pid ?? null }
-    this.live.set(id, { key, run, child })
+    this.live.set(id, { run, child })
     // 立刻落盘：进程若在首次推送前就崩了，重启时还能按 pid 判成 interrupted
-    this.publish(id, key, run, true)
+    this.publish(id, run, true)
     return { ok: true }
   }
 
@@ -153,9 +152,27 @@ export class RunManager {
     if (!entry) return { ok: false }
     entry.run = { ...entry.run, state: 'cancelling', message: '正在取消…' }
     // 真进程退出要等一两秒，先把"正在取消"推给界面，别让人以为按钮没生效
-    this.publish(id, key, entry.run, true)
+    this.publish(id, entry.run, true)
     entry.child.kill()
     return { ok: true }
+  }
+
+  /** worker 卸载时收掉子进程，并把运行态落成已取消，别让下一次启动看到"正在生成" */
+  dispose(): void {
+    for (const timer of this.pending.values()) clearTimeout(timer)
+    this.pending.clear()
+    const entries = [...this.live.entries()]
+    this.live.clear()
+    for (const [id, entry] of entries) {
+      const run: RunView = {
+        ...entry.run,
+        state: 'cancelled',
+        stage: null,
+        message: '插件已重载，本次生成已中止'
+      }
+      this.publish(id, run, true)
+      entry.child.kill()
+    }
   }
 
   recover(): RunView[] {
@@ -171,8 +188,9 @@ export class RunManager {
         message: '生成进程已中断，可重试或重新生成',
         retriable: true
       }
-      const [path, branch, lang, domain] = splitKey(id)
-      this.publish(id, { path, branch, lang, domain: domain as Domain }, run, true)
+      const split = splitRunId(id)
+      if (!split) continue
+      this.publish(id, run, true)
       recovered.push(run)
     }
     return recovered
@@ -200,11 +218,12 @@ export class RunManager {
         message: run.message ?? `生产者进程退出码 ${code ?? 'unknown'}`
       }
     }
-    this.publish(id, entry.key, run, true)
+    this.publish(id, run, true)
   }
 
-  private publish(id: string, key: RunKey, run: RunView, terminal: boolean): void {
-    this.deps.store.putRun(keyOf(key.path, key.branch, key.lang), key.domain, run)
+  private publish(id: string, run: RunView, terminal: boolean): void {
+    const split = splitRunId(id)
+    if (split) this.deps.store.putRun(split.key, split.domain, run)
     const scheduled = this.pending.get(id)
     if (scheduled) clearTimeout(scheduled)
     if (terminal) {
@@ -226,9 +245,4 @@ export class RunManager {
 function isRetriable(code: string | null): boolean {
   const copy = errorCopy(code)
   return copy !== null && copy.action !== 'none'
-}
-
-function splitKey(id: string): [string, string | null, string, string] {
-  const parts = id.split('#')
-  return [parts[0] ?? '', parts[1] ? parts[1] : null, parts[2] ?? 'zh', parts[3] ?? 'wiki']
 }

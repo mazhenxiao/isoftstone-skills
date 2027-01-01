@@ -143,6 +143,11 @@ const COPY_TABLE: Record<string, ErrorCopy> = {
     hint: '稍后重试，或改用其它模型。',
     action: 'retry'
   },
+  cliNotDetected: {
+    text: '未检测到 qoder CLI（wiki 子命令）',
+    hint: '安装 qoder CLI 并在设置里填 wikiCliCommand，或打开 fallbackToAgent 让 Agent 兜底生成',
+    action: 'none'
+  },
   daemonUnavailable: {
     text: '本地 Qoder 服务未就绪',
     hint: '确认 Qoder 客户端正在运行后重试。',
