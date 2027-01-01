@@ -1,0 +1,7 @@
+{
+  "wiki_repo": { "id": "repo-unreadable", "name": "unreadable-repo", "language": "zh" },
+  "wiki_catalogs": [
+    { "id": "c_overview", "name": "概述", "parent_id": null, "order": 1 }
+  ],
+  "wiki_items": [{ "id": "i_overview", "catalog_id": "c_overview", "title": "概述" }]
+}

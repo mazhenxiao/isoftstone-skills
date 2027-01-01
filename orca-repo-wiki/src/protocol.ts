@@ -60,6 +60,14 @@ export interface WikiState {
   /** 当前分区的运行态（CLI 或 Agent 兜底登记的那条） */
   run?: RunView | null
   domains?: Record<Domain, DomainStatus> | null
+  /** 口径：与上一次落盘的页面哈希基线相比的差异，最多留 20 条 */
+  recent?: RecentChange[] | null
+}
+
+export interface RecentChange {
+  path: string
+  kind: 'added' | 'updated' | 'removed'
+  at: number
 }
 
 export interface WikiPageContent {
@@ -113,12 +121,13 @@ declare module 'orca' {
     /** 首页多仓卡片墙 */
     'wiki.home': { output: HomeView }
     /** 旧名保留：形状改为单仓详情，path 省略时用聚焦工作区 */
-    'wiki.state': { input: { path?: string } | undefined; output: WikiState }
-    'wiki.refresh': { input: { path?: string } | undefined; output: WikiState }
+    'wiki.state': { input: { path?: string; lang?: string } | undefined; output: WikiState }
+    'wiki.refresh': { input: { path?: string; lang?: string } | undefined; output: WikiState }
     'wiki.rescan': { input: { path?: string } | undefined; output: HomeView }
     'wiki.pin': { input: { path: string; pinned: boolean }; output: HomeView }
     'wiki.page': {
-      input: { path: string; lang?: string; nodeId?: string }
+      /** path 是页面相对路径；repo 省略时用聚焦工作区 */
+      input: { path: string; repo?: string; lang?: string; nodeId?: string }
       output: WikiPageContent
     }
     'wiki.card': { input: { path: string; lang: string; cardId: string }; output: CardContent }
@@ -132,7 +141,7 @@ declare module 'orca' {
       output: { ok: boolean; message: string }
     }
     'wiki.generate': {
-      input: { kind?: 'full' | 'stale' } | undefined
+      input: { kind?: 'full' | 'stale'; path?: string } | undefined
       output: { terminalId: string | null; state: WikiState }
     }
     'wiki.regeneratePage': {
@@ -140,7 +149,10 @@ declare module 'orca' {
       output: { dispatched: boolean; reason: string | null }
     }
     /** 旧调用只给页面路径（聚焦仓）；新调用给仓路径 + relPath */
-    'wiki.openPage': { input: { path: string; relPath?: string; lang?: string }; output: { opened: boolean } }
+    'wiki.openPage': {
+      input: { path: string; relPath?: string; lang?: string; repo?: string }
+      output: { opened: boolean }
+    }
   }
   interface PluginPanelEvents {
     'wiki.state': WikiState

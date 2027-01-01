@@ -72,6 +72,11 @@ test('scans the official layout end to end', async () => {
   assert.equal(summary.cards.status, 'ready')
   assert.equal(summary.cardModuleCount, 4)
   assert.equal(summary.cardCount, 7)
+  assert.equal(
+    Object.values(summary.cardTypes).reduce((sum, n) => sum + n, 0),
+    7,
+    '卡片类型计数之和要等于卡片总数'
+  )
   assert.equal(summary.scanError, null)
   assert.equal(summary.pinned, false)
   assert.ok(summary.updatedAt && summary.updatedAt > 0)

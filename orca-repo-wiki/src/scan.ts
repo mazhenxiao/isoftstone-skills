@@ -36,6 +36,8 @@ export interface RepoSummary {
   cards: DomainSummary
   cardModuleCount: number
   cardCount: number
+  /** 卡片按 cardType 计数，概览页的"知识卡片构成"表直接用这份，不再回读文件层 */
+  cardTypes: Record<string, number>
   updatedAt: number | null
   scanAt: number
   scanError: string | null
@@ -121,6 +123,15 @@ async function branchOf(git: GitRunner, repoPath: string): Promise<string | null
 function firstStamp(...stamps: (Stamp | null)[]): Stamp | null {
   for (const stamp of stamps) if (stamp) return stamp
   return null
+}
+
+function countCardTypes(cardsDomain: CardsDomain | null): Record<string, number> {
+  const counts: Record<string, number> = {}
+  if (!cardsDomain) return counts
+  for (const card of [...cardsDomain.cards, ...cardsDomain.repoCards]) {
+    counts[card.cardType] = (counts[card.cardType] ?? 0) + 1
+  }
+  return counts
 }
 
 export async function scanRepo(
@@ -217,6 +228,7 @@ export async function scanRepo(
       run: cardsRun,
       nonStandard: false
     },
+    cardTypes: countCardTypes(cardsDomain),
     cardModuleCount: cardsDomain ? cardsDomain.modules.length : 0,
     cardCount: cardsDomain ? cardsDomain.cards.length + cardsDomain.repoCards.length : 0,
     updatedAt: firstStamp(metaStamp, cardsStamp)?.mtime ?? null,

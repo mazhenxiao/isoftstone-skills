@@ -3,6 +3,7 @@ import { cp, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs
 import { join, relative } from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { pageContentFits } from './protocol'
+import type { RecentChange } from './protocol'
 import type {
   CardContent,
   HomeView,
@@ -58,6 +59,8 @@ interface Snapshot {
   edited: string[]
   lastGeneratedAt: number | null
   generating: WikiGenerating | null
+  /** 最近一次观察到的页面级变化（口径：本地快照差异） */
+  recent?: RecentChange[]
 }
 
 interface ScannedPage {
@@ -545,22 +548,65 @@ async function hasLiveRun(
   return isLive(store.run(key, 'wiki')) || isLive(store.run(key, 'cards'))
 }
 
+const RECENT_LIMIT = 20
+
+// 只比路径与哈希，不猜"为什么变"——变没变由文件层说了算，界面只负责展示
+function diffRecent(
+  baseline: Record<string, string>,
+  current: Record<string, string>,
+  modifiedAt: Record<string, number>
+): RecentChange[] {
+  const now = Date.now()
+  const out: RecentChange[] = []
+  for (const [path, hash] of Object.entries(current)) {
+    const known = baseline[path]
+    if (known === undefined) out.push({ path, kind: 'added', at: modifiedAt[path] ?? now })
+    else if (known !== hash) out.push({ path, kind: 'updated', at: modifiedAt[path] ?? now })
+  }
+  for (const path of Object.keys(baseline)) {
+    if (current[path] === undefined) out.push({ path, kind: 'removed', at: now })
+  }
+  return out
+}
+
+function mergeRecent(fresh: RecentChange[], prior: RecentChange[]): RecentChange[] {
+  const merged: RecentChange[] = []
+  const seen = new Set<string>()
+  for (const item of [...fresh, ...prior]) {
+    if (seen.has(item.path)) continue
+    seen.add(item.path)
+    merged.push(item)
+    if (merged.length >= RECENT_LIMIT) break
+  }
+  return merged
+}
+
 async function computeState(
   orca: OrcaWorkerApi,
   explicitDone?: { terminalId: string; at: number },
-  repoPath?: string
+  repoPath?: string,
+  lang?: string
 ): Promise<{ state: WikiState; finished: boolean }> {
   const workspace = repoPath ? await workspaceForPath(orca, repoPath) : await resolveWorkspace(orca)
   const settings = await readSettings(orca)
-  if (!workspace) return { state: emptyState(settings.language), finished: false }
+  // 面板可以临时切语言，设置里的 language 只是默认值
+  const language = typeof lang === 'string' && lang ? lang : settings.language
+  if (!workspace) return { state: emptyState(language), finished: false }
 
-  const scan = await scanWiki(workspace.path, settings.language)
+  const scan = await scanWiki(workspace.path, language)
   const previous = await loadSnapshot(orca, workspace.id)
   const gitInfo = await readGit(workspace.path, previous?.head ?? null)
 
   const hashes: Record<string, string> = {}
   for (const page of scan.pages) hashes[page.path] = page.hash
   const existing = new Set(scan.pages.map((page) => page.path))
+  const modifiedAt: Record<string, number> = {}
+  for (const page of scan.pages) modifiedAt[page.path] = page.modifiedAt
+  // 首轮扫描没有基线，别把整个 wiki 都报成"新增"
+  const recent = mergeRecent(
+    previous ? diffRecent(previous.pageHashes, hashes, modifiedAt) : [],
+    previous?.recent ?? []
+  )
 
   let snapshot = previous
   let baselineUpdated = false
@@ -621,6 +667,8 @@ async function computeState(
     }
   }
 
+  snapshot = { ...snapshot, recent }
+
   if (!previous || JSON.stringify(previous) !== JSON.stringify(snapshot)) {
     await saveSnapshot(orca, workspace.id, snapshot)
   }
@@ -671,7 +719,8 @@ async function computeState(
       lastGeneratedAt: snapshot.lastGeneratedAt,
       summary,
       run: summary?.wiki.run ?? null,
-      domains: summary ? { wiki: summary.wiki.status, cards: summary.cards.status } : null
+      domains: summary ? { wiki: summary.wiki.status, cards: summary.cards.status } : null,
+      recent
     },
     finished
   }
@@ -751,9 +800,11 @@ function serialized<T>(task: () => Promise<T>): Promise<T> {
 
 async function refreshNow(
   orca: OrcaWorkerApi,
-  explicitDone?: { terminalId: string; at: number }
+  explicitDone?: { terminalId: string; at: number },
+  repoPath?: string,
+  lang?: string
 ): Promise<WikiState> {
-  const { state, finished } = await computeState(orca, explicitDone)
+  const { state, finished } = await computeState(orca, explicitDone, repoPath, lang)
   if (finished) await notifyUpdated(orca, state)
   orca.panels.post('wiki.state', state)
   await updateStatusBar(orca, state)
@@ -762,16 +813,19 @@ async function refreshNow(
 
 function refresh(
   orca: OrcaWorkerApi,
-  explicitDone?: { terminalId: string; at: number }
+  explicitDone?: { terminalId: string; at: number },
+  repoPath?: string,
+  lang?: string
 ): Promise<WikiState> {
-  return serialized(() => refreshNow(orca, explicitDone))
+  return serialized(() => refreshNow(orca, explicitDone, repoPath, lang))
 }
 
 function startGeneration(
   orca: OrcaWorkerApi,
-  kindInput?: 'full' | 'stale'
+  kindInput?: 'full' | 'stale',
+  repoPath?: string
 ): Promise<{ terminalId: string | null; state: WikiState }> {
-  return serialized(() => startGenerationNow(orca, kindInput))
+  return serialized(() => startGenerationNow(orca, kindInput, repoPath))
 }
 
 // ---- 生产者通道：qoder wiki CLI 优先，Agent 只做兜底 ----
@@ -965,12 +1019,13 @@ async function buildFallbackPrompt(
 
 async function startGenerationNow(
   orca: OrcaWorkerApi,
-  kindInput?: 'full' | 'stale'
+  kindInput?: 'full' | 'stale',
+  repoPath?: string
 ): Promise<{ terminalId: string | null; state: WikiState }> {
-  const workspace = await resolveWorkspace(orca)
+  const workspace = repoPath ? await workspaceForPath(orca, repoPath) : await resolveWorkspace(orca)
   if (!workspace) throw pluginError('invalid_params', 'No focused workspace')
   const settings = await readSettings(orca)
-  const before = await computeState(orca)
+  const before = await computeState(orca, undefined, repoPath)
   if (before.state.generating) {
     throw pluginError('conflict', 'Repo Wiki generation is already running')
   }
@@ -986,7 +1041,7 @@ async function startGenerationNow(
   }
   const started = manager.start(runKey, kind === 'stale' ? 'update' : 'generate')
   if (started.ok) {
-    return { terminalId: null, state: await refreshNow(orca) }
+    return { terminalId: null, state: await refreshNow(orca, undefined, repoPath) }
   }
   if (started.reason === 'conflict') throw pluginError('conflict', 'Repo Wiki generation is already running')
   if (started.reason === 'bad-args') throw pluginError('invalid_params', '生成参数不完整')
@@ -1000,7 +1055,7 @@ async function startGenerationNow(
     template: before.state.template ?? settings.template
   })
   const dispatched = await dispatchAgent({ path: workspace.path, prompt, kind })
-  return { terminalId: dispatched.terminalId, state: await refreshNow(orca) }
+  return { terminalId: dispatched.terminalId, state: await refreshNow(orca, undefined, repoPath) }
 }
 
 function safePagePath(pagePath: string): string | null {
@@ -1010,13 +1065,18 @@ function safePagePath(pagePath: string): string | null {
   return pagePath
 }
 
-async function readPage(orca: OrcaWorkerApi, pagePath: string): Promise<WikiPageContent> {
+async function readPage(
+  orca: OrcaWorkerApi,
+  pagePath: string,
+  repoPath?: string,
+  lang?: string
+): Promise<WikiPageContent> {
   const relativePath = safePagePath(pagePath)
   if (!relativePath) throw pluginError('invalid_params', 'Invalid wiki page path')
-  const workspace = await resolveWorkspace(orca)
+  const workspace = repoPath ? await workspaceForPath(orca, repoPath) : await resolveWorkspace(orca)
   if (!workspace) throw pluginError('invalid_params', 'No focused workspace')
   const settings = await readSettings(orca)
-  const scan = await scanWiki(workspace.path, settings.language)
+  const scan = await scanWiki(workspace.path, lang || settings.language)
   const page = scan.pages.find((item) => item.path === relativePath)
   if (!page) throw pluginError('action_failed', `Wiki page not found: ${relativePath}`)
   const snapshot = await loadSnapshot(orca, workspace.id)
@@ -1042,13 +1102,18 @@ async function readPage(orca: OrcaWorkerApi, pagePath: string): Promise<WikiPage
   }
 }
 
-async function openPageInEditor(orca: OrcaWorkerApi, pagePath: string): Promise<{ opened: boolean }> {
+async function openPageInEditor(
+  orca: OrcaWorkerApi,
+  pagePath: string,
+  repoPath?: string,
+  lang?: string
+): Promise<{ opened: boolean }> {
   const relativePath = safePagePath(pagePath)
   if (!relativePath) throw pluginError('invalid_params', 'Invalid wiki page path')
-  const workspace = await resolveWorkspace(orca)
+  const workspace = repoPath ? await workspaceForPath(orca, repoPath) : await resolveWorkspace(orca)
   if (!workspace) throw pluginError('invalid_params', 'No focused workspace')
   const settings = await readSettings(orca)
-  const scan = await scanWiki(workspace.path, settings.language)
+  const scan = await scanWiki(workspace.path, lang || settings.language)
   if (!scan.pages.some((item) => item.path === relativePath)) {
     throw pluginError('action_failed', `Wiki page not found: ${relativePath}`)
   }
@@ -1148,13 +1213,13 @@ async function finishGenerationForWorkspaceNow(
 
 export default function activate(orca: OrcaWorkerApi): void {
   api = orca
-  orca.panels.handle('wiki.state', async (input) => refresh(orca, undefined, input?.path))
-  orca.panels.handle('wiki.refresh', async (input) => refresh(orca, undefined, input?.path))
+  orca.panels.handle('wiki.state', async (input) => refresh(orca, undefined, input?.path, input?.lang))
+  orca.panels.handle('wiki.refresh', async (input) => refresh(orca, undefined, input?.path, input?.lang))
   orca.panels.handle('wiki.home', async () => homeNow(orca))
   orca.panels.handle('wiki.rescan', async () => homeNow(orca))
   orca.panels.handle('wiki.pin', async (input) => pinRepo(orca, input.path, input.pinned))
-  orca.panels.handle('wiki.page', async (input) => readPage(orca, input.path))
-  orca.panels.handle('wiki.generate', async (input) => startGeneration(orca, input?.kind))
+  orca.panels.handle('wiki.page', async (input) => readPage(orca, input.path, input.repo, input.lang))
+  orca.panels.handle('wiki.generate', async (input) => startGeneration(orca, input?.kind, input?.path))
   orca.panels.handle('wiki.regeneratePage', async (input) => {
     const store = await runStore(orca)
     const lang = input.lang
@@ -1167,7 +1232,10 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('wiki.run', async () => notWired('wiki.run'))
   orca.panels.handle('wiki.cancel', async () => notWired('wiki.cancel'))
   orca.panels.handle('wiki.exchange', async () => notWired('wiki.exchange'))
-  orca.panels.handle('wiki.openPage', async (input) => openPageInEditor(orca, input.path))
+  orca.panels.handle('wiki.openPage', async (input) =>
+    // 旧调用只传页面路径；新调用传仓库路径 + relPath
+    openPageInEditor(orca, input.relPath ?? input.path, input.relPath ? input.path : undefined, input.lang)
+  )
 
   orca.commands.register('repo-wiki.generate', async () => {
     const result = await startGeneration(orca)

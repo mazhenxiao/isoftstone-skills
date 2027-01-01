@@ -551,18 +551,24 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
 **Interfaces:**
 - Consumes: Task 14 全部请求名；Task 9 `STATUS_LABEL`/`stageLabel`。
 
-- [ ] **Step 1：写失败测试（组件层）** —— 断言渲染出的树里存在 tab 组且四个标签文案依次为 `首页 / 概览 / Repo Wiki 页面 / 知识卡片`；`repos` 为空时首页区渲染空态文案（含"打开本地项目后"）；`run.state === 'running'` 时出现两条 `Progress`（wiki 与 cards）。
+- [x] **Step 1：写失败测试（组件层）** —— 断言渲染出的树里存在 tab 组且四个标签文案依次为 `首页 / 概览 / Repo Wiki 页面 / 知识卡片`；`repos` 为空时首页区渲染空态文案（含"打开本地项目后"）；`run.state === 'running'` 时出现两条 `Progress`（wiki 与 cards）。
 
-- [ ] **Step 2：跑 `orca plugin check orca-repo-wiki` 确认失败**（check 会挂载每个 components 面板）。
+- [x] **Step 2：跑 `orca plugin check orca-repo-wiki` 确认失败**（check 会挂载每个 components 面板）。
 
-- [ ] **Step 3：实现 `src/panel.tsx`** —— 只留 `Tabs` 外壳 + 顶部条（仓库下拉、语言切换 `zh/en`、状态徽标、刷新按钮）；四个视角实现放 `src/panel-views.tsx` 导出 `HomeView/OverviewView/PagesView/CardsView`。若 Orca 转译拒绝跨文件 import（check 报模块解析失败），退化为把 `panel-views.tsx` 内容并入 `panel.tsx` 并在两处注释说明 —— 这是本 Task 唯一允许的替代路径。
+- [x] **Step 3：实现 `src/panel.tsx`** —— 只留 `Tabs` 外壳 + 顶部条（仓库下拉、语言切换 `zh/en`、状态徽标、刷新按钮）；四个视角实现放 `src/panel-views.tsx` 导出 `HomeView/OverviewView/PagesView/CardsView`。若 Orca 转译拒绝跨文件 import（check 报模块解析失败），退化为把 `panel-views.tsx` 内容并入 `panel.tsx` 并在两处注释说明 —— 这是本 Task 唯一允许的替代路径。
 
-- [ ] **Step 4：实现 `OverviewView`** —— 仓库摘要 `Markdown`（`pageContentFits` 截断）；双进度条区块：`stageLabel(stage,domain)` + `percent ?? '—'` + `{done}/{total ?? '?'}`；知识卡片构成用 `Table`（列 `类别 / 数量`，数据来自 `cardCount` 按 `cardType` 分组）；"最新更新"列表：由 Task 8 的 `snapshot` 哈希 diff 自算（新增/更新/删除三类，条目数 ≤10，旁边标注"口径：本地快照差异"）。
+- [x] **Step 4：实现 `OverviewView`** —— 仓库摘要 `Markdown`（`pageContentFits` 截断）；双进度条区块：`stageLabel(stage,domain)` + `percent ?? '—'` + `{done}/{total ?? '?'}`；知识卡片构成用 `Table`（列 `类别 / 数量`，数据来自 `cardCount` 按 `cardType` 分组）；"最新更新"列表：由 Task 8 的 `snapshot` 哈希 diff 自算（新增/更新/删除三类，条目数 ≤10，旁边标注"口径：本地快照差异"）。
 
-- [ ] **Step 5：跑 `orca plugin check` 期望 `"ok": true, "issues": []`**，补 `panel.check.ts` 场景：`missing` / `generating` / `stale` / `unreadable` 四种状态各渲染一次。
+- [x] **Step 5：跑 `orca plugin check` 期望 `"ok": true, "issues": []`**，补 `panel.check.ts` 场景：`missing` / `generating` / `stale` / `unreadable` 四种状态各渲染一次。
 
-- [ ] **Step 6：提交** `git commit -m "feat(repo-wiki): 面板改为四视角 Tabs 并实现概览页"`
+- [x] **Step 6：提交** `git commit -m "feat(repo-wiki): 面板改为四视角 Tabs 并实现概览页"`
 
+> **实测修正（Task 15）**：
+> - missing/stale/generating 三个告警块放在 Tabs 外层（任何视角都能直接生成或重生成），概览视角只放仓库信息、双进度、摘要、卡片构成与最新更新。
+> - 协议补了可选入参：`wiki.page{repo?,lang?}`、`wiki.openPage{repo?,relPath?,lang?}`、`wiki.generate{path?}`、`wiki.state/refresh{lang?}`——首页选中非聚焦仓库时，摘要与"打开原文"才不会被打到聚焦工作区上。
+> - `RepoSummary` 新增 `cardTypes: Record<string, number>`（概览"知识卡片构成"表的数据源），`WikiState` 新增 `recent: RecentChange[]`（口径：本地快照差异；首轮扫描没有基线，不把整仓报成"新增"）。
+> - 面板文案改中文，旧用例断言随之更新；跨文件 import 在 `orca plugin check` 下正常，`panel-views.tsx` 不必并回 `panel.tsx`。
+> - `panel.check.ts` 没有 stale 场景：stale 需要宿主 git 工作区真有变更，巡检里不可复现，改用 `unreadable`（新夹具 `test/fixtures/unreadable-repo`）+ `failedRun`（预置 `runs` 注册表片）两个场景，stale 由 `panel.test.tsx` 的组件用例覆盖。
 ### Task 16: 页面视角
 
 **Files:**
