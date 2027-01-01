@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "language": "zh",
+  "template": "architecture",
+  "plan": "wiki_plan.yaml",
+  "generatedAt": "2026-12-31",
+  "repository": "legacy-repo",
+  "branch": "develop",
+  "commit": "0123456789abcdef0123456789abcdef01234567",
+  "pages": [
+    {
+      "id": "overview",
+      "title": "项目概览",
+      "path": "zh/content/overview.md",
+      "summary": "IOC 智慧运营中心后端定位与五服务全景",
+      "sourceFiles": [
+        "pom.xml",
+        "README.md"
+      ]
+    },
+    {
+      "id": "data-model",
+      "title": "数据模型",
+      "path": "zh/content/data-model.md",
+      "summary": "openGauss A 模式表结构与审计列约定",
+      "sourceFiles": [
+        "docker/opengauss-init/01-schema.sql"
+      ]
+    }
+  ]
+}

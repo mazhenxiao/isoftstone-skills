@@ -27,12 +27,57 @@
     "commands": [
       {
         "id": "repo-wiki.generate",
-        "title": "Repo Wiki: Generate / Refresh Wiki",
+        "title": "Repo Wiki: 生成 Wiki 与知识卡片",
         "when": "workspace"
       },
       {
         "id": "repo-wiki.refresh",
-        "title": "Repo Wiki: Refresh Status",
+        "title": "Repo Wiki: 刷新状态",
+        "when": "workspace"
+      },
+      {
+        "id": "repo-wiki.update",
+        "title": "Repo Wiki: 增量更新",
+        "when": "workspace"
+      },
+      {
+        "id": "repo-wiki.regenerate",
+        "title": "Repo Wiki: 全量重新生成",
+        "when": "workspace"
+      },
+      {
+        "id": "repo-wiki.cancel",
+        "title": "Repo Wiki: 取消生成",
+        "when": "workspace"
+      },
+      {
+        "id": "repo-wiki.export",
+        "title": "Repo Wiki: 导出交换包",
+        "when": "workspace"
+      },
+      {
+        "id": "repo-wiki.import",
+        "title": "Repo Wiki: 导入交换包",
+        "when": "workspace"
+      },
+      {
+        "id": "repo-wiki.pull",
+        "title": "Repo Wiki: 从团队下载",
+        "when": "workspace"
+      },
+      {
+        "id": "repo-wiki.upload",
+        "title": "Repo Wiki: 上传到团队",
+        "when": "workspace"
+      },
+      {
+        "id": "repo-wiki.openDir",
+        "title": "Repo Wiki: 在终端查看产物目录",
+        "when": "workspace"
+      },
+      {
+        "id": "repo-wiki.check",
+        "title": "Repo Wiki: 检查上游变更",
         "when": "workspace"
       }
     ],
@@ -91,6 +136,41 @@
           "Architecture",
           "Product requirement"
         ]
+      },
+      {
+        "key": "wikiCliCommand",
+        "title": "qoder wiki CLI",
+        "description": "qoder wiki 可执行文件路径；留空表示只用 Agent 兜底生成。",
+        "type": "string",
+        "default": ""
+      },
+      {
+        "key": "fallbackToAgent",
+        "title": "Agent 兜底生成",
+        "description": "检测不到 qoder wiki CLI 时，改为派发工作区 Agent 写 .qoder/repowiki。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoCheck",
+        "title": "自动检查更新",
+        "description": "按间隔复查 HEAD 是否前移，只提示不自动生成。",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "checkIntervalMinutes",
+        "title": "检查间隔（分钟）",
+        "description": "自动检查间隔，实际取值夹在 5–1440 分钟。",
+        "type": "number",
+        "default": 30
+      },
+      {
+        "key": "uploadAfterGenerate",
+        "title": "生成后自动上传团队",
+        "description": "生成成功后把产物上传到团队空间（需要 qoder wiki CLI）。",
+        "type": "boolean",
+        "default": true
       }
     ],
     "statusBarItems": [
@@ -101,6 +181,16 @@
         "tone": "neutral",
         "tooltip": "Repo Wiki status",
         "command": "repo-wiki.refresh"
+      }
+    ],
+    "keybindings": [
+      {
+        "command": "repo-wiki.refresh",
+        "key": "ctrl+alt+w"
+      },
+      {
+        "command": "repo-wiki.generate",
+        "key": "ctrl+alt+shift+w"
       }
     ]
   },

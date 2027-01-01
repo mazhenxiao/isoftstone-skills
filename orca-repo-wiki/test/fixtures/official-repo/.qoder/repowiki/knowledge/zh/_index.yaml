@@ -1,0 +1,45 @@
+# 知识卡导出索引文件
+schema_version: 1
+locale: zh-CN
+commit: 9c1f5a7e3b8d42c6f0a1b2c3d4e5f60718293a4b
+branch: main
+exported_at: "2027-01-01T00:00:00.000Z"
+modules:
+    common:
+        dir_name: smartpark-common
+        title: 公共模块
+        scope:
+            - src/common
+        source_files: []
+        children:
+            - common/redis
+        depends_on:
+            - path: system
+              reason: 复用配置读取
+        related_to:
+            - path: gateway
+    common/redis:
+        dir_name: Redis 封装
+        title: Redis 封装
+        scope:
+            - src/common/redis.ts
+        source_files: []
+        children: []
+    system:
+        dir_name: _unnamed
+        title: '***'
+        scope: []
+        source_files: []
+        children: []
+    missing:
+        dir_name: gone-module
+        title: 缺目录模块
+        scope: []
+        source_files: []
+        children: []
+kk_relations:
+    - a_id: common
+      b_id: system
+      kind: version_of
+      meta:
+        reason: 同一能力的历史版本

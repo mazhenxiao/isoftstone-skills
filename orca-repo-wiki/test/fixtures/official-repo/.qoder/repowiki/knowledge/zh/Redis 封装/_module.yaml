@@ -1,0 +1,11 @@
+schema_version: 1
+module_path: common/redis
+title: Redis 封装
+scope:
+    - src/common/redis.ts
+source_files: []
+kk_module_id: 66666666-7777-8888-9999-000000000000
+kk_cards:
+    overview:
+        id: redis-overview
+        title: Redis 封装概览

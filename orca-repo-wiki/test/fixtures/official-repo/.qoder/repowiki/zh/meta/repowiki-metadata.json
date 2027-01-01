@@ -1,0 +1,150 @@
+{
+  "wiki_repo": {
+    "id": "3f2a1b9c-4d5e-6f70-8192-a3b4c5d6e7f8",
+    "name": "fixture-repo",
+    "progress_status": "completed",
+    "wiki_present_status": "COMPLETED",
+    "recovery_checkpoint": "wiki_generation_completed",
+    "last_commit_id": "9c1f5a7e3b8d42c6f0a1b2c3d4e5f60718293a4b",
+    "last_commit_update": "2027-01-01T00:00:00.000Z",
+    "gmt_create": "2027-01-01T00:00:00.000Z",
+    "gmt_modified": "2027-01-01T00:00:00.000Z",
+    "extend_info": "{\"language\": \"zh-CN\", \"active\": true, \"branch\": \"main\"}"
+  },
+  "wiki_catalogs": [
+    {
+      "id": "c_overview",
+      "repo_id": "3f2a1b9c-4d5e-6f70-8192-a3b4c5d6e7f8",
+      "name": "概述",
+      "description": "项目概览",
+      "prompt": "说明仓库定位与模块全景",
+      "progress_status": "completed",
+      "dependent_files": "README.md,pom.xml",
+      "gmt_create": "2027-01-01T00:00:00.000Z",
+      "gmt_modified": "2027-01-01T00:00:00.000Z",
+      "kk_dependent_files": [
+        "README.md",
+        "pom.xml"
+      ]
+    },
+    {
+      "id": "c_arch",
+      "repo_id": "3f2a1b9c-4d5e-6f70-8192-a3b4c5d6e7f8",
+      "name": "架构设计",
+      "description": "架构设计",
+      "prompt": "说明分层与服务边界",
+      "progress_status": "completed",
+      "dependent_files": "AGENTS.md",
+      "gmt_create": "2027-01-01T00:00:00.000Z",
+      "gmt_modified": "2027-01-01T00:00:00.000Z",
+      "kk_dependent_files": [
+        "AGENTS.md"
+      ]
+    },
+    {
+      "id": "c_common",
+      "repo_id": "3f2a1b9c-4d5e-6f70-8192-a3b4c5d6e7f8",
+      "name": "公共模块",
+      "description": "公共模块",
+      "prompt": "说明公共能力封装",
+      "progress_status": "completed",
+      "dependent_files": "src/common/redis.ts,src/common/log.ts",
+      "gmt_create": "2027-01-01T00:00:00.000Z",
+      "gmt_modified": "2027-01-01T00:00:00.000Z",
+      "parent_id": "c_arch",
+      "layer_level": 1,
+      "kk_dependent_files": [
+        "src/common/redis.ts",
+        "src/common/log.ts"
+      ]
+    },
+    {
+      "id": "c_redis",
+      "repo_id": "3f2a1b9c-4d5e-6f70-8192-a3b4c5d6e7f8",
+      "name": "Redis 封装",
+      "description": "Redis 封装",
+      "prompt": "说明缓存键与过期策略",
+      "progress_status": "completed",
+      "dependent_files": "src/common/redis.ts",
+      "gmt_create": "2027-01-01T00:00:00.000Z",
+      "gmt_modified": "2027-01-01T00:00:00.000Z",
+      "parent_id": "c_common",
+      "layer_level": 1,
+      "kk_dependent_files": [
+        "src/common/redis.ts"
+      ]
+    }
+  ],
+  "wiki_items": [
+    {
+      "id": "c_overview",
+      "catalog_id": "c_overview",
+      "title": "概述",
+      "description": "项目概览",
+      "extend": "{}",
+      "progress_status": "completed",
+      "repo_id": "3f2a1b9c-4d5e-6f70-8192-a3b4c5d6e7f8",
+      "reference_count": 0,
+      "gmt_create": "2027-01-01T00:00:00.000Z",
+      "gmt_modified": "2027-01-01T00:00:00.000Z"
+    },
+    {
+      "id": "c_arch",
+      "catalog_id": "c_arch",
+      "title": "架构设计",
+      "description": "架构设计",
+      "extend": "{}",
+      "progress_status": "completed",
+      "repo_id": "3f2a1b9c-4d5e-6f70-8192-a3b4c5d6e7f8",
+      "reference_count": 0,
+      "gmt_create": "2027-01-01T00:00:00.000Z",
+      "gmt_modified": "2027-01-01T00:00:00.000Z"
+    },
+    {
+      "id": "c_common",
+      "catalog_id": "c_common",
+      "title": "公共模块",
+      "description": "公共模块",
+      "extend": "{}",
+      "progress_status": "completed",
+      "repo_id": "3f2a1b9c-4d5e-6f70-8192-a3b4c5d6e7f8",
+      "reference_count": 0,
+      "gmt_create": "2027-01-01T00:00:00.000Z",
+      "gmt_modified": "2027-01-01T00:00:00.000Z"
+    },
+    {
+      "id": "c_redis",
+      "catalog_id": "c_redis",
+      "title": "Redis 封装",
+      "description": "Redis 封装",
+      "extend": "{}",
+      "progress_status": "completed",
+      "repo_id": "3f2a1b9c-4d5e-6f70-8192-a3b4c5d6e7f8",
+      "reference_count": 0,
+      "gmt_create": "2027-01-01T00:00:00.000Z",
+      "gmt_modified": "2027-01-01T00:00:00.000Z"
+    }
+  ],
+  "knowledge_relations": [
+    {
+      "id": 3,
+      "source_id": "c_arch",
+      "target_id": "c_common",
+      "source_type": "WIKI_ITEM",
+      "target_type": "WIKI_ITEM",
+      "relationship_type": "PARENT_CHILD",
+      "gmt_create": "2027-01-01T00:00:00.000Z",
+      "gmt_modified": "2027-01-01T00:00:00.000Z"
+    },
+    {
+      "id": 4,
+      "source_id": "c_common",
+      "target_id": "c_redis",
+      "source_type": "WIKI_ITEM",
+      "target_type": "WIKI_ITEM",
+      "relationship_type": "PARENT_CHILD",
+      "gmt_create": "2027-01-01T00:00:00.000Z",
+      "gmt_modified": "2027-01-01T00:00:00.000Z"
+    }
+  ]
+}
