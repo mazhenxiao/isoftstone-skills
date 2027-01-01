@@ -446,15 +446,17 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   }
   ```
 
-- [ ] **Step 1：写失败测试** —— 注入假 `startWikiRun`，断言：同键二次 `start` 返回 `{ok:false, reason:'conflict'}`（Review Focus ④ 前半）；`cli.available === false` 时返回 `{ok:false, reason:'no-cli'}` 且不 spawn 任何进程；`cancel` 后 `onPatch` 收到 `state:'cancelled'`；`recover()` 对存储里 `pid` 不存在的 run 返回 `state:'interrupted'` 并落盘 —— 且 `run.state` 为 `interrupted` 时 `deriveDomainStatus` 不再返回 `'generating'`。
+- [x] **Step 1：写失败测试** —— 注入假 `startWikiRun`，断言：同键二次 `start` 返回 `{ok:false, reason:'conflict'}`（Review Focus ④ 前半）；`cli.available === false` 时返回 `{ok:false, reason:'no-cli'}` 且不 spawn 任何进程；`cancel` 后 `onPatch` 收到 `state:'cancelled'`；`recover()` 对存储里 `pid` 不存在的 run 返回 `state:'interrupted'` 并落盘 —— 且 `run.state` 为 `interrupted` 时 `deriveDomainStatus` 不再返回 `'generating'`。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现** —— pid 存活检测用 `process.kill(pid, 0)` 的 try/catch；`onPatch` 合并推送：同一键 400 ms 窗口内的多次事件只发最后一次（对齐 ≤200 次/10s），测试里断言 10 次连续 `onEvent` 只触发 ≤1 次 `onPatch`。
+- [x] **Step 3：实现** —— pid 存活检测用 `process.kill(pid, 0)` 的 try/catch；`onPatch` 合并推送：同一键 400 ms 窗口内的多次事件只发最后一次（对齐 ≤200 次/10s），测试里断言 10 次连续 `onEvent` 只触发 ≤1 次 `onPatch`。
 
-- [ ] **Step 4：跑测试确认通过**，再跑 `orca plugin validate orca-repo-wiki` 期望通过。
+- [x] **Step 4：跑测试确认通过**，再跑 `orca plugin validate orca-repo-wiki` 期望通过。
 
-- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 生成运行编排（互斥锁、孤儿恢复、限速）"`
+- [x] **Step 5：提交** `git commit -m "feat(repo-wiki): 生成运行编排（互斥锁、孤儿恢复、限速）"`
+
+**实测修正（已完成）**：storage 没有枚举键的能力，所以运行态不再按 `runs:<key>#<domain>` 散着放，改成单片 `runs` 注册表（`IndexStore.runs()`），Task 8 的 `run/putRun` 签名不变、`recover()` 也能遍历。`RunView` 增加可选 `pid`（孤儿判定要用它，spec §存储里本来就要求落 pid）。`cancel` 会先即时推 `cancelling`、进程真退出后再推 `cancelled`——按钮点了没反馈是最容易被当成 bug 的地方。可重试判定复用 `errorCopy(...).action`，不再另立一张码表。
 
 ### Task 13: Agent 兜底生成
 

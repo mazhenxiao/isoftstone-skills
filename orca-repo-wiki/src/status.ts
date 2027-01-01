@@ -30,6 +30,8 @@ export interface RunView {
   retriable: boolean
   startedAt: number
   message: string | null
+  /** 生产者进程号，用于重启后判定孤儿运行（Qoder 的 worker_interrupted） */
+  pid?: number | null
 }
 
 export interface ErrorCopy {

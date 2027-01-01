@@ -155,12 +155,21 @@ export class IndexStore {
     writeBlob(this.kv, `snapshot:${key}`, JSON.stringify(hashes))
   }
 
+  /** storage 不能枚举键，所以运行态集中存一片 `runs`，键为 `path#branch#lang#domain` */
+  runs(): Record<string, RunView> {
+    return parse<Record<string, RunView>>(this.kv, 'runs', {})
+  }
+
   run(key: string, domain: Domain): RunView | null {
-    return parse<RunView | null>(this.kv, `runs:${key}#${domain}`, null)
+    return this.runs()[`${key}#${domain}`] ?? null
   }
 
   putRun(key: string, domain: Domain, run: RunView | null): void {
-    writeBlob(this.kv, `runs:${key}#${domain}`, run === null ? null : JSON.stringify(run))
+    const runs = this.runs()
+    const id = `${key}#${domain}`
+    if (run === null) delete runs[id]
+    else runs[id] = run
+    writeBlob(this.kv, 'runs', JSON.stringify(runs))
   }
 
   pinned(): string[] {

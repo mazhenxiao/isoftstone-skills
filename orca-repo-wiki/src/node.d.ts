@@ -71,8 +71,8 @@ declare module 'node:child_process' {
   export function spawn(file: string, args: readonly string[], options?: SpawnOptions): ChildProcess
 }
 
-declare module 'node:util' {
-  export function toBufferOrUint8Array(chunk: string | Uint8Array): Uint8Array
+declare module 'node:process' {
+  export function kill(pid: number, signal?: number | string): boolean
 }
 
 declare module 'node:os' {
