@@ -50,6 +50,29 @@ declare module 'node:child_process' {
     options: ExecFileOptions,
     callback: ExecFileCallback
   ): unknown
+
+  export interface SpawnOptions {
+    cwd?: string
+    env?: Record<string, string>
+    windowsHide?: boolean
+    timeout?: number
+    killSignal?: string
+    maxBuffer?: number
+  }
+  export interface ChildProcess {
+    readonly pid: number | null
+    readonly stdout: { on(event: 'data', listener: (chunk: string | Uint8Array) => void): void } | null
+    readonly stderr: { on(event: 'data', listener: (chunk: string | Uint8Array) => void): void } | null
+    on(event: 'error', listener: (error: ExecFileError) => void): void
+    on(event: 'close', listener: (code: number | null, signal: string | null) => void): void
+    kill(signal?: string | number): boolean
+    killTimer?: unknown
+  }
+  export function spawn(file: string, args: readonly string[], options?: SpawnOptions): ChildProcess
+}
+
+declare module 'node:util' {
+  export function toBufferOrUint8Array(chunk: string | Uint8Array): Uint8Array
 }
 
 declare module 'node:os' {

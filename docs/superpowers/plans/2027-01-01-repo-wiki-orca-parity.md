@@ -410,15 +410,17 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   }): { pid: number | null; kill: () => void }
   ```
 
-- [ ] **Step 1：写失败测试** —— 用真实 NDJSON 行样本（从 Task 1 的 `sync-export.ndjson` 摘 6 行，含 `level:"step"` 带 `index/total`、`level:"error"` 带 `errorCode`、一行非 JSON 噪声、一行空行）断言：`parseWikiEvent` 对噪声返回 `null` 不抛；`eventToRunView` 在 `total>0` 时给出 `percent = Math.round(index/total*100)`，`total` 缺失时 `percent === null` 且 `done` 仍递增；`level:"error"` 时 `state==='failed'`、`retriable` 由 `errorCopy(...).action` 决定；`data.status === 'NO_FILE_FAILED'` → `errorCode` 透传。
+- [x] **Step 1：写失败测试** —— 用真实 NDJSON 行样本（从 Task 1 的 `sync-export.ndjson` 摘 6 行，含 `level:"step"` 带 `index/total`、`level:"error"` 带 `errorCode`、一行非 JSON 噪声、一行空行）断言：`parseWikiEvent` 对噪声返回 `null` 不抛；`eventToRunView` 在 `total>0` 时给出 `percent = Math.round(index/total*100)`，`total` 缺失时 `percent === null` 且 `done` 仍递增；`level:"error"` 时 `state==='failed'`、`retriable` 由 `errorCopy(...).action` 决定；`data.status === 'NO_FILE_FAILED'` → `errorCode` 透传。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现 `detectQoder`** —— 仅 `spawn(cmd, ['--version'])`，超时 5 s kill；**不得**调用任何带 `wiki` 子命令的探测。`available` 判定要求 exit 0 且 stdout 匹配 `/^\d+\.\d+/`。
+- [x] **Step 3：实现 `detectQoder`** —— 仅 `spawn(cmd, ['--version'])`，超时 5 s kill；**不得**调用任何带 `wiki` 子命令的探测。`available` 判定要求 exit 0 且 stdout 匹配 `/^\d+\.\d+/`。
 
-- [ ] **Step 4：实现 `startWikiRun`** —— `spawn` + `stdout` 按 `\n` 切行（半行留缓冲区，进程退出时把残留行也交付一次）；`kill()` 先 `SIGTERM`，1.5 s 未退再 `SIGKILL`；`pid` 透出给上层落盘。
+- [x] **Step 4：实现 `startWikiRun`** —— `spawn` + `stdout` 按 `\n` 切行（半行留缓冲区，进程退出时把残留行也交付一次）；`kill()` 先 `SIGTERM`，1.5 s 未退再 `SIGKILL`；`pid` 透出给上层落盘。
 
-- [ ] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 接入 qoder wiki CLI 与 NDJSON 事件流"`
+- [x] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 接入 qoder wiki CLI 与 NDJSON 事件流"`
+
+**实测修正（已完成）**：对 `~/.qoder/bin/qodercli/qodercli-1.2.9` 做了字符串面提取，`wiki` 子命令的 usage/flag 字面量一个都没有（`repowiki` 只出现在 AI 代码统计字段里）——也就是说当前 CLI 版本不提供 `qoder wiki generate|sync`，Task 1 设想的 `sync-export.ndjson` 实测样本无法产出。`detectQoder` 因此常态返回 `available:false`，生产者路径实际是"IDE 写文件层 + Agent 兜底"，CLI 通道保留但按宽容解析处理（NDJSON 字段面 `level/category/message/data{index,total,stage,errorCode,status}` 沿用计划约定）。另：`percent` 只按**本次事件**带的 `total` 算（计划 Step 1 的口径），`RunView.total` 继续保留已知的分母给进度条用。
 
 ### Task 12: 运行编排（互斥、孤儿恢复、推送限速）
 

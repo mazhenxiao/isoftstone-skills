@@ -19,7 +19,6 @@ export interface Kv {
 }
 
 const SHARD_LIMIT = 900 * 1024
-const encoder = new TextEncoder()
 
 /** 单片存 text，多片存 parts 个 `key:N`；parts=0 表示这块已经被清掉 */
 interface Blob {
@@ -27,8 +26,18 @@ interface Blob {
   text?: string
 }
 
+function utf8Size(char: string): number {
+  const code = char.codePointAt(0) ?? 0
+  if (code < 0x80) return 1
+  if (code < 0x800) return 2
+  return code < 0x10000 ? 3 : 4
+}
+
+// 不依赖 TextEncoder：宿主类型面里没有它，且这里只需要"不超过片上限"这个判断
 function byteLength(text: string): number {
-  return encoder.encode(text).length
+  let bytes = 0
+  for (const char of text) bytes += utf8Size(char)
+  return bytes
 }
 
 function chunkText(text: string, limit: number): string[] {
@@ -36,7 +45,7 @@ function chunkText(text: string, limit: number): string[] {
   let current = ''
   let bytes = 0
   for (const char of text) {
-    const size = encoder.encode(char).length
+    const size = utf8Size(char)
     if (bytes + size > limit && current !== '') {
       out.push(current)
       current = ''
