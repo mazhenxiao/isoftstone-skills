@@ -1,36 +1,93 @@
 # Repo Wiki (Orca plugin)
 
-Orca 侧边栏插件，兼容 Qoder Repo Wiki 的 `.qoder/repowiki/` 目录结构：
+Orca 侧边栏插件，按 Qoder Repo Wiki 的用户可观察行为复刻：多仓首页 + 概览 / 页面 / 知识卡片三个视角，读同一份 `.qoder/repowiki/` 文件层。
 
-- 浏览 `<lang>/content/*.md`，点击条目直接在编辑器打开原文。
-- 依据 git 变更与页面哈希判断 `missing / ready / stale / generating`。
-- 识别并被保护人工编辑过的页面。
-- 通过 `agent.launch` 把"生成 / 刷新 Wiki"派发给工作区 Agent（Qoder / Claude Code / Codex），Agent 完成后自动刷新状态。
+边界只有一条：**`<repo>/.qoder/repowiki/` 是与 Qoder 的互操作契约**。插件不读 Qoder 的私有 SQLite（`~/.qoder/qoder-knowledge/*.v1.db`），也不重造它的 atlas 生成引擎。
+
+## 四个视角
+
+| 视角 | 内容 |
+| --- | --- |
+| 首页 | 多仓卡片墙：搜索、按状态/分支筛选、固定常用仓、懒扫描 |
+| 概览 | 仓库信息、分域状态、生成进度、摘要正文、卡片构成、作用分布、最新更新 |
+| 页面 | 按官方 `repowiki-metadata.json` 建目录树（可按标题或路径过滤），渲染正文/源码、引用文件跳源码、复制引用、作为上下文派发、行内编辑正文 |
+| 知识卡片 | `knowledge/<lang>/` 的模块树、卡片详情（正文 + 关系 + 上下游）、多 tab |
 
 ## 目录契约
 
 ```
 <repo>/.qoder/repowiki/
-├── wiki_plan.yaml
-└── <lang>/
-    ├── content/*.md
-    └── meta/repowiki-metadata.json
+├── wiki_plan.yaml                        # title/goal/parent，官方不写 scope
+├── <lang>/
+│   ├── content/**/*.md                   # 正文按目录层级嵌套：<祖先>/<自身>/<自身>.md
+│   └── meta/repowiki-metadata.json       # baseline_commit + wiki_catalogs + wiki_items
+├── knowledge/
+│   └── <lang>/
+│       ├── _index.yaml                   # modules: [{path, children, ...}]
+│       └── <模块目录>/_module.yaml        # 关系：depends_on / version_of / ...
+└── .orca/generation-guide.md             # 只有 Agent 兜底生成时写，给生产者看的契约提示
 ```
 
-## 开发
+字段面（含 `parent_id` 允许 `""`/`null`、`dependent_files` 允许 `string | string[]`）见 `src/repowiki-fs.ts` 顶部注释块。`.export-hash` 一条已按实测作废：当前 Qoder 导入侧不做每模块哈希校验。
 
-```bash
-orca plugin types orca-repo-wiki
-orca plugin validate orca-repo-wiki
-orca plugin test orca-repo-wiki
-orca plugin check orca-repo-wiki
-orca plugin dev watch orca-repo-wiki
-```
+## 状态机
+
+`missing / ready / stale / partial / failed / unreadable / generating`（界面文案：未生成 / 已是最新 / 有可用更新 / 部分完成 / 生成失败 / 读取失败 / 正在生成）。
+
+wiki 与 cards 各跑一份，`deriveDomainStatus` 的优先级：活动中的运行 > 部分完成 > 未生成 > 读取失败 > 有可用更新 > 已是最新。错误码文案在 `src/status.ts` 的 `COPY_TABLE`，未知码退回通用文案。
+
+"有可用更新"的顶部提示默认只列前 6 个变更文件（避免把面板顶长），点"展开全部 N 个变更文件"看全部。
+
+## 生产者分层
+
+1. **文件层为准**：只要 `.qoder/repowiki/` 是好的，插件就能读、能索引、能展示 —— Qoder IDE 自己写的产物与插件兜底生成的产物同等对待。
+2. **`qoder wiki` CLI 优先**：`qoder wiki generate|update --repo <path> --lang <lang> [--force] [--cards]`，stdout 按 NDJSON 解析成运行态（阶段、`done/total`、`percent`、`errorCode`）。当前 CLI 版本（1.2.9 实测）不带 `wiki` 子命令，所以这条通道常态不可用，`detectQoder` 只跑 `--version`，不拿 `wiki` 去试探。
+3. **`agent.launch` 兜底**：派发工作区 Agent（Qoder / Claude Code / Codex），提示词受 4096 字符预算约束，并显式声明"以下页面被人工编辑过，不得覆盖、不得删除"。
+4. 运行态互斥按 `path#branch#lang#domain`；worker 重启后按 `pid` 判活回收孤儿运行。
+
+## 交换包与团队同步
+
+- **导出交换包**：纯文件层打包，落 `$TMPDIR/repo-wiki-exchange/<repo>-<lang>.zip`（macOS 用 `ditto -ck`），不占官方 `.knowledge/exports`，**不会**代你跑 `qoder wiki sync --export`。
+- **导入交换包**：目录或 zip 均可；只覆盖同名文件、不删目标多余文件；拒绝仓库内部的 source（防自我覆盖成嵌套目录）；缺 `wiki` 元数据不放行，缺卡片索引则提示"部分完成"。
+- **团队上传 / 下载**：`qoder wiki sync --repo <path> <upload|download> --branch <branch> --language <lang>`，需要 git 分支；上传会改共享空间，必须点确认（或设置里开了"生成后自动上传"）。
+
+## 人工编辑保护
+
+页面哈希基线存在插件快照里；基线之后的正文差异即判定"已手动编辑"，进入重新生成提示词。插件自己的"编辑此页"保存也算人工编辑，保存前把原文留一份快照备份（正文上限 40 万字符，超出即拒绝写入）。
+
+## 本地作用计数
+
+概览页的"作用分布"统计页面/卡片被查看与被用作上下文的次数，走 `effects:<repo>` 分片、攒 5 秒合并落盘。**口径是本地统计，非服务端口径** —— Qoder 的服务端效果评估数据拿不到。
 
 ## 设置
 
 | key | 默认 | 说明 |
 | --- | --- | --- |
-| `agent` | `qoder` | 派发生成所用的 Agent |
-| `language` | `zh` | 展示与生成的语言目录 |
+| `agent` | `qoder` | 派发生成所用的 Agent（qoder / claude / codex） |
+| `language` | `zh` | 展示与生成的语言目录（zh / en） |
 | `template` | `architecture` | `wiki_plan.yaml` 中的模板类型 |
+| `wikiCliCommand` | `""` | `qoder wiki` CLI 路径；留空表示只用 Agent 兜底 |
+| `fallbackToAgent` | `true` | CLI 不可用时改为派发工作区 Agent |
+| `autoCheck` | `true` | 按间隔复查 HEAD 是否前移，只提示不自动生成 |
+| `checkIntervalMinutes` | `30` | 检查间隔，实际取值夹在 5–1440 分钟 |
+| `uploadAfterGenerate` | `true` | 生成成功后自动上传团队空间（需要 CLI） |
+
+命令面板提供 11 条 `repo-wiki.*` 命令；快捷键 `Ctrl+Alt+W` 刷新状态、`Ctrl+Alt+Shift+W` 生成；状态栏 `Wiki` 徽标显示当前分域状态。
+
+## 红线
+
+- 任何消耗 Credits 或代用户跑 CLI 的动作（全量生成、`sync --export/--import`、团队上传）都必须先由用户点确认，插件内部动作不得自行触发。
+- 不读、不写 Qoder 私有 SQLite；`storage:own` 里只放插件自己的索引与快照。
+- 索引只是缓存，删掉可以重扫；`.qoder/repowiki/` 才是事实来源。
+- 面板正文有渲染预算（超长截断并提示"打开原文"），Orca 面板没有剪贴板 API，复制引用走可见文本框。
+
+## 开发
+
+```bash
+cd orca-repo-wiki
+orca plugin types .            # 生成 .orca/types（不提交）
+orca plugin test               # 单元/集成测试（含 test/fixtures 下的官方样本）
+orca plugin check              # 六个场景的渲染门禁
+orca plugin validate .         # manifest 校验
+orca plugin dev watch .
+```

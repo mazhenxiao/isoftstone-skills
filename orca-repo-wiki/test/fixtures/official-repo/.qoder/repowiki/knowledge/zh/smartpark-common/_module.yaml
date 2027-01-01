@@ -1,0 +1,34 @@
+schema_version: 1
+module_path: common
+title: 公共模块
+scope:
+    - src/common
+source_files:
+    - src/common/log.ts
+depends_on:
+    - path: system
+      reason: 读取 Nacos 配置
+    - path: unknown-target
+version_of: []
+similar_to:
+    - path: common/redis
+      reason: 职责相近
+kk_module_id: 11111111-2222-3333-4444-555555555555
+kk_meta:
+    summary: 公共能力封装
+kk_cards:
+    overview:
+        id: card-overview
+        title: 公共模块概览
+        meta:
+            summary: 一句话说清职责
+    architecture_design:
+        id: card-arch
+        title: 公共模块结构
+    tech_stack:
+        id: card-tech
+        title: 技术选型
+        entity_key: vue3
+kk_repo_cards:
+    - overview
+    - tech_stack

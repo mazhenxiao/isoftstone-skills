@@ -1,5 +1,9 @@
 # Repo Wiki Orca 插件实施计划
 
+> **已被取代**：本计划只覆盖插件骨架（三态状态 + 单视角浏览）。1:1 复刻的完整实施见
+> `docs/superpowers/plans/2027-01-01-repo-wiki-orca-parity.md`，对应设计见
+> `docs/superpowers/specs/2027-01-01-repo-wiki-orca-parity-design.md`。此处保留作历史沿革，不再更新。
+
 对应设计：`docs/superpowers/specs/2026-12-31-repo-wiki-orca-plugin-design.md`
 
 ## 任务拆分
