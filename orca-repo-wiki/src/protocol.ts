@@ -3,7 +3,7 @@
 export {}
 
 import type { CliInfo } from './cli'
-import type { CardsDomain, CardRelation } from './repowiki-cards'
+import type { CardItem, CardModule, CardsDomain, CardRelation } from './repowiki-cards'
 import type { RepoSummary } from './scan'
 import type { Domain, DomainStatus, Operation, RunView } from './status'
 
@@ -121,6 +121,20 @@ export interface CardContent {
   relations: CardRelation[]
 }
 
+/** 知识卡片视角一次拉取的文件层快照：模块、卡片、仓库级卡片与关系 */
+export interface CardsViewResult {
+  language: string
+  status: DomainStatus
+  commit: string | null
+  modules: CardModule[]
+  cards: CardItem[]
+  repoCards: CardItem[]
+  relations: CardRelation[]
+  /** 读坏的模块目录，视角里以附注呈现而不是报错 */
+  scanErrors: string[]
+  nonStandard: boolean
+}
+
 /** 面板一次能吃的正文上限（宿主对单次 event/post 有体积限制，超了先截断并标注） */
 export const PAGE_LIMIT = 65536
 
@@ -161,6 +175,10 @@ declare module 'orca' {
     'wiki.openFile': {
       input: { file: string; repo?: string }
       output: { opened: boolean }
+    }
+    'wiki.cards': {
+      input: { path?: string; lang?: string } | undefined
+      output: CardsViewResult
     }
     'wiki.card': { input: { path: string; lang: string; cardId: string }; output: CardContent }
     'wiki.run': {

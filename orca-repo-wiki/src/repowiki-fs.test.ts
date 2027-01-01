@@ -3,6 +3,7 @@ import { assert, test } from 'orca/testing'
 import { buildWikiTree, contentRelPath } from './paths'
 import {
   isWikiProduced,
+  knowledgeFilePath,
   pageFilePath,
   parseRepowikiMeta,
   readRepowikiMeta,
@@ -178,4 +179,20 @@ test('pageFilePath keeps reads inside <lang>/content and rejects traversal', () 
   assert.equal(pageFilePath('/repo', 'zh', ''), null)
   assert.equal(pageFilePath('/repo', '../../evil', 'content/a.md'), null)
   assert.equal(pageFilePath('/repo', 'zh-CN', 'content/a.md'), join('/repo', '.qoder', 'repowiki', 'zh-CN', 'content/a.md'))
+})
+
+test('knowledgeFilePath keeps card reads inside knowledge/<lang>', () => {
+  const root = join('/repo', '.qoder', 'repowiki')
+  assert.equal(
+    knowledgeFilePath('/repo', 'zh', 'knowledge/zh/smartpark-common/概述.md'),
+    join(root, 'knowledge/zh/smartpark-common/概述.md')
+  )
+  assert.equal(knowledgeFilePath('/repo', 'zh', 'knowledge/zh/../_index.yaml'), null)
+  assert.equal(knowledgeFilePath('/repo', 'zh', 'knowledge/zh/../../zh/content/a.md'), null)
+  assert.equal(knowledgeFilePath('/repo', 'zh', '_index.yaml'), null)
+  assert.equal(knowledgeFilePath('/repo', 'zh', 'knowledge/zh/x.txt'), null)
+  // 跨语言目录不算本语言的卡片：宁可读不到，也不把 en 的正文当 zh 展示
+  assert.equal(knowledgeFilePath('/repo', 'zh', 'knowledge/en/x.md'), null)
+  assert.equal(knowledgeFilePath('/repo', 'en', 'knowledge/en/x.md'), join(root, 'knowledge/en/x.md'))
+  assert.equal(knowledgeFilePath('/repo', 'zh', ''), null)
 })

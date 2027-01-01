@@ -6,6 +6,7 @@ import { pageContentFits } from './protocol'
 import type { RecentChange } from './protocol'
 import type {
   CardContent,
+  CardsViewResult,
   HomeView,
   WikiGenerating,
   WikiPageContent,
@@ -36,7 +37,8 @@ import type { RunView } from './status'
 import type { WikiNode } from './paths'
 import { buildWikiTree } from './paths'
 import { detectTemplate, parseWikiPlan } from './wiki-plan'
-import { pageFilePath, readRepowikiMeta, repowikiRoot } from './repowiki-fs'
+import { CARD_CATEGORY_NAMES, categoryName, parseCategoryAnchor, readCardsDomain } from './repowiki-cards'
+import { knowledgeFilePath, pageFilePath, readRepowikiMeta, repowikiRoot } from './repowiki-fs'
 
 interface WorkspaceInfo {
   id: string
@@ -536,8 +538,129 @@ async function pinRepo(orca: OrcaWorkerApi, path: string, pinned: boolean): Prom
   return homeNow(orca)
 }
 
+/** 语言参数只接受 BCP-47 短码，其余一律回落设置值，避免拼进磁盘路径 */
+function safeLang(value: unknown, fallback: string): string {
+  const raw = String(value ?? '')
+  return /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,4})?$/.test(raw) ? raw : fallback
+}
+
+/** 卡片视角：状态沿用 scanRepo 的口径，正文数据一律现读文件层（缓存里的 relPath 不可信） */
+async function loadCards(orca: OrcaWorkerApi, repoPath?: string, lang?: string): Promise<CardsViewResult> {
+  const workspace = repoPath ? await workspaceForPath(orca, repoPath) : await resolveWorkspace(orca)
+  if (!workspace) throw pluginError('invalid_params', 'No focused workspace')
+  const settings = await readSettings(orca)
+  const language = safeLang(lang, settings.language)
+  const store = await runStore(orca)
+  const summary = await scanRepo(workspace.path, {
+    branch: workspace.branch ?? null,
+    git: gitRunner,
+    store,
+    lang: language
+  })
+  const domain = await readCardsDomain(workspace.path, language)
+  if (!domain) {
+    return {
+      language,
+      status: 'missing',
+      commit: null,
+      modules: [],
+      cards: [],
+      repoCards: [],
+      relations: [],
+      scanErrors: [],
+      nonStandard: summary.cards.nonStandard
+    }
+  }
+  return {
+    language,
+    status: summary.cards.status,
+    commit: domain.commit,
+    modules: domain.modules,
+    cards: domain.cards,
+    repoCards: domain.repoCards,
+    relations: domain.relations,
+    scanErrors: domain.scanErrors,
+    nonStandard: summary.cards.nonStandard
+  }
+}
+
+/** 类别锚点（`## 标题 <!-- category:slug -->`）是元数据，不进正文 */
+function stripCategoryAnchors(text: string): { body: string; anchors: string[] } {
+  const anchors: string[] = []
+  let hit = false
+  const body = text
+    .split('\n')
+    .map((line) => {
+      const slug = parseCategoryAnchor(line)
+      if (!slug) return line
+      hit = true
+      anchors.push(slug)
+      return line.replace(/\s*<!--\s*category:[^>]*-->\s*$/, '')
+    })
+    .join('\n')
+  return { body: hit ? body : text, anchors }
+}
+
+async function loadCard(orca: OrcaWorkerApi, repoPath: string, lang: string, cardId: string): Promise<CardContent> {
+  const workspace = repoPath ? await workspaceForPath(orca, repoPath) : await resolveWorkspace(orca)
+  if (!workspace) throw pluginError('invalid_params', 'No focused workspace')
+  const settings = await readSettings(orca)
+  const language = safeLang(lang, settings.language)
+  const domain = await readCardsDomain(workspace.path, language)
+  const card =
+    domain?.cards.find((item) => item.id === cardId) ??
+    domain?.repoCards.find((item) => item.id === cardId) ??
+    null
+  if (!domain || !card) throw pluginError('invalid_params', `Knowledge card not found: ${cardId}`)
+
+  const file = card.relPath ? knowledgeFilePath(workspace.path, language, card.relPath) : null
+  const raw = file === null ? null : await readText(file)
+  const stripped = stripCategoryAnchors(raw ?? '')
+  const fitted = pageContentFits(stripped.body)
+  const custom = stripped.anchors.filter((slug) => !(slug in CARD_CATEGORY_NAMES))
+  const label = [categoryName(card.cardType, language), ...custom]
+    .filter((item, index, all) => all.indexOf(item) === index)
+    .join(' · ')
+
+  const modulePath = card.modulePath
+  const known = new Set(domain.modules.map((item) => item.path))
+  const upstream: string[] = []
+  const downstream: string[] = []
+  const push = (list: string[], value: string) => {
+    if (value && value !== modulePath && !list.includes(value)) list.push(value)
+  }
+  if (modulePath) {
+    const parent = domain.modules.find((item) => item.path === modulePath)?.parentPath
+    if (parent) push(upstream, parent)
+    for (const relation of domain.relations) {
+      if (relation.kind !== 'depends_on' && relation.kind !== 'version_of') continue
+      if (relation.from === modulePath && known.has(relation.to)) push(upstream, relation.to)
+      if (relation.to === modulePath && known.has(relation.from)) push(downstream, relation.from)
+    }
+    for (const item of domain.modules) {
+      if (item.parentPath === modulePath) push(downstream, item.path)
+    }
+  }
+
+  return {
+    id: card.id,
+    title: card.title,
+    cardType: card.cardType,
+    categoryLabel: label,
+    body: fitted.body,
+    truncated: fitted.truncated,
+    modulePath,
+    parents: upstream,
+    children: downstream,
+    relations: modulePath
+      ? domain.relations.filter((relation) => relation.from === modulePath || relation.to === modulePath)
+      : []
+  }
+}
+
 function notWired(name: string): never {
-  throw pluginError('action_failed', `${name} 还没接线`)}
+  throw pluginError('action_failed', `${name} 还没接线`)
+}
 
 async function hasLiveRun(
   orca: OrcaWorkerApi,
@@ -1343,7 +1466,10 @@ export default function activate(orca: OrcaWorkerApi): void {
     const current = (await readText(file)) ?? ''
     return regeneratePage({ path: ctx.workspace.path, lang: ctx.language, node, current })
   })
-  orca.panels.handle('wiki.card', async () => notWired('wiki.card'))
+  orca.panels.handle('wiki.cards', async (input) => loadCards(orca, input?.path, input?.lang))
+  orca.panels.handle('wiki.card', async (input) =>
+    loadCard(orca, input.path, input.lang, input.cardId)
+  )
   orca.panels.handle('wiki.run', async () => notWired('wiki.run'))
   orca.panels.handle('wiki.cancel', async () => notWired('wiki.cancel'))
   orca.panels.handle('wiki.exchange', async () => notWired('wiki.exchange'))

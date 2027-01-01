@@ -30,6 +30,8 @@ import {
 } from './panel-views'
 import {
   STATUS_LABEL,
+  type CardContent,
+  type CardsViewResult,
   type DomainStatus,
   type HomeView as HomeData,
   type WikiPageContent,
@@ -50,6 +52,11 @@ const treeAtom = atom<WikiTreeResult | null>(null)
 const pageAtom = atom<WikiPageContent | null>(null)
 const sourceModeAtom = atom<boolean>(false)
 const quoteAtom = atom<string | null>(null)
+const cardsAtom = atom<CardsViewResult | null>(null)
+const cardAtom = atom<CardContent | null>(null)
+const cardTabsAtom = atom<string[]>([])
+const cardQueryAtom = atom<string>('')
+const cardScopeAtom = atom<string | null>(null)
 
 // 旧面板只有 WikiStatus；有了 domains 之后一律读文件层状态
 const LEGACY_DOMAIN: Record<WikiStatus, DomainStatus> = {
@@ -165,6 +172,67 @@ async function loadTree(): Promise<void> {
   }
 }
 
+async function selectCard(id: string): Promise<void> {
+  const state = read(stateAtom)
+  const repo = currentRepo(state) ?? state?.workspace?.path ?? ''
+  try {
+    const card = await plugin.request('wiki.card', {
+      path: repo,
+      lang: read(langAtom) ?? state?.language ?? '',
+      cardId: id
+    })
+    set(cardAtom, card)
+    if (!read(cardTabsAtom).includes(id)) set(cardTabsAtom, [...read(cardTabsAtom), id])
+  } catch (error) {
+    set(cardAtom, null)
+    set(errorMessageAtom, errorText(error))
+  }
+}
+
+/** 卡片视角：模块树/卡片列表/关系都来自文件层，过滤在本地做，不再请求 worker */
+async function loadCards(): Promise<void> {
+  const state = read(stateAtom)
+  const repo = currentRepo(state)
+  const lang = read(langAtom) ?? state?.language
+  try {
+    const cards = await plugin.request('wiki.cards', {
+      ...(repo ? { path: repo } : {}),
+      ...(lang ? { lang } : {})
+    })
+    set(cardsAtom, cards)
+    const alive = new Set([...cards.cards, ...cards.repoCards].map((item) => item.id))
+    const tabs = read(cardTabsAtom).filter((id) => alive.has(id))
+    if (cards.status === 'missing' || cards.cards.length === 0) {
+      set(cardTabsAtom, [])
+      set(cardAtom, null)
+      return
+    }
+    const wanted = tabs[tabs.length - 1] ?? cards.cards[0].id
+    set(cardTabsAtom, tabs.length > 0 ? tabs : [wanted])
+    await selectCard(wanted)
+  } catch (error) {
+    set(cardsAtom, null)
+    set(errorMessageAtom, errorText(error))
+  }
+}
+
+function closeCard(id: string): void {
+  const tabs = read(cardTabsAtom).filter((item) => item !== id)
+  set(cardTabsAtom, tabs)
+  if (read(cardAtom)?.id !== id) return
+  const next = tabs[tabs.length - 1]
+  if (next) void selectCard(next)
+  else set(cardAtom, null)
+}
+
+function filterCards(value: string): void {
+  set(cardQueryAtom, value)
+}
+
+function scopeCards(path: string | null): void {
+  set(cardScopeAtom, path)
+}
+
 async function openEditor(): Promise<void> {
   const state = read(stateAtom)
   const page = read(pageAtom)
@@ -246,7 +314,7 @@ async function load(): Promise<void> {
     ])
     set(homeAtom, home)
     applyState(state)
-    await Promise.all([loadOverview(state), loadTree()])
+    await Promise.all([loadOverview(state), loadTree(), loadCards()])
   } catch (error) {
     set(errorMessageAtom, errorText(error))
   }
@@ -430,7 +498,16 @@ export default function Panel() {
     onOpenEditor: () => void openEditor(),
     onOpenFile: (file) => void openFile(file),
     onCopyQuote: copyQuote,
-    onDispatch: () => void dispatchPage()
+    onDispatch: () => void dispatchPage(),
+    cards: read(cardsAtom),
+    card: read(cardAtom),
+    cardTabs: read(cardTabsAtom),
+    cardQuery: read(cardQueryAtom),
+    cardScope: read(cardScopeAtom),
+    onSelectCard: (id) => void selectCard(id),
+    onCloseCard: closeCard,
+    onCardQuery: filterCards,
+    onCardScope: scopeCards
   }
   const status = state ? domainStatus(state) : 'missing'
 
@@ -477,6 +554,7 @@ export default function Panel() {
         onChange={(value) => {
           set(tabAtom, value)
           if (value === 'pages' && read(treeAtom) === null) void loadTree()
+          if (value === 'cards' && read(cardsAtom) === null) void loadCards()
         }}
       >
         <Tab value="home" label="首页" icon="book">

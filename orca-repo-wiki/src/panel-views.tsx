@@ -8,6 +8,8 @@ import {
   CodeView,
   EmptyState,
   Grid,
+  IconButton,
+  Input,
   KeyValue,
   List,
   ListItem,
@@ -32,6 +34,9 @@ import {
   errorCopy,
   pageContentFits,
   stageLabel,
+  type CardContent,
+  type CardItem,
+  type CardsViewResult,
   type Domain,
   type DomainStatus,
   type HomeView as HomeData,
@@ -54,6 +59,12 @@ export interface PanelViewProps {
   page: WikiPageContent | null
   sourceMode: boolean
   quote: string | null
+  /** 知识卡片视角：文件层快照、当前卡片、已开卡片 tab、本地过滤条件 */
+  cards: CardsViewResult | null
+  card: CardContent | null
+  cardTabs: string[]
+  cardQuery: string
+  cardScope: string | null
   working: 'generate' | null
   onGenerate: (kind: 'full' | 'stale') => void
   onOpenPage: (path: string) => void
@@ -63,6 +74,10 @@ export interface PanelViewProps {
   onOpenFile: (file: string) => void
   onCopyQuote: () => void
   onDispatch: () => void
+  onSelectCard: (id: string) => void
+  onCloseCard: (id: string) => void
+  onCardQuery: (value: string) => void
+  onCardScope: (path: string | null) => void
 }
 
 const STATUS_TONE: Record<DomainStatus, Tone> = {
@@ -511,33 +526,281 @@ export function PagesView({
   )
 }
 
-export function CardsView({ state }: PanelViewProps) {
+const RELATION_GROUPS: { kind: string; label: string }[] = [
+  { kind: 'depends_on', label: '依赖' },
+  { kind: 'related_to', label: '相关' },
+  { kind: 'version_of', label: '版本' },
+  { kind: 'similar_to', label: '相似' }
+]
+
+function findCard(cards: CardsViewResult, id: string): CardItem | null {
+  return cards.cards.find((item) => item.id === id) ?? cards.repoCards.find((item) => item.id === id) ?? null
+}
+
+function moduleTitle(cards: CardsViewResult, path: string): string {
+  return cards.modules.find((item) => item.path === path)?.title ?? path
+}
+
+function firstCardOf(cards: CardsViewResult, path: string): CardItem | null {
+  return cards.cards.find((item) => item.modulePath === path) ?? null
+}
+
+function categoryOf(card: CardItem, lang: string): string {
+  return CARD_CATEGORY_NAMES[card.cardType] ?? card.cardType ?? card.id
+}
+
+function matches(card: CardItem, query: string): boolean {
+  if (!query) return true
+  const haystack = `${card.title} ${card.summary} ${card.cardType} ${categoryOf(card, '')}`.toLowerCase()
+  return haystack.includes(query)
+}
+
+function buildModuleTree(cards: CardsViewResult): TreeItem[] {
+  const known = new Set(cards.modules.map((item) => item.path))
+  const byParent = new Map<string | null, typeof cards.modules>()
+  for (const module of cards.modules) {
+    const parent = module.parentPath && known.has(module.parentPath) ? module.parentPath : null
+    const list = byParent.get(parent)
+    if (list) list.push(module)
+    else byParent.set(parent, [module])
+  }
+  const countOf = (path: string): number => cards.cards.filter((item) => item.modulePath === path).length
+  const walk = (parent: string | null): TreeItem[] =>
+    (byParent.get(parent) ?? []).map((module) => {
+      const children = walk(module.path)
+      return {
+        key: module.path,
+        label: module.title || module.path,
+        description: `${countOf(module.path)} 张${module.scope.length > 0 ? ` · ${module.scope[0]}` : ''}`,
+        icon: children.length > 0 ? 'folder' : 'package',
+        hasChildren: children.length > 0,
+        children: children.length > 0 ? children : undefined
+      }
+    })
+  return walk(null)
+}
+
+export function CardsView({ state, cards, card, cardTabs, cardQuery, cardScope, working, onGenerate, onSelectCard, onCloseCard, onCardQuery, onCardScope }: PanelViewProps) {
   if (!state) return <Spinner label="正在读取知识卡片" />
-  const summary = state.summary
-  if (!summary || summary.cardCount === 0) {
+  if (cards === null) return <Skeleton shape="block" lines={4} label="正在读取知识卡片" />
+  const total = cards.cards.length + cards.repoCards.length
+  const query = cardQuery.trim().toLowerCase()
+  if (cards.status === 'missing') {
     return (
-      <EmptyState
-        title="还没有知识卡片"
-        description="卡片写在 .qoder/repowiki/knowledge/ 下，由 Qoder 生成或手工维护。"
-        icon="package"
-      />
+      <Stack gap="sm">
+        <Row justify="between" align="center">
+          <Text weight="semibold" size="sm">
+            知识卡片（0）
+          </Text>
+          <Text muted size="xs" truncate>
+            {`.qoder/repowiki/knowledge/${cards.language}`}
+          </Text>
+        </Row>
+        <Input label="搜索知识卡片" type="search" value={cardQuery} placeholder="按标题或摘要过滤" disabled onChange={onCardQuery} />
+        <EmptyState
+          title="知识卡未生成"
+          description="卡片落在 .qoder/repowiki/knowledge/ 下，随 Repo Wiki 一起生成；生成后这里会按模块展示卡片与关系。"
+          icon="package"
+        >
+          <Button icon="play" disabled={when(working) || !state.workspace} onPress={() => onGenerate('full')}>
+            生成 Repo Wiki（含知识卡片）
+          </Button>
+        </EmptyState>
+      </Stack>
     )
   }
+  const scoped = cardScope ? cards.cards.filter((item) => item.modulePath === cardScope) : cards.cards
+  const visibleModule = scoped.filter((item) => matches(item, query))
+  const visibleRepo = cardScope ? [] : cards.repoCards.filter((item) => matches(item, query))
+  const visible = [...visibleModule, ...visibleRepo]
+  const filtering = query !== '' || cardScope !== null
+  const tree = buildModuleTree(cards)
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
-        <Text weight="semibold" size="sm">{`知识卡片（${summary.cardCount}）`}</Text>
-        <Text muted size="xs">{`${summary.cardModuleCount} 个模块`}</Text>
+        <Text weight="semibold" size="sm">{`知识卡片（${total}）`}</Text>
+        <Text muted size="xs" truncate>
+          {`.qoder/repowiki/knowledge/${cards.language}`}
+          {cards.commit ? ` · ${cards.commit.slice(0, 8)}` : ''}
+        </Text>
       </Row>
-      <Table
-        label="知识卡片按类别计数"
-        columns={CARD_COLUMNS}
-        rows={cardRows(summary)}
-        emptyText="还没有知识卡片"
-      />
-      <Text size="xs" muted>
-        卡片正文与关联关系在后续版本接入，先按类别看数量分布。
-      </Text>
+      <Row gap="sm" align="end" wrap>
+        <Input
+          label="搜索知识卡片"
+          type="search"
+          value={cardQuery}
+          placeholder="按标题、摘要或类别过滤"
+          onChange={onCardQuery}
+        />
+        {cardScope ? (
+          <Button variant="ghost" size="xs" icon="delete" onPress={() => onCardScope(null)}>
+            取消模块筛选
+          </Button>
+        ) : null}
+      </Row>
+      {filtering ? (
+        <Text size="xs" muted>
+          {`筛选出 ${visible.length}/${cards.cards.length} 张卡片`}
+        </Text>
+      ) : null}
+      {cards.scanErrors.length > 0 ? (
+        <Text size="xs" tone="warning" truncate>
+          {`${cards.scanErrors.length} 个模块目录读不到：${cards.scanErrors[0]}`}
+        </Text>
+      ) : null}
+      {cards.nonStandard ? (
+        <Text size="xs" muted>
+          知识卡索引不是官方写入器格式，按现有字段尽力展示。
+        </Text>
+      ) : null}
+
+      <Grid columns={2} gap="sm">
+        <Stack gap="xs">
+          <Tree
+            label="知识卡模块"
+            items={tree}
+            selected={cardScope ?? undefined}
+            defaultExpanded={cards.modules.filter((item) => item.parentPath !== null).map((item) => item.parentPath as string)}
+            onSelect={(item) => onCardScope(item.key === cardScope ? null : item.key)}
+            onAction={(item) => onCardScope(item.key === cardScope ? null : item.key)}
+            maxHeight="md"
+          />
+          {visible.length === 0 ? (
+            <Text size="sm" muted>
+              没有匹配的卡片。
+            </Text>
+          ) : (
+            <List label="知识卡片列表">
+              {visible.map((item) => (
+                <ListItem
+                  key={item.id}
+                  title={item.title || item.id}
+                  description={`${categoryOf(item, cards.language)}${item.summary ? ` · ${item.summary}` : ''}`}
+                  icon="package"
+                  current={item.id === card?.id}
+                  disabled={item.relPath === ''}
+                  onPress={() => onSelectCard(item.id)}
+                />
+              ))}
+            </List>
+          )}
+        </Stack>
+        <Stack gap="xs">
+          {cardTabs.length > 0 ? (
+            <Row gap="xs" align="center" wrap>
+              {cardTabs.map((id) => {
+                const item = findCard(cards, id)
+                const label = item?.title ?? id
+                return (
+                  <Row key={id} gap="xs" align="center">
+                    <Button
+                      variant={card?.id === id ? 'primary' : 'ghost'}
+                      size="xs"
+                      onPress={() => onSelectCard(id)}
+                    >
+                      {label}
+                    </Button>
+                    <IconButton icon="delete" label={`关闭 ${label}`} onPress={() => onCloseCard(id)} />
+                  </Row>
+                )
+              })}
+            </Row>
+          ) : null}
+          {card ? (
+            <Stack gap="xs">
+              <Row justify="between" align="center" wrap>
+                <Text weight="semibold" size="sm">
+                  {card.title || '未命名卡片'}
+                </Text>
+                <Badge tone="neutral">{card.categoryLabel}</Badge>
+              </Row>
+              <Row gap="xs" align="center" wrap>
+                {card.truncated ? <Badge tone="neutral">已截断</Badge> : null}
+                <Text muted size="xs" truncate>
+                  {card.modulePath ? `${moduleTitle(cards, card.modulePath)} · ${card.modulePath}` : '仓库级卡片'}
+                </Text>
+              </Row>
+              {card.body ? (
+                <Markdown content={card.body} />
+              ) : (
+                <Text size="sm" muted>
+                  卡片正文文件缺失或尚未导出，补写 knowledge 目录后刷新即可。
+                </Text>
+              )}
+              <Separator />
+              <Text weight="semibold" size="sm">
+                关系
+              </Text>
+              {card.relations.length === 0 ? (
+                <Text size="xs" muted>
+                  该卡片所在模块没有登记关系。
+                </Text>
+              ) : (
+                RELATION_GROUPS.map((group) => {
+                  const list = card.relations.filter((item) => item.kind === group.kind)
+                  if (list.length === 0) return null
+                  return (
+                    <Stack key={group.kind} gap="xs">
+                      <Text size="xs" weight="semibold">
+                        {`${group.label}（${list.length}）`}
+                      </Text>
+                      {list.map((item, index) => {
+                        const outgoing = item.from === card.modulePath
+                        const target = outgoing ? item.to : item.from
+                        return (
+                          <Row key={`${group.kind}:${item.from}:${item.to}:${index}`} gap="xs" align="center" wrap>
+                            <Text size="xs">{`${outgoing ? '→' : '←'} ${moduleTitle(cards, target)}`}</Text>
+                            {moduleTitle(cards, target) !== target ? (
+                              <Text size="xs" muted truncate>
+                                {target}
+                              </Text>
+                            ) : null}
+                            {item.reason ? (
+                              <Text size="xs" muted>
+                                {`· ${item.reason}`}
+                              </Text>
+                            ) : null}
+                          </Row>
+                        )
+                      })}
+                    </Stack>
+                  )
+                })
+              )}
+              {card.parents.length > 0 || card.children.length > 0 ? (
+                <Stack gap="xs">
+                  <Text weight="semibold" size="sm">
+                    上下游模块
+                  </Text>
+                  <List label="卡片所在模块的上下游">
+                    {[...card.parents.map((path) => ({ path, note: '上游' })), ...card.children.map((path) => ({ path, note: '下游' }))].map(
+                      (entry) => {
+                        const hit = firstCardOf(cards, entry.path)
+                        return (
+                          <ListItem
+                            key={`${entry.note}:${entry.path}`}
+                            title={`${entry.note} · ${moduleTitle(cards, entry.path)}`}
+                            description={hit ? `打开${entry.note}首张卡片` : '该模块没有可读卡片'}
+                            icon={entry.note === '上游' ? 'branch' : 'package'}
+                            disabled={hit === null}
+                            onPress={() => {
+                              if (hit) onSelectCard(hit.id)
+                            }}
+                          />
+                        )
+                      }
+                    )}
+                  </List>
+                </Stack>
+              ) : null}
+            </Stack>
+          ) : (
+            <Text size="sm" muted>
+              选择左侧卡片查看详情，可同时打开多张并逐个关闭。
+            </Text>
+          )}
+        </Stack>
+      </Grid>
     </Stack>
   )
 }

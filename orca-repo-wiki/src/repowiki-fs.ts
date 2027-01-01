@@ -279,6 +279,22 @@ export function pageFilePath(repoPath: string, lang: string, relPath: string): s
   return target
 }
 
+/**
+ * 把卡片 relPath（形如 `knowledge/<lang>/<dir>/<name>.md`）解析成磁盘绝对路径。
+ * dir_name 来自仓库自带的 _index.yaml，同样不可信：先 resolve 再断言落在 `knowledge/<lang>/` 下。
+ */
+export function knowledgeFilePath(repoPath: string, lang: string, relPath: string): string | null {
+  const clean = String(relPath ?? '').replace(/\\/g, '/')
+  if (!clean || clean.startsWith('/') || clean.includes('\u0000')) return null
+  if (!LANG_PATTERN.test(String(lang ?? ''))) return null
+  const root = repowikiRoot(repoPath)
+  const localeDir = join(root, 'knowledge', lang)
+  const target = resolve(root, clean)
+  if (!/\.md$/i.test(target)) return null
+  if (!target.startsWith(`${localeDir}/`)) return null
+  return target
+}
+
 export function metadataPath(repoPath: string, lang: string): string {
   return join(languageDir(repoPath, lang), 'meta', 'repowiki-metadata.json')
 }

@@ -1,5 +1,7 @@
 import { assert, mockHost, mount, test } from 'orca/testing'
 import type {
+  CardContent,
+  CardsViewResult,
   CliInfo,
   HomeView,
   RepoSummary,
@@ -169,11 +171,59 @@ function pageFixture(overrides: Partial<WikiPageContent> = {}): WikiPageContent 
   }
 }
 
+const CARD_RELATIONS = [
+  { from: 'common', to: 'system', kind: 'depends_on', reason: '复用配置读取' },
+  { from: 'common', to: 'unknown-target', kind: 'depends_on' },
+  { from: 'common', to: 'gateway', kind: 'related_to' },
+  { from: 'common', to: 'common/redis', kind: 'similar_to', reason: '职责相近' },
+  { from: 'common', to: 'system', kind: 'version_of', reason: '同一能力的历史版本' }
+]
+
+const CARD_CONTENT: CardContent = {
+  id: 'card-overview',
+  title: '公共模块概览',
+  cardType: 'overview',
+  categoryLabel: '概述 · my_aspect',
+  body: '# 公共模块\n\n## 说明\n\n公共能力封装一览。\n',
+  truncated: false,
+  modulePath: 'common',
+  parents: ['system'],
+  children: ['common/redis'],
+  relations: CARD_RELATIONS
+}
+
+const CARDS: CardsViewResult = {
+  language: 'zh',
+  status: 'ready',
+  commit: 'abc123',
+  nonStandard: false,
+  scanErrors: ['knowledge/zh/gone-module/_module.yaml'],
+  modules: [
+    { path: 'common', dirName: 'smartpark-common', title: '公共模块', scope: ['src/common'], parentPath: null, ordinal: 0 },
+    { path: 'common/redis', dirName: 'Redis 封装', title: 'Redis 封装', scope: ['src/common/redis.ts'], parentPath: 'common', ordinal: 0 },
+    { path: 'system', dirName: '_unnamed', title: '系统配置', scope: [], parentPath: null, ordinal: 1 }
+  ],
+  cards: [
+    { id: 'card-overview', modulePath: 'common', cardType: 'overview', title: '公共模块概览', relPath: 'knowledge/zh/smartpark-common/概述.md', summary: '一句话说清职责' },
+    { id: 'card-arch', modulePath: 'common', cardType: 'architecture_design', title: '公共模块结构', relPath: 'knowledge/zh/smartpark-common/架构设计.md', summary: '' },
+    { id: 'card-tech', modulePath: 'common', cardType: 'tech_stack', title: '技术选型', relPath: 'knowledge/zh/smartpark-common/技术栈.md', summary: '', entityKey: 'vue3' },
+    { id: 'redis-overview', modulePath: 'common/redis', cardType: 'overview', title: 'Redis 封装概览', relPath: 'knowledge/zh/Redis 封装/概述.md', summary: '' },
+    { id: 'sys-conventions', modulePath: 'system', cardType: 'coding_conventions', title: '配置约定', relPath: '', summary: '' }
+  ],
+  repoCards: [
+    { id: 'repo/overview', modulePath: null, cardType: 'overview', title: '仓库概述', relPath: 'knowledge/zh/概述.md', summary: '' },
+    { id: 'repo/tech_stack', modulePath: null, cardType: 'tech_stack', title: '仓库技术栈', relPath: 'knowledge/zh/技术栈.md', summary: '' }
+  ],
+  relations: CARD_RELATIONS
+}
+
 function hostFor(
   state: WikiState,
   home: HomeView = makeHome([state.summary ?? makeSummary()]),
   tree: WikiTreeResult = makeTree(),
-  page: WikiPageContent = pageFixture()
+  page: WikiPageContent = pageFixture(),
+  cards: CardsViewResult = CARDS,
+  card: CardContent = CARD_CONTENT
 ) {
   return mockHost({
     requests: {
@@ -181,6 +231,8 @@ function hostFor(
       'wiki.home': home,
       'wiki.tree': tree,
       'wiki.page': page,
+      'wiki.cards': cards,
+      'wiki.card': card,
       'wiki.openFile': { opened: true },
       'wiki.regeneratePage': { dispatched: true, reason: null },
       'wiki.generate': {
@@ -206,6 +258,20 @@ async function openPages(host: ReturnType<typeof mockHost>) {
   const view = await mount(panel, { host })
   await view.select({ type: 'Tabs' }, 'pages')
   return view
+}
+
+async function openCards(host: ReturnType<typeof mockHost>) {
+  const view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'cards')
+  return view
+}
+
+/** 详情区自绘 tab 条：每个已开卡片一个"关闭 xxx"按钮 */
+function closers(view: { findAll(query: unknown): { props: { label?: string } }[] }): string[] {
+  return view
+    .findAll({ type: 'IconButton' })
+    .map((item) => String(item.props.label ?? ''))
+    .filter((label) => label.startsWith('关闭 '))
 }
 
 /** 测试面没有 TreeItem 查询：目录结构从 Tree 的 props.items 读 */
@@ -489,15 +555,85 @@ test('reacts to worker events pushed by the worker', async () => {
   await view.unmount()
 })
 
-test('the cards tab falls back to an empty state without cards', async () => {
+test('the cards tab shows the module tree, the card list and the selected card body', async () => {
+  const host = hostFor(makeState())
+  const view = await openCards(host)
+
+  assert.equal(requestsOf(host, 'wiki.cards').length, 1)
+  assert.deepEqual(requestsOf(host, 'wiki.cards')[0]?.input, { path: '/tmp/sample', lang: 'zh' })
+  assert.ok(view.find({ text: /知识卡片（7）/ }))
+  assert.equal(view.findAll({ type: 'Tree' }).length, 1, '知识卡片视角只画模块树')
+  assert.ok(view.find({ text: /公共模块概览/ }))
+  assert.ok(view.find({ text: /技术选型/ }))
+  assert.ok(view.find({ text: /公共能力封装一览/ }), '默认打开首张卡片正文')
+  assert.ok(view.find({ text: /概述 · my_aspect/ }), '自定义锚点在类别标签呈现')
+  const first = requestsOf(host, 'wiki.card')[0]
+  assert.deepEqual(first?.input, { path: '/tmp/sample', lang: 'zh', cardId: 'card-overview' })
+
+  await view.unmount()
+})
+
+test('the cards view groups relations by kind and notes unreadable module dirs', async () => {
+  const view = await openCards(hostFor(makeState()))
+
+  assert.ok(view.find({ text: /依赖（2）/ }))
+  assert.ok(view.find({ text: /相关（1）/ }))
+  assert.ok(view.find({ text: /版本（1）/ }))
+  assert.ok(view.find({ text: /相似（1）/ }))
+  assert.ok(view.find({ text: /复用配置读取/ }), 'reason 以附注呈现')
+  assert.ok(view.find({ text: /system/ }))
+  assert.ok(view.find({ text: /1 个模块目录读不到/ }))
+
+  await view.unmount()
+})
+
+test('the cards view filters cards locally and keeps opened tabs', async () => {
+  const host = hostFor(makeState())
+  const view = await openCards(host)
+
+  assert.deepEqual(closers(view), ['关闭 公共模块概览'])
+  await view.press({ label: '公共模块结构' })
+  assert.ok(
+    requestsOf(host, 'wiki.card').some((call) => (call.input as { cardId?: string }).cardId === 'card-arch')
+  )
+  assert.deepEqual(closers(view), ['关闭 公共模块概览', '关闭 公共模块结构'])
+
+  await view.press({ label: '关闭 公共模块结构' })
+  assert.deepEqual(closers(view), ['关闭 公共模块概览'])
+  assert.ok(view.find({ text: /公共能力封装一览/ }))
+
+  await view.type({ type: 'Input' }, 'Redis', { replace: true })
+  assert.ok(view.find({ text: /Redis 封装概览/ }))
+  assert.equal(view.find({ text: /公共模块结构/ }), null, '过滤后未命中的卡片不再列出')
+  assert.ok(view.find({ text: /筛选出 1\/5 张卡片/ }))
+
+  await view.unmount()
+})
+
+test('the cards view shows a not-generated state instead of an error', async () => {
   const state = makeState({
-    summary: makeSummary({ cardTypes: {}, cardCount: 0, cardModuleCount: 0 }),
+    summary: makeSummary({ cards: { status: 'missing', baselineCommit: null, pageCount: 0, changedFiles: [], run: null, nonStandard: false }, cardTypes: {}, cardCount: 0, cardModuleCount: 0 }),
     domains: { wiki: 'ready', cards: 'missing' }
   })
-  const view = await mount(panel, { host: hostFor(state) })
-  await view.select({ type: 'Tabs' }, 'cards')
+  const host = hostFor(state, makeHome([state.summary ?? makeSummary()]), makeTree(), pageFixture(), {
+    ...CARDS,
+    status: 'missing',
+    modules: [],
+    cards: [],
+    repoCards: [],
+    relations: [],
+    scanErrors: [],
+    commit: null
+  })
+  const view = await openCards(host)
 
-  assert.ok(view.find({ text: /还没有知识卡片/ }))
+  assert.ok(view.find({ text: /知识卡未生成/ }))
+  assert.equal(view.find({ type: 'Tree' }), null)
+  assert.equal(view.find({ type: 'Input' })?.props.disabled, true, '未生成时搜索框禁用')
+  assert.equal(view.errors.length, 0)
+
+  await view.press({ text: '生成 Repo Wiki（含知识卡片）' })
+  assert.deepEqual(requestsOf(host, 'wiki.generate')[0]?.input, { kind: 'full' })
 
   await view.unmount()
 })

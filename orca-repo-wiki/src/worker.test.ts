@@ -700,3 +700,80 @@ test('the page tree, empty directory nodes and guarded source opens', async () =
   await workerHandle.deactivate()
   await rm(sandbox, { recursive: true, force: true })
 })
+
+test('the knowledge-card view reads modules, card bodies and relations from the file layer', async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), 'repo-wiki-cards-'))
+  const fixture = join(sandbox, 'official-repo')
+  const bare = join(sandbox, 'bare-repo')
+  await cp(new URL('../test/fixtures/official-repo', import.meta.url).pathname, fixture, { recursive: true })
+  await mkdir(join(bare, 'src'), { recursive: true })
+  await writeFile(join(bare, 'README.md'), '# bare\n', 'utf8')
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: WORKSPACE_ID,
+        branch: 'main',
+        displayName: 'official-repo',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: WORKSPACE_ID, kind: 'worktree', name: 'official-repo', path: fixture, branch: 'main', hostId: 'local' },
+          { id: 'ws-3', kind: 'folder', name: 'bare-repo', path: bare, branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      }
+    }
+  })
+  const workerHandle = await mountWorker(worker, { host })
+
+  const cards = await workerHandle.request('wiki.cards', { path: fixture })
+  assert.equal(cards.language, 'zh')
+  assert.equal(cards.status, 'ready')
+  assert.equal(cards.commit, '9c1f5a7e3b8d42c6f0a1b2c3d4e5f60718293a4b')
+  assert.deepEqual(
+    cards.modules.map((module) => module.path).sort(),
+    ['common', 'common/redis', 'missing', 'system']
+  )
+  assert.equal(cards.modules.find((module) => module.path === 'common').dirName, 'smartpark-common')
+  assert.equal(cards.modules.find((module) => module.path === 'common/redis').parentPath, 'common')
+  assert.equal(cards.cards.length, 5)
+  assert.ok(cards.cards.some((card) => card.id === 'card-overview' && card.title === '公共模块概览'))
+  assert.deepEqual(
+    cards.repoCards.map((card) => card.cardType),
+    ['overview', 'tech_stack']
+  )
+  // gone-module 没有 _module.yaml：坏项记在 scanErrors，不掀掉整个视角
+  assert.equal(cards.scanErrors.length, 1)
+  assert.match(cards.scanErrors[0], /gone-module/)
+  assert.ok(cards.relations.some((rel) => rel.kind === 'version_of' && rel.reason === '同一能力的历史版本'))
+
+  const card = await workerHandle.request('wiki.card', { path: fixture, lang: 'zh', cardId: 'card-overview' })
+  assert.equal(card.id, 'card-overview')
+  assert.equal(card.title, '公共模块概览')
+  assert.equal(card.cardType, 'overview')
+  assert.equal(card.modulePath, 'common')
+  assert.match(card.body, /公共模块/)
+  assert.equal(card.body.includes('<!-- category:'), false, '类别锚点不进正文')
+  assert.match(card.categoryLabel, /my_aspect/, '自定义锚点在 categoryLabel 呈现')
+  // parents 只收能导航到的模块：unknown-target 这类悬空目标留在 relations 里
+  assert.deepEqual(card.parents, ['system'])
+  assert.deepEqual(card.children, ['common/redis'])
+  assert.deepEqual(
+    [...new Set(card.relations.map((rel) => rel.kind))].sort(),
+    ['depends_on', 'related_to', 'similar_to', 'version_of']
+  )
+
+  await assert.rejects(
+    workerHandle.request('wiki.card', { path: fixture, lang: 'zh', cardId: 'ghost-card' }),
+    (error: unknown) => (error as { code?: string }).code === 'invalid_params'
+  )
+
+  const missing = await workerHandle.request('wiki.cards', { path: bare })
+  assert.equal(missing.status, 'missing')
+  assert.equal(missing.modules.length, 0)
+  assert.equal(missing.cards.length, 0)
+
+  await workerHandle.deactivate()
+  await rm(sandbox, { recursive: true, force: true })
+})
