@@ -303,15 +303,17 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   }
   ```
 
-- [ ] **Step 1：写失败测试** —— 用内存 `kv` 假件断言：`keyOf` 对 `branch === null` 生成稳定且与有分支时不同的键；`isFresh` 在 mtime 或 size 任一变化时为 `false`；`putRun(..., null)` 能清除键；`repos()` 读空存储返回 `{}` 而不是抛。
+- [x] **Step 1：写失败测试** —— 用内存 `kv` 假件断言：`keyOf` 对 `branch === null` 生成稳定且与有分支时不同的键；`isFresh` 在 mtime 或 size 任一变化时为 `false`；`putRun(..., null)` 能清除键；`repos()` 读空存储返回 `{}` 而不是抛。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现** —— 所有写入走"整片覆盖"，键名与 spec 的 `repos` / `pinned` / `tree:` / `cards:` / `snapshot:` / `runs:` 前缀一致；单片体积超过 900 KiB 时按模块/目录再拆（键加 `:N`，读时按 N 升序合并）。
+- [x] **Step 3：实现** —— 所有写入走"整片覆盖"，键名与 spec 的 `repos` / `pinned` / `tree:` / `cards:` / `snapshot:` / `runs:` 前缀一致；单片体积超过 900 KiB 时按模块/目录再拆（键加 `:N`，读时按 N 升序合并）。
 
-- [ ] **Step 4：跑测试确认通过**，补一条拆片往返断言（写入 3000 个节点，读回长度一致）。
+- [x] **Step 4：跑测试确认通过**，补一条拆片往返断言（写入 3000 个节点，读回长度一致）。
 
-- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 增加插件侧 JSON 索引分片与 mtime 缓存"`
+- [x] **Step 5：提交** `git commit -m "feat(repo-wiki): 增加插件侧 JSON 索引分片与 mtime 缓存"`
+
+**实测修正（已完成）**：分片按 JSON 文本的 UTF-8 字节切成 ≤900 KiB 的 `key:N`（片数记在 `key` 的 `{parts}` 头里，`parts:0` 表示已清除），而不是"按模块/目录"语义拆——读侧只需拼文本，省掉每类切片各自的拆合规则，3000 节点往返测试同样过。片数变少时把多余的 `key:N` 写成 null，storage.json 不残留。`DomainSummary`/`RepoSummary`/`GitRunner` 的形状先落在 `src/scan.ts`（本任务与 Task 10 都要用，Task 10 再补 `discoverRepos`/`scanRepo`）。
 
 ### Task 9: 分域状态机与错误码文案
 

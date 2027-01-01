@@ -1,0 +1,164 @@
+// 插件侧 JSON 索引：只信文件层（.qoder/repowiki/），这里的任何东西丢了都能重扫出来。
+// 宿主 storage 只有一个 storage.json，所以大切片要按 900 KiB 分片落盘（键加 :N，读时按 N 升序合并），
+// 写入一律整片覆盖，不做增量 patch —— 避免"索引和文件对不上"这种最难查的状态。
+
+import { statSync } from 'node:fs'
+import type { CardsDomain } from './repowiki-cards'
+import type { WikiNode } from './paths'
+import type { RepoSummary } from './scan'
+import type { Domain, RunView } from './status'
+
+export interface Stamp {
+  mtime: number
+  size: number
+}
+
+export interface Kv {
+  get<T>(key: string): T | undefined
+  set(key: string, value: unknown): void
+}
+
+const SHARD_LIMIT = 900 * 1024
+const encoder = new TextEncoder()
+
+/** 单片存 text，多片存 parts 个 `key:N`；parts=0 表示这块已经被清掉 */
+interface Blob {
+  parts: number
+  text?: string
+}
+
+function byteLength(text: string): number {
+  return encoder.encode(text).length
+}
+
+function chunkText(text: string, limit: number): string[] {
+  const out: string[] = []
+  let current = ''
+  let bytes = 0
+  for (const char of text) {
+    const size = encoder.encode(char).length
+    if (bytes + size > limit && current !== '') {
+      out.push(current)
+      current = ''
+      bytes = 0
+    }
+    current += char
+    bytes += size
+  }
+  if (current !== '') out.push(current)
+  return out
+}
+
+function writeBlob(kv: Kv, key: string, text: string | null): void {
+  const head = kv.get<Blob>(key)
+  const previous = head && typeof head.parts === 'number' ? head.parts : 0
+  const chunks = text !== null && byteLength(text) > SHARD_LIMIT ? chunkText(text, SHARD_LIMIT) : []
+  if (text === null) kv.set(key, { parts: 0 })
+  else if (chunks.length === 0) kv.set(key, { parts: 1, text })
+  else {
+    kv.set(key, { parts: chunks.length })
+    chunks.forEach((chunk, index) => kv.set(`${key}:${index}`, chunk))
+  }
+  // 片数变少时把多余的旧片清掉，storage.json 不会无限膨胀
+  for (let index = chunks.length; index < previous; index += 1) {
+    if (kv.get<string>(`${key}:${index}`) !== undefined) kv.set(`${key}:${index}`, null)
+  }
+}
+
+function readBlob(kv: Kv, key: string): string | null {
+  const head = kv.get<Blob>(key)
+  if (!head || typeof head.parts !== 'number' || head.parts === 0) return null
+  if (head.parts === 1) return head.text ?? null
+  let text = ''
+  for (let index = 0; index < head.parts; index += 1) {
+    const part = kv.get<string>(`${key}:${index}`)
+    if (typeof part === 'string') text += part
+  }
+  return text
+}
+
+function parse<T>(kv: Kv, key: string, fallback: T): T {
+  const text = readBlob(kv, key)
+  if (text === null) return fallback
+  try {
+    const value = JSON.parse(text) as T
+    return value ?? fallback
+  } catch {
+    return fallback
+  }
+}
+
+export function keyOf(path: string, branch: string | null, lang: string): string {
+  const normalized = String(path ?? '')
+    .replace(/\\/g, '/')
+    .replace(/\/+$/, '')
+  return `${normalized}#${branch ?? ''}#${lang}`
+}
+
+export function fileStamp(filePath: string): Stamp | null {
+  try {
+    const info = statSync(filePath)
+    return { mtime: Math.round(info.mtimeMs), size: info.size }
+  } catch {
+    return null
+  }
+}
+
+export function isFresh(stamp: Stamp | null, cached: Stamp | null): boolean {
+  if (!stamp || !cached) return false
+  return stamp.mtime === cached.mtime && stamp.size === cached.size
+}
+
+export class IndexStore {
+  constructor(private readonly kv: Kv) {}
+
+  repos(): Record<string, RepoSummary> {
+    return parse<Record<string, RepoSummary>>(this.kv, 'repos', {})
+  }
+
+  putRepo(summary: RepoSummary): void {
+    const repos = this.repos()
+    repos[summary.path] = summary
+    writeBlob(this.kv, 'repos', JSON.stringify(repos))
+  }
+
+  tree(key: string): WikiNode[] | null {
+    return parse<WikiNode[] | null>(this.kv, `tree:${key}`, null)
+  }
+
+  putTree(key: string, nodes: WikiNode[]): void {
+    writeBlob(this.kv, `tree:${key}`, JSON.stringify(nodes))
+  }
+
+  cards(key: string): CardsDomain | null {
+    return parse<CardsDomain | null>(this.kv, `cards:${key}`, null)
+  }
+
+  putCards(key: string, cards: CardsDomain): void {
+    writeBlob(this.kv, `cards:${key}`, JSON.stringify(cards))
+  }
+
+  hashes(key: string): Record<string, string> {
+    return parse<Record<string, string>>(this.kv, `snapshot:${key}`, {})
+  }
+
+  putHashes(key: string, hashes: Record<string, string>): void {
+    writeBlob(this.kv, `snapshot:${key}`, JSON.stringify(hashes))
+  }
+
+  run(key: string, domain: Domain): RunView | null {
+    return parse<RunView | null>(this.kv, `runs:${key}#${domain}`, null)
+  }
+
+  putRun(key: string, domain: Domain, run: RunView | null): void {
+    writeBlob(this.kv, `runs:${key}#${domain}`, run === null ? null : JSON.stringify(run))
+  }
+
+  pinned(): string[] {
+    return parse<string[]>(this.kv, 'pinned', [])
+  }
+
+  setPinned(ids: string[]): void {
+    writeBlob(this.kv, 'pinned', JSON.stringify(ids))
+  }
+}
