@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { cp, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
-import { join, relative } from 'node:path'
+import { join, relative, resolve } from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { pageContentFits } from './protocol'
 import type { RecentChange } from './protocol'
@@ -10,7 +10,8 @@ import type {
   WikiGenerating,
   WikiPageContent,
   WikiPageMeta,
-  WikiState
+  WikiState,
+  WikiTreeResult
 } from './protocol'
 import { buildWikiTree as _buildWikiTree } from './paths'
 import { discoverRepos, scanRepo } from './scan'
@@ -35,7 +36,7 @@ import type { RunView } from './status'
 import type { WikiNode } from './paths'
 import { buildWikiTree } from './paths'
 import { detectTemplate, parseWikiPlan } from './wiki-plan'
-import { readRepowikiMeta, repowikiRoot } from './repowiki-fs'
+import { pageFilePath, readRepowikiMeta, repowikiRoot } from './repowiki-fs'
 
 interface WorkspaceInfo {
   id: string
@@ -1058,6 +1059,108 @@ async function startGenerationNow(
   return { terminalId: dispatched.terminalId, state: await refreshNow(orca, undefined, repoPath) }
 }
 
+interface TreeContext {
+  workspace: WorkspaceInfo
+  language: string
+  store: IndexStore
+  nodes: WikiNode[]
+  truncated: boolean
+  nonStandard: boolean
+  changed: Set<string>
+}
+
+/** 目录树以官方元数据为准；索引缓存只在本进程内复用（tree 键不落盘）。 */
+async function treeContext(
+  orca: OrcaWorkerApi,
+  repoPath?: string,
+  lang?: string
+): Promise<TreeContext> {
+  const workspace = repoPath ? await workspaceForPath(orca, repoPath) : await resolveWorkspace(orca)
+  if (!workspace) throw pluginError('invalid_params', 'No focused workspace')
+  const settings = await readSettings(orca)
+  const language = lang && /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,4})?$/.test(lang) ? lang : settings.language
+  const store = await runStore(orca)
+  // 目录树只认官方元数据：索引缓存里的 relPath 不是可信输入，建树成本低，不缓存
+  const meta = await readRepowikiMeta(workspace.path, language)
+  const built = meta ? buildWikiTree(meta.catalogs) : { nodes: [] as WikiNode[], truncated: false }
+  const summary = store.repos()[normalizePath(workspace.path)]
+  return {
+    workspace,
+    language,
+    store,
+    nodes: built.nodes,
+    truncated: built.truncated,
+    nonStandard: meta ? meta.nonStandard : summary?.wiki.nonStandard ?? true,
+    changed: new Set(summary?.wiki.changedFiles ?? [])
+  }
+}
+
+async function loadTree(orca: OrcaWorkerApi, repoPath?: string, lang?: string): Promise<WikiTreeResult> {
+  const ctx = await treeContext(orca, repoPath, lang)
+  return {
+    nodes: ctx.nodes.map((node) => ({
+      id: node.id,
+      parentId: node.parentId,
+      title: node.title,
+      relPath: node.relPath,
+      depth: node.depth,
+      dependentFiles: [...node.dependentFiles],
+      stale: node.dependentFiles.some((file) => ctx.changed.has(file)),
+      hasChildren: node.hasChildren
+    })),
+    total: ctx.nodes.length,
+    truncated: ctx.truncated,
+    nonStandard: ctx.nonStandard,
+    language: ctx.language
+  }
+}
+
+/** 目录节点或正文尚未生成的段落返回空页（emptyDir），而不是报错。 */
+async function readNodePage(
+  orca: OrcaWorkerApi,
+  nodeId: string,
+  repoPath?: string,
+  lang?: string
+): Promise<WikiPageContent> {
+  const ctx = await treeContext(orca, repoPath, lang)
+  const node = ctx.nodes.find((item) => item.id === nodeId)
+  if (!node) throw pluginError('invalid_params', `Wiki node not found: ${nodeId}`)
+  const file = node.relPath ? pageFilePath(ctx.workspace.path, ctx.language, node.relPath) : null
+  const body = file === null ? null : await readText(file)
+  if (node.relPath === null || file === null || body === null) {
+    return {
+      path: node.relPath ?? '',
+      title: node.title,
+      content: '',
+      edited: false,
+      truncated: false,
+      dependentFiles: [...node.dependentFiles],
+      stale: node.dependentFiles.some((item) => ctx.changed.has(item)),
+      nonStandard: ctx.nonStandard,
+      nodeId: node.id,
+      emptyDir: true
+    }
+  }
+  return readPage(orca, node.relPath, ctx.workspace.path, ctx.language, node.id)
+}
+
+/** 引用文件跳源码：路径必须落在仓库内，越界一律报错。 */
+async function openSourceFile(
+  orca: OrcaWorkerApi,
+  file: string,
+  repoPath?: string
+): Promise<{ opened: boolean }> {
+  const workspace = repoPath ? await workspaceForPath(orca, repoPath) : await resolveWorkspace(orca)
+  if (!workspace) throw pluginError('invalid_params', 'No focused workspace')
+  const root = resolve(workspace.path)
+  const target = resolve(root, String(file ?? '').replace(/\\/g, '/'))
+  if (target === root || !target.startsWith(`${root}/`)) {
+    throw pluginError('invalid_params', `Source file outside the repo: ${file}`)
+  }
+  await orca.host.call('editor.open', { workspaceId: workspace.id, path: relative(root, target) })
+  return { opened: true }
+}
+
 function safePagePath(pagePath: string): string | null {
   if (!pagePath || pagePath.includes('\\') || pagePath.startsWith('/')) return null
   if (pagePath.split('/').includes('..')) return null
@@ -1069,7 +1172,8 @@ async function readPage(
   orca: OrcaWorkerApi,
   pagePath: string,
   repoPath?: string,
-  lang?: string
+  lang?: string,
+  nodeId?: string | null
 ): Promise<WikiPageContent> {
   const relativePath = safePagePath(pagePath)
   if (!relativePath) throw pluginError('invalid_params', 'Invalid wiki page path')
@@ -1077,6 +1181,9 @@ async function readPage(
   if (!workspace) throw pluginError('invalid_params', 'No focused workspace')
   const settings = await readSettings(orca)
   const scan = await scanWiki(workspace.path, lang || settings.language)
+  // 二次校验：路径必须先 resolve 再断言落在 <lang>/content/ 内
+  const file = pageFilePath(workspace.path, scan.language, relativePath)
+  if (!file) throw pluginError('invalid_params', 'Invalid wiki page path')
   const page = scan.pages.find((item) => item.path === relativePath)
   if (!page) throw pluginError('action_failed', `Wiki page not found: ${relativePath}`)
   const snapshot = await loadSnapshot(orca, workspace.id)
@@ -1085,7 +1192,7 @@ async function readPage(
   const node = meta
     ? buildWikiTree(meta.catalogs).nodes.find((item) => item.relPath === relativePath)
     : null
-  const fitted = pageContentFits(page.content)
+  const fitted = pageContentFits((await readText(file)) ?? page.content)
   const changed = new Set(store.repos()[normalizePath(workspace.path)]?.wiki.changedFiles ?? [])
   const dependentFiles = node?.dependentFiles ?? []
   return {
@@ -1097,8 +1204,9 @@ async function readPage(
     dependentFiles,
     stale: dependentFiles.some((file) => changed.has(file)),
     nonStandard: meta ? meta.nonStandard : true,
-    nodeId: node?.id ?? null,
-    updatedAt: page.modifiedAt
+    nodeId: nodeId ?? node?.id ?? null,
+    updatedAt: page.modifiedAt,
+    emptyDir: false
   }
 }
 
@@ -1218,15 +1326,22 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('wiki.home', async () => homeNow(orca))
   orca.panels.handle('wiki.rescan', async () => homeNow(orca))
   orca.panels.handle('wiki.pin', async (input) => pinRepo(orca, input.path, input.pinned))
-  orca.panels.handle('wiki.page', async (input) => readPage(orca, input.path, input.repo, input.lang))
+  orca.panels.handle('wiki.page', async (input) =>
+    input.nodeId && !input.path
+      ? readNodePage(orca, input.nodeId, input.repo, input.lang)
+      : readPage(orca, String(input.path ?? ''), input.repo, input.lang, input.nodeId ?? null)
+  )
+  orca.panels.handle('wiki.tree', async (input) => loadTree(orca, input?.path, input?.lang))
+  orca.panels.handle('wiki.openFile', async (input) => openSourceFile(orca, input.file, input.repo))
   orca.panels.handle('wiki.generate', async (input) => startGeneration(orca, input?.kind, input?.path))
   orca.panels.handle('wiki.regeneratePage', async (input) => {
-    const store = await runStore(orca)
-    const lang = input.lang
-    const node = (store.tree(keyOf(input.path, null, lang)) ?? []).find((item) => item.id === input.nodeId)
+    const ctx = await treeContext(orca, input.path, input.lang)
+    const node = ctx.nodes.find((item) => item.id === input.nodeId)
     if (!node || !node.relPath) return { dispatched: false, reason: '找不到该页面' }
-    const current = await readText(join(repowikiRoot(input.path), lang, node.relPath)) ?? ''
-    return regeneratePage({ path: input.path, lang, node, current })
+    const file = pageFilePath(ctx.workspace.path, ctx.language, node.relPath)
+    if (!file) return { dispatched: false, reason: '页面路径不在 content/ 下' }
+    const current = (await readText(file)) ?? ''
+    return regeneratePage({ path: ctx.workspace.path, lang: ctx.language, node, current })
   })
   orca.panels.handle('wiki.card', async () => notWired('wiki.card'))
   orca.panels.handle('wiki.run', async () => notWired('wiki.run'))

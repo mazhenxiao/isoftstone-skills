@@ -592,3 +592,111 @@ test('home, pin and the single-repo state read the official file layer', async (
   await workerHandle.deactivate()
   await rm(sandbox, { recursive: true, force: true })
 })
+
+test('the page tree, empty directory nodes and guarded source opens', async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), 'repo-wiki-tree-'))
+  const fixture = join(sandbox, 'official-repo')
+  const dirOnly = join(sandbox, 'dir-only-repo')
+  await cp(new URL('../test/fixtures/official-repo', import.meta.url).pathname, fixture, { recursive: true })
+  await mkdir(join(dirOnly, '.qoder', 'repowiki', 'zh', 'meta'), { recursive: true })
+  await writeFile(
+    join(dirOnly, '.qoder', 'repowiki', 'zh', 'meta', 'repowiki-metadata.json'),
+    JSON.stringify({
+      wiki_repo: { id: 'r2', name: 'dir-only-repo', last_commit_id: 'abc' },
+      wiki_catalogs: [
+        { id: 'dir', name: '分组目录', description: '分组目录', dependent_files: 'README.md' },
+        { id: 'leaf', name: '附录', description: '附录', parent_id: 'dir', dependent_files: 'CHANGELOG.md' }
+      ]
+    }),
+    'utf8'
+  )
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: WORKSPACE_ID,
+        branch: 'main',
+        displayName: 'official-repo',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: WORKSPACE_ID, kind: 'worktree', name: 'official-repo', path: fixture, branch: 'main', hostId: 'local' },
+          { id: 'ws-2', kind: 'folder', name: 'dir-only-repo', path: dirOnly, branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      },
+      'editor.open': { opened: true },
+      'agent.launch': { terminalId: 'term-2' },
+      'terminal.sendText': { accepted: true }
+    }
+  })
+  const workerHandle = await mountWorker(worker, { host })
+
+  const tree = await workerHandle.request('wiki.tree', { path: fixture })
+  assert.deepEqual(
+    tree.nodes.map((node) => node.id),
+    ['c_overview', 'c_arch', 'c_common', 'c_redis']
+  )
+  assert.equal(tree.total, 4)
+  assert.equal(tree.language, 'zh')
+  assert.equal(tree.nonStandard, false)
+  assert.equal(tree.truncated, false)
+  const arch = tree.nodes.find((node) => node.id === 'c_arch')
+  assert.equal(arch.relPath, 'content/架构设计/架构设计.md')
+  assert.equal(arch.hasChildren, true)
+  const redis = tree.nodes.find((node) => node.id === 'c_redis')
+  assert.equal(redis.parentId, 'c_common')
+  assert.equal(redis.depth, 2)
+
+  const byNode = await workerHandle.request('wiki.page', { nodeId: 'c_common', repo: fixture })
+  assert.equal(byNode.path, 'content/架构设计/公共模块/公共模块.md')
+  assert.match(byNode.content, /公共能力封装一览/)
+  assert.equal(byNode.nodeId, 'c_common')
+  assert.deepEqual(byNode.dependentFiles, ['src/common/redis.ts', 'src/common/log.ts'])
+  assert.equal(byNode.emptyDir, false)
+
+  // 纯目录/正文未生成的节点：只给空正文 + emptyDir，不报错
+  const dirTree = await workerHandle.request('wiki.tree', { path: dirOnly })
+  const dirNode = dirTree.nodes.find((node) => node.id === 'dir')
+  assert.equal(dirNode.hasChildren, true)
+  assert.equal(dirNode.relPath, 'content/分组目录/分组目录.md')
+  const dirPage = await workerHandle.request('wiki.page', { nodeId: 'dir', repo: dirOnly })
+  assert.equal(dirPage.emptyDir, true)
+  assert.equal(dirPage.content, '')
+  assert.equal(dirPage.title, '分组目录')
+  assert.equal(dirPage.path, 'content/分组目录/分组目录.md')
+  const leafPage = await workerHandle.request('wiki.page', { nodeId: 'leaf', repo: dirOnly })
+  assert.equal(leafPage.emptyDir, true)
+  assert.deepEqual(leafPage.dependentFiles, ['CHANGELOG.md'])
+
+  await assert.rejects(
+    workerHandle.request('wiki.page', { nodeId: 'ghost', repo: fixture }),
+    (error: unknown) => (error as { code?: string }).code === 'invalid_params'
+  )
+  await assert.rejects(
+    workerHandle.request('wiki.page', { path: 'content/../../evil.md', repo: fixture }),
+    (error: unknown) => (error as { code?: string }).code === 'invalid_params'
+  )
+
+  await workerHandle.request('wiki.openFile', { file: 'src/common/redis.ts', repo: fixture })
+  const opens = host.callsOf('editor.open') as { workspaceId?: string; path?: string }[]
+  assert.equal(opens.length, 1)
+  assert.equal(opens[0].path, 'src/common/redis.ts')
+  assert.equal(opens[0].workspaceId, WORKSPACE_ID)
+  await assert.rejects(
+    workerHandle.request('wiki.openFile', { file: '../../etc/passwd', repo: fixture }),
+    (error: unknown) => (error as { code?: string }).code === 'invalid_params'
+  )
+
+  // 页面正文按 node.relPath 从磁盘读，越界缓存进不来；派发走既有 Agent 路径
+  const dispatched = await workerHandle.request('wiki.regeneratePage', {
+    path: fixture,
+    lang: 'zh',
+    nodeId: 'c_common'
+  })
+  assert.equal(typeof dispatched.dispatched, 'boolean')
+  assert.notEqual(dispatched.reason, '找不到该页面')
+
+  await workerHandle.deactivate()
+  await rm(sandbox, { recursive: true, force: true })
+})

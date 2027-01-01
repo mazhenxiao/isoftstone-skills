@@ -5,6 +5,7 @@ import {
   Button,
   Callout,
   Card,
+  CodeView,
   EmptyState,
   Grid,
   KeyValue,
@@ -19,9 +20,11 @@ import {
   Stack,
   Table,
   Text,
+  Tree,
   type TableColumn,
   type TableRow,
-  type Tone
+  type Tone,
+  type TreeItem
 } from 'orca'
 import {
   CARD_CATEGORY_NAMES,
@@ -36,7 +39,9 @@ import {
   type RepoSummary,
   type RunView,
   type WikiPageContent,
-  type WikiState
+  type WikiState,
+  type WikiTreeNode,
+  type WikiTreeResult
 } from './protocol'
 
 export interface PanelViewProps {
@@ -44,9 +49,20 @@ export interface PanelViewProps {
   home: HomeData | null
   /** 概览页的仓库摘要正文（首个 Wiki 页面），读不到时为 null，不影响其余区块 */
   overview: WikiPageContent | null
+  /** 页面视角的目录树、当前正文与展示模式 */
+  tree: WikiTreeResult | null
+  page: WikiPageContent | null
+  sourceMode: boolean
+  quote: string | null
   working: 'generate' | null
   onGenerate: (kind: 'full' | 'stale') => void
   onOpenPage: (path: string) => void
+  onSelectNode: (nodeId: string) => void
+  onToggleSource: () => void
+  onOpenEditor: () => void
+  onOpenFile: (file: string) => void
+  onCopyQuote: () => void
+  onDispatch: () => void
 }
 
 const STATUS_TONE: Record<DomainStatus, Tone> = {
@@ -302,13 +318,58 @@ export function OverviewView({ state, overview, working, onGenerate }: PanelView
   )
 }
 
-export function PagesView({ state, working, onGenerate, onOpenPage }: PanelViewProps) {
+function treeItems(nodes: readonly WikiTreeNode[], selected: string | null): TreeItem[] {
+  const known = new Set(nodes.map((node) => node.id))
+  const byParent = new Map<string | null, WikiTreeNode[]>()
+  for (const node of nodes) {
+    const parent = node.parentId && known.has(node.parentId) ? node.parentId : null
+    const list = byParent.get(parent)
+    if (list) list.push(node)
+    else byParent.set(parent, [node])
+  }
+  const walk = (parent: string | null): TreeItem[] =>
+    (byParent.get(parent) ?? []).map((node) => {
+      const children = walk(node.id)
+      const notes = [node.relPath === null ? '目录' : null, node.stale ? '待更新' : null].filter(
+        (note): note is string => note !== null
+      )
+      return {
+        key: node.id,
+        label: node.title || node.id,
+        description: notes.length > 0 ? notes.join(' · ') : undefined,
+        icon: node.id === selected ? 'file-text' : children.length > 0 ? 'folder' : 'file-text',
+        hasChildren: children.length > 0 || node.hasChildren,
+        children: children.length > 0 ? children : undefined
+      }
+    })
+  return walk(null)
+}
+
+function hasMermaid(content: string): boolean {
+  return /```\s*mermaid/i.test(content)
+}
+
+export function PagesView({
+  state,
+  tree,
+  page,
+  sourceMode,
+  quote,
+  working,
+  onGenerate,
+  onSelectNode,
+  onToggleSource,
+  onOpenEditor,
+  onOpenFile,
+  onCopyQuote,
+  onDispatch
+}: PanelViewProps) {
   if (!state) return <Spinner label="正在读取页面列表" />
   if (state.pages.length === 0) {
     return (
       <EmptyState
         title="还没有 Wiki 页面"
-        description="生成后这里会列出 .qoder/repowiki 下的全部页面。"
+        description="生成后这里会按 Qoder 目录树列出 .qoder/repowiki 下的全部页面。"
         icon="file-text"
       >
         <Button
@@ -321,33 +382,131 @@ export function PagesView({ state, working, onGenerate, onOpenPage }: PanelViewP
       </EmptyState>
     )
   }
+  const nodes = tree?.nodes ?? []
+  const selected = page?.nodeId ?? null
+  const fitted = page && !page.emptyDir ? pageContentFits(page.content) : null
+  const mermaid = fitted !== null && hasMermaid(fitted.body)
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
-        <Text weight="semibold" size="sm">{`Pages (${state.pages.length})`}</Text>
-        {state.status === 'ready' ? (
-          <Button
-            variant="ghost"
-            size="xs"
-            icon="refresh"
-            disabled={when(working)}
-            onPress={() => onGenerate('full')}
-          >
-            重新生成
-          </Button>
-        ) : null}
+        <Text weight="semibold" size="sm">{`目录（${tree?.total ?? state.pages.length}）`}</Text>
+        <Text muted size="xs" truncate>
+          {`.qoder/repowiki/${tree?.language ?? state.language}/content`}
+        </Text>
       </Row>
-      <List label="Wiki pages">
-        {state.pages.map((page) => (
-          <ListItem
-            key={page.path}
-            title={page.title}
-            description={page.edited ? `${page.path} · 已手动编辑` : page.path}
-            icon={page.edited ? 'edit' : 'file-text'}
-            onPress={() => onOpenPage(page.path)}
-          />
-        ))}
-      </List>
+      {tree === null ? (
+        <Skeleton shape="block" lines={4} label="正在读取目录树" />
+      ) : (
+        <Grid columns={2} gap="sm">
+          <Stack gap="xs">
+            <Tree
+              label="Repo Wiki 目录"
+              items={treeItems(nodes, selected)}
+              selected={selected ?? undefined}
+              defaultExpanded={nodes.filter((node) => node.hasChildren).map((node) => node.id)}
+              onSelect={(item) => onSelectNode(item.key)}
+              onAction={(item) => onSelectNode(item.key)}
+              maxHeight="lg"
+            />
+            {tree.truncated ? (
+              <Text size="xs" tone="warning">
+                目录过长，仅展示前 2000 项
+              </Text>
+            ) : null}
+            {tree.nonStandard ? (
+              <Text size="xs" muted>
+                元数据不是官方写入器格式，目录按页面文件推断。
+              </Text>
+            ) : null}
+          </Stack>
+          {page ? (
+            <Stack gap="xs">
+              <Row justify="between" align="center" wrap>
+                <Text weight="semibold" size="sm">
+                  {page.title || '未命名页面'}
+                </Text>
+                <Row gap="xs" align="center">
+                  <Button variant="ghost" size="xs" icon="code" onPress={onToggleSource}>
+                    {sourceMode ? '渲染' : '源码'}
+                  </Button>
+                  <Button variant="ghost" size="xs" icon="open-external" onPress={onOpenEditor}>
+                    在编辑器打开
+                  </Button>
+                  <Button variant="ghost" size="xs" icon="copy" onPress={onCopyQuote}>
+                    复制引用
+                  </Button>
+                  <Button variant="ghost" size="xs" icon="bot" onPress={onDispatch}>
+                    作为上下文派发
+                  </Button>
+                </Row>
+              </Row>
+              <Row gap="xs" align="center" wrap>
+                {page.edited ? <Badge tone="warning">已手动编辑</Badge> : null}
+                {page.stale ? <Badge tone="warning">引用文件有变更</Badge> : null}
+                {page.truncated ? <Badge tone="neutral">已截断</Badge> : null}
+                {page.path ? (
+                  <Text muted size="xs" truncate>
+                    {page.path}
+                  </Text>
+                ) : null}
+              </Row>
+              {quote ? (
+                <CodeView
+                  code={quote}
+                  language="markdown"
+                  label="引用文本（Orca 面板没有剪贴板 API，请手动复制）"
+                />
+              ) : null}
+              {page.emptyDir ? (
+                <Text size="sm" muted>
+                  该节点是目录，没有正文；展开子节点查看页面。
+                </Text>
+              ) : sourceMode || mermaid ? (
+                <Stack gap="xs">
+                  <CodeView code={fitted?.body ?? ''} language="markdown" label="页面源码" maxHeight="lg" />
+                  {mermaid ? (
+                    <Text size="xs" muted>
+                      含 mermaid 图表，按源码展示；图表需在编辑器预览。
+                    </Text>
+                  ) : null}
+                </Stack>
+              ) : (
+                <Markdown content={fitted?.body ?? ''} />
+              )}
+              {fitted?.truncated ? (
+                <Button variant="ghost" size="xs" icon="open-external" onPress={onOpenEditor}>
+                  内容已截断，点击在编辑器查看
+                </Button>
+              ) : null}
+              <Separator />
+              <Text weight="semibold" size="sm">
+                {`引用文件（${page.dependentFiles.length}）`}
+              </Text>
+              {page.dependentFiles.length > 0 ? (
+                <List label="页面引用的源码文件">
+                  {page.dependentFiles.map((file) => (
+                    <ListItem
+                      key={file}
+                      title={file}
+                      description="点击在编辑器打开源码"
+                      icon="code"
+                      onPress={() => onOpenFile(file)}
+                    />
+                  ))}
+                </List>
+              ) : (
+                <Text size="xs" muted>
+                  该页面没有登记引用文件。
+                </Text>
+              )}
+            </Stack>
+          ) : (
+            <Text size="sm" muted>
+              选择左侧目录节点查看正文。
+            </Text>
+          )}
+        </Grid>
+      )}
     </Stack>
   )
 }

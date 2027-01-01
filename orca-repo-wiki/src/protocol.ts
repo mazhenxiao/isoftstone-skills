@@ -71,6 +71,7 @@ export interface RecentChange {
 }
 
 export interface WikiPageContent {
+  /** 页面相对路径（相对 `<repo>/.qoder/repowiki/<lang>/`）；纯目录节点为空串 */
   path: string
   title: string
   content: string
@@ -82,6 +83,29 @@ export interface WikiPageContent {
   nonStandard: boolean
   nodeId?: string | null
   updatedAt?: number | null
+  /** 目录节点自身没有正文：正文区提示"该节点只有子页面" */
+  emptyDir?: boolean
+}
+
+/** 面板要的目录树节点：只留渲染必需字段，WikiNode 的序号等不外泄 */
+export interface WikiTreeNode {
+  id: string
+  parentId: string | null
+  title: string
+  relPath: string | null
+  depth: number
+  dependentFiles: string[]
+  stale: boolean
+  hasChildren: boolean
+}
+
+export interface WikiTreeResult {
+  nodes: WikiTreeNode[]
+  total: number
+  /** 命中 MAX_TREE_ITEMS，只回了前 2000 项 */
+  truncated: boolean
+  nonStandard: boolean
+  language: string
 }
 
 export interface CardContent {
@@ -126,9 +150,17 @@ declare module 'orca' {
     'wiki.rescan': { input: { path?: string } | undefined; output: HomeView }
     'wiki.pin': { input: { path: string; pinned: boolean }; output: HomeView }
     'wiki.page': {
-      /** path 是页面相对路径；repo 省略时用聚焦工作区 */
-      input: { path: string; repo?: string; lang?: string; nodeId?: string }
+      /** path 是页面相对路径；给 nodeId 时可省略 path，由元数据解析；repo 省略时用聚焦工作区 */
+      input: { path?: string; repo?: string; lang?: string; nodeId?: string }
       output: WikiPageContent
+    }
+    'wiki.tree': {
+      input: { path?: string; lang?: string } | undefined
+      output: WikiTreeResult
+    }
+    'wiki.openFile': {
+      input: { file: string; repo?: string }
+      output: { opened: boolean }
     }
     'wiki.card': { input: { path: string; lang: string; cardId: string }; output: CardContent }
     'wiki.run': {

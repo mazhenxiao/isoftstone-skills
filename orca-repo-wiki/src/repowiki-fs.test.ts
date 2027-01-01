@@ -1,6 +1,13 @@
+import { join } from 'node:path'
 import { assert, test } from 'orca/testing'
 import { buildWikiTree, contentRelPath } from './paths'
-import { isWikiProduced, parseRepowikiMeta, readRepowikiMeta, serializeRepowikiMeta } from './repowiki-fs'
+import {
+  isWikiProduced,
+  pageFilePath,
+  parseRepowikiMeta,
+  readRepowikiMeta,
+  serializeRepowikiMeta
+} from './repowiki-fs'
 import type { RepowikiMeta } from './repowiki-fs'
 
 const officialRepo = new URL('../test/fixtures/official-repo', import.meta.url).pathname
@@ -156,4 +163,19 @@ test('detects a generated wiki from metadata or content', async () => {
   assert.equal(await isWikiProduced(legacyRepo, 'zh'), true)
   assert.equal(await isWikiProduced(brokenRepo, 'zh'), true)
   assert.equal(await isWikiProduced(emptyRepo, 'zh'), false)
+})
+
+test('pageFilePath keeps reads inside <lang>/content and rejects traversal', () => {
+  const base = join('/repo', '.qoder', 'repowiki', 'zh')
+  assert.equal(pageFilePath('/repo', 'zh', 'content/架构设计/架构设计.md'), join(base, 'content/架构设计/架构设计.md'))
+  // 先 resolve 再断言前缀：带 .. 的路径必须落到 null，而不是去读 content 之外的文件
+  assert.equal(pageFilePath('/repo', 'zh', 'content/架构设计/../公共模块/公共模块.md'), join(base, 'content/公共模块/公共模块.md'))
+  assert.equal(pageFilePath('/repo', 'zh', 'content/../../evil.md'), null)
+  assert.equal(pageFilePath('/repo', 'zh', 'content/../meta/x.md'), null)
+  assert.equal(pageFilePath('/repo', 'zh', 'meta/repowiki-metadata.json'), null)
+  assert.equal(pageFilePath('/repo', 'zh', 'content/a.txt'), null)
+  assert.equal(pageFilePath('/repo', 'zh', 'content/\u0000.md'), null)
+  assert.equal(pageFilePath('/repo', 'zh', ''), null)
+  assert.equal(pageFilePath('/repo', '../../evil', 'content/a.md'), null)
+  assert.equal(pageFilePath('/repo', 'zh-CN', 'content/a.md'), join('/repo', '.qoder', 'repowiki', 'zh-CN', 'content/a.md'))
 })

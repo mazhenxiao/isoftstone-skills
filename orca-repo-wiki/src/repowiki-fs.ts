@@ -18,7 +18,7 @@
 // string|string[]，段落次序按文档出现顺序（与 Qoder 一致），order 字段仅作展示。
 
 import { readdir, readFile, stat } from 'node:fs/promises'
-import { join } from 'node:path'
+import { join, resolve } from 'node:path'
 import type { WikiCatalog } from './paths'
 
 export interface RepowikiMeta {
@@ -259,6 +259,24 @@ export function repowikiRoot(repoPath: string): string {
 
 export function languageDir(repoPath: string, lang: string): string {
   return join(repowikiRoot(repoPath), lang)
+}
+
+const LANG_PATTERN = /^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,4})?$/
+
+/**
+ * 把 wiki 段落 relPath 解析成磁盘绝对路径，越界时返回 null。
+ * relPath 来自仓库自带的元数据/索引缓存，不可信：先 resolve 再断言落在 `<lang>/content/` 下。
+ */
+export function pageFilePath(repoPath: string, lang: string, relPath: string): string | null {
+  const clean = String(relPath ?? '').replace(/\\/g, '/')
+  if (!clean || clean.startsWith('/') || clean.includes('\u0000')) return null
+  if (!LANG_PATTERN.test(String(lang ?? ''))) return null
+  const base = languageDir(repoPath, lang)
+  const contentDir = join(base, 'content')
+  const target = resolve(base, clean)
+  if (!/\.md$/i.test(target)) return null
+  if (target !== contentDir && !target.startsWith(`${contentDir}/`)) return null
+  return target
 }
 
 export function metadataPath(repoPath: string, lang: string): string {

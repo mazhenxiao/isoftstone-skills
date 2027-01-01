@@ -579,15 +579,24 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
 **Interfaces:**
 - Consumes: Task 3 `WikiNode`，Task 4 解析结果，Task 14 `wiki.page`。
 
-- [ ] **Step 1：写失败测试** —— `worker` 侧：请求一个 `nodeId` → 返回正文且 `path` 落在 `<repo>/.qoder/repowiki/<lang>/content/` 内；对 `relPath === null` 的纯目录节点返回 `{ content: '', emptyDir: true }`；对越界 `relPath`（夹具里塞一个 `content/../../evil.md`）返回错误而不是读文件（路径必须先 `path.resolve` 再断言 `startsWith(wikiRoot)`）。面板侧：`Tree` 项数超过 2000 时显示"仅展示前 2000 项"而不是渲染失败。
+- [x] **Step 1：写失败测试** —— `worker` 侧：请求一个 `nodeId` → 返回正文且 `path` 落在 `<repo>/.qoder/repowiki/<lang>/content/` 内；对 `relPath === null` 的纯目录节点返回 `{ content: '', emptyDir: true }`；对越界 `relPath`（夹具里塞一个 `content/../../evil.md`）返回错误而不是读文件（路径必须先 `path.resolve` 再断言 `startsWith(wikiRoot)`）。面板侧：`Tree` 项数超过 2000 时显示"仅展示前 2000 项"而不是渲染失败。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现 worker `wiki.page`**（含上面那条越界防护，Review Focus ③ 的磁盘面）与 `PagesView`：左 `Tree`（`buildWikiTree` 结果）+ 右上工具条（`渲染 / 源码` 切换、`在编辑器打开`、`复制引用`、`作为上下文派发`）+ 右下 `Markdown`；`truncated` 时正文下方显示"内容已截断，点击在编辑器查看"；mermaid 代码块保留为源码 + 同一按钮（文案："图表需在编辑器预览"）；`dependentFiles` 列表每项点击 → `editor.open` 到源码路径；`stale` 节点在树里加 `Badge`。`作为上下文派发` = 把 `title + relPath + dependentFiles` 拼成 prompt 片段交给 Task 13 的 Agent 派发路径（不新增网络调用）。
+- [x] **Step 3：实现 worker `wiki.page`**（含上面那条越界防护，Review Focus ③ 的磁盘面）与 `PagesView`：左 `Tree`（`buildWikiTree` 结果）+ 右上工具条（`渲染 / 源码` 切换、`在编辑器打开`、`复制引用`、`作为上下文派发`）+ 右下 `Markdown`；`truncated` 时正文下方显示"内容已截断，点击在编辑器查看"；mermaid 代码块保留为源码 + 同一按钮（文案："图表需在编辑器预览"）；`dependentFiles` 列表每项点击 → `editor.open` 到源码路径；`stale` 节点在树里加 `Badge`。`作为上下文派发` = 把 `title + relPath + dependentFiles` 拼成 prompt 片段交给 Task 13 的 Agent 派发路径（不新增网络调用）。
 
-- [ ] **Step 4：跑 `orca plugin test` + `orca plugin check` 通过**（Review Focus ⑤ 后半：>64 KiB 夹具页显示截断而非空白）。
+- [x] **Step 4：跑 `orca plugin test` + `orca plugin check` 通过**（Review Focus ⑤ 后半：>64 KiB 夹具页显示截断而非空白）。
 
-- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 页面视角（目录树 / 正文渲染 / 引用文件 / 路径防穿越）"`
+- [x] **Step 5：提交** `git commit -m "feat(repo-wiki): 页面视角（目录树 / 正文渲染 / 引用文件 / 路径防穿越）"`
+> **实测修正（Task 16 落地时确认）**
+> - 命令必须在插件目录 `orca-repo-wiki/` 里跑（`orca plugin test|validate|check`）：mockHost 的默认可用能力取自 cwd 下的 `orca-plugin.json`，在仓库根跑会让全部 worker 用例以 `capability_denied` 失败——此前计划里"从仓库根执行"的记录是错的。
+> - 测试面没有 `TreeItem` 查询能力（`findAll({type:'TreeItem'})` 恒为 0），目录结构断言改走 `Tree` 元素的 `props.items` 与 `view.summary()` 的 `Tree "…": N top-level item(s)`；`TreeItem.description` 不进 `find({ text })` 命中面。
+> - `TreeItem` 没有 `Badge` 槽位，计划原文"stale 节点在树里加 Badge"降级为 `description: '待更新'`（正文区另有 `已手动编辑 / 引用文件有变更` Badge）。
+> - Orca 面板 API 没有剪贴板写入，"复制引用"实现为渲染一块 `CodeView` 引用文本并提示手动复制。
+> - `emptyDir` 语义修正：`repowiki-fs` 的 catalog 名称有 `name → description → id` 三级兜底，`buildWikiTree` 因此几乎不会产出 `relPath === null`；真实的"目录节点"表现为 **relPath 指向的 .md 尚未落盘**。`readNodePage` 改为"读不到正文即 `{content:'', emptyDir:true}`"，`relPath === null` 分支保留为防御。
+> - `wiki.tree` 不读 `IndexStore` 的 tree 缓存（该键从未 prime 落盘，且缓存里的 relPath 属不可信输入），一律按官方元数据现建；顺带修掉 `wiki.regeneratePage` 恒返回"找不到该页面"的死路。
+> - 路径防穿越落在 `repowiki-fs.pageFilePath(repoPath, lang, relPath)`：先 `resolve` 再断言结果在 `<lang>/content/` 下且以 `.md` 结尾；`wiki.openFile` 用同样的 resolve+前缀断言防越出仓库根。
+> - `orca plugin check` 只渲染默认 tab，页面视角由 `src/panel.test.tsx` 的 5 个用例覆盖。
 
 ### Task 17: 知识卡片视角
 
