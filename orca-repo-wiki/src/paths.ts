@@ -1,5 +1,7 @@
-// 正文路径规则对齐 Qoder 导出写入器：name.replace(/[/\\:*?"<>|]/g, "_").trim()
-// Orca 侧额外加了控制字符、点号开头与 80 字符上限的防护，避免手写/agent 产出的标题逃逸 content 目录。
+// 正文路径规则对齐 Qoder 导出写入器（knowledge-background-worker 的 HTe/nvt/WTe 实测）：
+//   文件名 = sectionName.replace(/[/\\:*?"<>|]/g, "_").trim()，空格与中文原样保留；
+//   有子节点的段落建同名目录，正文写成 content/<父链>/<自身>/<自身>.md，否则 content/<父链>/<自身>.md。
+// Orca 侧另外加了控制字符、点号开头、80 字符上限与渲染条数/深度防护，避免 agent 手写的标题逃逸 content 目录。
 
 export const MAX_SEGMENT_LENGTH = 80
 export const MAX_TREE_ITEMS = 2000
@@ -29,20 +31,24 @@ function safeSegment(name: string): string {
   return `${cleaned.slice(0, MAX_SEGMENT_LENGTH - 9).trimEnd()}-${hashSuffix(literal)}`
 }
 
-export function contentRelPath(ancestors: readonly string[], name: string): string | null {
+export function contentRelPath(ancestors: readonly string[], name: string, nested = false): string | null {
   const own = safeSegment(name)
   // 空标题不落在父目录自己的文件上，交给调用方按 id 兜底
   if (!own) return null
-  const segments = [...ancestors.map(safeSegment), own].filter((segment) => segment.length > 0)
+  const segments = [...ancestors.map(safeSegment).filter((segment) => segment.length > 0), own]
+  if (nested) segments.push(own)
   return `content/${segments.join('/')}.md`
 }
 
 export interface WikiCatalog {
   id: string
+  /** sectionName：决定正文文件名 */
   name: string
+  /** 展示标题（官方 wiki_catalogs.description） */
+  title: string
   parentId: string | null
   order: number
-  summary: string
+  prompt: string
   dependentFiles: string[]
   relatedCommits: string[]
 }
@@ -51,9 +57,9 @@ export interface WikiNode {
   id: string
   parentId: string | null
   ordinal: number
+  sectionName: string
   title: string
   relPath: string | null
-  summary: string
   dependentFiles: string[]
   relatedCommits: string[]
   depth: number
@@ -114,21 +120,20 @@ export function buildWikiTree(catalogs: readonly WikiCatalog[]): WikiTree {
         truncated = true
         return
       }
-      const kids = childrenOf.get(item.id)
+      const nested = (childrenOf.get(item.id)?.length ?? 0) > 0
       nodes.push({
         id: item.id,
         parentId,
         ordinal,
-        title: item.name,
-        relPath: contentRelPath(ancestors, item.name),
-        summary: item.summary,
+        sectionName: item.name,
+        title: item.title || item.name,
+        relPath: contentRelPath(ancestors, item.name, nested),
         dependentFiles: [...item.dependentFiles],
         relatedCommits: [...item.relatedCommits],
         depth,
-        hasChildren: !!kids?.length
+        hasChildren: nested
       })
-      // 有子节点的目录自身也占一个正文文件，子节点的文件落在同名目录里
-      if (kids?.length) walk(item.id, depth + 1, [...ancestors, safeSegment(item.name) || `catalog-${hashSuffix(item.id)}`])
+      if (nested) walk(item.id, depth + 1, [...ancestors, safeSegment(item.name) || `catalog-${hashSuffix(item.id)}`])
     })
   }
 

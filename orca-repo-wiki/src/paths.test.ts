@@ -3,7 +3,16 @@ import { buildWikiTree, contentRelPath, sanitizeName } from './paths'
 import type { WikiCatalog } from './paths'
 
 function catalog(id: string, name: string, parentId: string | null = null, order = 0): WikiCatalog {
-  return { id, name, parentId, order, summary: `${name} 摘要`, dependentFiles: [`src/${id}.ts`], relatedCommits: [] }
+  return {
+    id,
+    name,
+    title: name,
+    parentId,
+    order,
+    prompt: `${name} 的写作要求`,
+    dependentFiles: [`src/${id}.ts`],
+    relatedCommits: []
+  }
 }
 
 test('matches the Qoder writer rule: illegal chars to underscore, spaces kept', () => {
@@ -21,15 +30,16 @@ test('turns an over-long title into a bounded segment with a stable hash tail', 
   assert.equal(segment('你好'.repeat(60)).length, 80)
 })
 
-test('nests content paths by ancestor directory names', () => {
+test('writes a leaf beside its parents and a branch inside its own directory', () => {
   assert.equal(contentRelPath(['架构', '公共模块'], 'Redis 封装'), 'content/架构/公共模块/Redis 封装.md')
+  assert.equal(contentRelPath(['架构'], '公共模块', true), 'content/架构/公共模块/公共模块.md')
   assert.equal(contentRelPath([], '概述'), 'content/概述.md')
   assert.equal(contentRelPath(['a'], '...'), 'content/a/___.md')
   assert.equal(contentRelPath(['a'], ''), null)
   assert.equal(contentRelPath([], ''), null)
 })
 
-test('orders children by order then by name, and lets a parent own a file', () => {
+test('orders children by order then by name, and keeps the tree walk stable', () => {
   const tree = buildWikiTree([
     catalog('c', '缓存', 'p', 2),
     catalog('b', '配置', 'p', 1),
@@ -39,18 +49,25 @@ test('orders children by order then by name, and lets a parent own a file', () =
   ])
   assert.deepEqual(
     tree.nodes.map((node) => node.relPath),
-    ['content/概述.md', 'content/架构.md', 'content/架构/配置.md', 'content/架构/缓存.md', 'content/架构/部署.md']
+    [
+      'content/概述.md',
+      'content/架构/架构.md',
+      'content/架构/配置.md',
+      'content/架构/缓存.md',
+      'content/架构/部署.md'
+    ]
   )
   assert.equal(tree.nodes[0].hasChildren, false)
   assert.equal(tree.nodes[1].hasChildren, true)
   assert.equal(tree.nodes[1].depth, 0)
   assert.equal(tree.nodes[2].depth, 1)
   assert.equal(tree.nodes[2].ordinal, 0)
+  assert.equal(tree.nodes[2].title, '配置')
   assert.deepEqual(tree.nodes[2].dependentFiles, ['src/b.ts'])
   assert.equal(tree.truncated, false)
 })
 
-test('sorts equal order values stably by name', () => {
+test('sorts equal order values by name', () => {
   const tree = buildWikiTree([catalog('3', 'Gamma', null, 0), catalog('1', 'Alpha', null, 0), catalog('2', 'Beta', null, 0)])
   assert.deepEqual(
     tree.nodes.map((node) => node.title),
@@ -123,7 +140,7 @@ test('never escapes the content directory for hostile titles', () => {
   assert.equal(tree.nodes.length, hostile.length + 1)
   for (const node of tree.nodes) {
     if (!node.relPath) {
-      assert.ok(!sanitizeName(node.title), node.title)
+      assert.ok(!sanitizeName(node.sectionName), node.sectionName)
       continue
     }
     assert.ok(node.relPath.startsWith('content/'), node.relPath)
