@@ -7,6 +7,15 @@ import * as worker from './worker'
 
 const WORKSPACE_ID = 'ws-1'
 
+/** 宿主会把面板答案过一遍 zod 的 json()，任何 undefined 值都会让视角直接报 "answered with a non-JSON value" */
+function nonJsonSlots(value: unknown, at = 'answer', seen = new WeakSet<object>()): string[] {
+  if (value === undefined) return [`${at} 是 undefined`]
+  if (value === null || typeof value !== 'object') return []
+  if (seen.has(value)) return []
+  seen.add(value)
+  return Object.entries(value as Record<string, unknown>).flatMap(([key, item]) => nonJsonSlots(item, `${at}.${key}`, seen))
+}
+
 function run(cwd: string, args: string[]): Promise<void> {
   return new Promise((resolvePromise, reject) => {
     execFile(
@@ -842,6 +851,7 @@ test('the page tree, empty directory nodes and guarded source opens', async () =
   assert.equal(tree.language, 'zh')
   assert.equal(tree.nonStandard, false)
   assert.equal(tree.truncated, false)
+  assert.deepEqual(nonJsonSlots(tree), [], `wiki.tree 答案必须严格 JSON：${nonJsonSlots(tree).join(', ')}`)
   const arch = tree.nodes.find((node) => node.id === 'c_arch')
   assert.equal(arch.relPath, 'content/架构设计/架构设计.md')
   assert.equal(arch.hasChildren, true)
@@ -953,6 +963,9 @@ test('the knowledge-card view reads modules, card bodies and relations from the 
   assert.equal(cards.scanErrors.length, 1)
   assert.match(cards.scanErrors[0], /gone-module/)
   assert.ok(cards.relations.some((rel) => rel.kind === 'version_of' && rel.reason === '同一能力的历史版本'))
+  // gone-module 没有 kk_module_id：宁可不建 moduleId 键，也不能留 undefined 进答案
+  assert.equal('moduleId' in cards.modules.find((module) => module.path === 'missing'), false)
+  assert.deepEqual(nonJsonSlots(cards), [], `wiki.cards 答案必须严格 JSON：${nonJsonSlots(cards).join(', ')}`)
 
   const card = await workerHandle.request('wiki.card', { path: fixture, lang: 'zh', cardId: 'card-overview' })
   assert.equal(card.id, 'card-overview')
@@ -969,6 +982,7 @@ test('the knowledge-card view reads modules, card bodies and relations from the 
     [...new Set(card.relations.map((rel) => rel.kind))].sort(),
     ['depends_on', 'related_to', 'similar_to', 'version_of']
   )
+  assert.deepEqual(nonJsonSlots(card), [], `wiki.card 答案必须严格 JSON：${nonJsonSlots(card).join(', ')}`)
 
   await assert.rejects(
     workerHandle.request('wiki.card', { path: fixture, lang: 'zh', cardId: 'ghost-card' }),
@@ -979,6 +993,7 @@ test('the knowledge-card view reads modules, card bodies and relations from the 
   assert.equal(missing.status, 'missing')
   assert.equal(missing.modules.length, 0)
   assert.equal(missing.cards.length, 0)
+  assert.deepEqual(nonJsonSlots(missing), [], `wiki.cards 缺产物骨架也必须严格 JSON：${nonJsonSlots(missing).join(', ')}`)
 
   await workerHandle.deactivate()
   await rm(sandbox, { recursive: true, force: true })
