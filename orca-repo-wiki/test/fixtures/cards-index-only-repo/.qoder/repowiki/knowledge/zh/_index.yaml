@@ -1,0 +1,11 @@
+schema_version: 1
+locale: zh-CN
+commit: ''
+branch: ''
+modules:
+    only:
+        dir_name: only-module
+        title: 只有索引
+        scope: []
+        source_files: []
+        children: []
