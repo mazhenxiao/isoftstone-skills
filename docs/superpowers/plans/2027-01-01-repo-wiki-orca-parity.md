@@ -826,6 +826,6 @@ Qoder 的"知识卡片对我的帮助"是服务端口径，拿不到。这里只
 
 - [x] **Step 4：提交** `git commit -m "docs(repo-wiki): 记录 1:1 复刻的契约、能力边界与实测结论"`
 
-- [ ] **Step 5：沉淀 gbrain** —— `rules/api-repowiki-export`（官方 layout + 字段权威表）、`rules/comp-orca-plugin-limits`（渲染上限 / 无 sqlite / 事件只有 5 个 / 探测红线）、`experiences/orca-repowiki-contract-drift`（旧插件产物 Qoder 拒收的根因与修法）。
+- [ ] **Step 5：沉淀 gbrain（本机受阻，改为入库暂存）** —— 三页内容已写好并入库：`docs/gbrain/rules/api-repowiki-export.md`、`docs/gbrain/rules/comp-orca-plugin-limits.md`、`docs/gbrain/experiences/orca-repowiki-contract-drift.md`。`gbrain put` / `gbrain query` 在本机全部失败：PGLite 初始化 WASM runtime 报 `Aborted()`（gbrain 0.37.11.0，已知 macOS 26.3 bug，gbrain#223），不是内容问题。等引擎修好后一条命令即可入库：`gbrain import docs/gbrain`。 —— `rules/api-repowiki-export`（官方 layout + 字段权威表）、`rules/comp-orca-plugin-limits`（渲染上限 / 无 sqlite / 事件只有 5 个 / 探测红线）、`experiences/orca-repowiki-contract-drift`（旧插件产物 Qoder 拒收的根因与修法）。
 
-- [ ] **Step 6：清理** —— `rm -rf /tmp/repo-wiki-orca`（先确认 `official-repo` 夹具已入库）。
+- [x] **Step 6：清理** —— `rm -rf /tmp/repo-wiki-orca`（已确认 `orca-repo-wiki/test/fixtures/official-repo` 在 `git ls-files` 里，随 `852b9a1` / `f4e2796` 入库；探测件 295 MB 已删除）。
