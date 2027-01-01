@@ -7,20 +7,10 @@ import {
   hashText,
   pageTitle,
   parseNameOnly,
-  parsePlanTemplate,
   parsePorcelainPaths,
   titleFromPath
 } from './wiki-core'
 import type { WikiState } from './protocol'
-
-test('parses template from wiki_plan.yaml', () => {
-  const yaml = ['version: 1', 'repowiki:', '  template: architecture', 'scope:', '  include: []'].join(
-    '\n'
-  )
-  assert.equal(parsePlanTemplate(yaml), 'architecture')
-  assert.equal(parsePlanTemplate('repowiki:\n  template: "product_requirement"\n'), 'product_requirement')
-  assert.equal(parsePlanTemplate('version: 1\n'), null)
-})
 
 test('derives page titles from headings or file names', () => {
   assert.equal(firstHeading('\n# Overview\n\nbody'), 'Overview')

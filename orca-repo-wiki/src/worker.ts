@@ -10,9 +10,9 @@ import {
   hashText,
   pageTitle,
   parseNameOnly,
-  parsePlanTemplate,
   parsePorcelainPaths
 } from './wiki-core'
+import { detectTemplate } from './wiki-plan'
 
 interface WorkspaceInfo {
   id: string
@@ -337,7 +337,7 @@ async function scanWiki(root: string, preferredLanguage: string): Promise<WikiSc
   const hasMetadata = await pathExists(join(languageDir, 'meta', 'repowiki-metadata.json'))
   return {
     hasWiki: planText !== null || pages.length > 0 || hasMetadata,
-    template: planText !== null ? parsePlanTemplate(planText) : null,
+    template: planText !== null ? detectTemplate(planText) : null,
     languages,
     language,
     pages

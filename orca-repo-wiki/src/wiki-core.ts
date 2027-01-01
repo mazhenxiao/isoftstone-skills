@@ -1,13 +1,5 @@
 import type { WikiState, WikiStatus } from './protocol'
 
-export function parsePlanTemplate(yaml: string): string | null {
-  for (const line of yaml.split(/\r?\n/)) {
-    const match = line.match(/^\s*template\s*:\s*["']?([A-Za-z0-9_-]+)["']?\s*(?:#.*)?$/)
-    if (match) return match[1]
-  }
-  return null
-}
-
 export function firstHeading(markdown: string): string | null {
   for (const line of markdown.split(/\r?\n/)) {
     const trimmed = line.trim()
