@@ -53,11 +53,7 @@ const tabAtom = atom<string>('home')
 const repoAtom = atom<string | null>(null)
 const langAtom = atom<string | null>(null)
 const treeAtom = atom<WikiTreeResult | null>(null)
-const pageAtom = atom<WikiPageContent | null>(null)
-const sourceModeAtom = atom<boolean>(false)
-const quoteAtom = atom<string | null>(null)
-const editingAtom = atom<boolean>(false)
-const draftAtom = atom<string>('')
+const selectedNodeAtom = atom<string | null>(null)
 const cardsAtom = atom<CardsViewResult | null>(null)
 const cardAtom = atom<CardContent | null>(null)
 const cardTabsAtom = atom<string[]>([])
@@ -159,24 +155,9 @@ function currentRepo(state: WikiState | null): string | undefined {
   return read(repoAtom) ?? state?.workspace?.path ?? undefined
 }
 
-async function selectNode(nodeId: string): Promise<void> {
-  const state = read(stateAtom)
-  const repo = currentRepo(state)
-  set(quoteAtom, null)
-  set(editingAtom, false)
-  try {
-    set(
-      pageAtom,
-      await plugin.request('wiki.page', {
-        nodeId,
-        ...(repo ? { repo } : {}),
-        lang: read(langAtom) ?? state?.language
-      })
-    )
-  } catch (error) {
-    set(pageAtom, null)
-    set(errorMessageAtom, errorText(error))
-  }
+/** 页面视角只记选中节点：正文交中间编辑区，面板不再拉 wiki.page */
+function selectNode(nodeId: string): void {
+  set(selectedNodeAtom, nodeId)
 }
 
 async function loadTree(): Promise<void> {
@@ -189,18 +170,10 @@ async function loadTree(): Promise<void> {
       ...(lang ? { lang } : {})
     })
     set(treeAtom, tree)
-    const selected = read(pageAtom)?.nodeId ?? null
-    const keeps = selected !== null && tree.nodes.some((node) => node.id === selected)
-    if (keeps && selected) {
-      await selectNode(selected)
-      return
+    const selected = read(selectedNodeAtom)
+    if (selected !== null && !tree.nodes.some((node) => node.id === selected)) {
+      set(selectedNodeAtom, null)
     }
-    const first = tree.nodes.find((node) => node.relPath !== null) ?? tree.nodes[0]
-    if (!first) {
-      set(pageAtom, null)
-      return
-    }
-    await selectNode(first.id)
   } catch (error) {
     set(treeAtom, null)
     set(errorMessageAtom, errorText(error))
@@ -268,103 +241,6 @@ function scopeCards(path: string | null): void {
   set(cardScopeAtom, path)
 }
 
-/** 行内编辑：草稿从当前正文起，切换节点或保存后都退出编辑态 */
-function startEdit(): void {
-  const page = read(pageAtom)
-  if (!page || page.emptyDir) return
-  set(draftAtom, page.content)
-  set(editingAtom, true)
-}
-
-async function savePageDraft(): Promise<void> {
-  const page = read(pageAtom)
-  if (!page) return
-  const repo = currentRepo(read(stateAtom))
-  try {
-    const result = await plugin.request('wiki.savePage', {
-      path: page.path,
-      content: read(draftAtom),
-      nodeId: page.nodeId,
-      ...(repo ? { repo } : {})
-    })
-    set(editingAtom, false)
-    set(noticeAtom, result.message)
-    await load()
-  } catch (error) {
-    set(errorMessageAtom, errorText(error))
-  }
-}
-
-async function openEditor(): Promise<void> {
-  const state = read(stateAtom)
-  const page = read(pageAtom)
-  const repo = currentRepo(state)
-  if (!page?.path) return
-  set(errorMessageAtom, null)
-  try {
-    if (repo) {
-      await plugin.request('wiki.openPage', { path: repo, relPath: page.path, lang: state?.language })
-    } else {
-      await plugin.request('wiki.openPage', { path: page.path })
-    }
-  } catch (error) {
-    set(errorMessageAtom, errorText(error))
-  }
-}
-
-async function openFile(file: string): Promise<void> {
-  const repo = currentRepo(read(stateAtom))
-  set(errorMessageAtom, null)
-  try {
-    await plugin.request('wiki.openFile', { file, ...(repo ? { repo } : {}) })
-  } catch (error) {
-    set(errorMessageAtom, errorText(error))
-  }
-}
-
-async function dispatchPage(): Promise<void> {
-  const state = read(stateAtom)
-  const page = read(pageAtom)
-  const repo = currentRepo(state)
-  const nodeId = page?.nodeId ?? null
-  if (!state || !repo || !nodeId) {
-    set(errorMessageAtom, '当前没有可派发的页面节点')
-    return
-  }
-  set(errorMessageAtom, null)
-  try {
-    const result = await plugin.request('wiki.regeneratePage', { path: repo, lang: state.language, nodeId })
-    if (!result.dispatched) set(errorMessageAtom, result.reason ?? '派发失败')
-  } catch (error) {
-    set(errorMessageAtom, errorText(error))
-  }
-}
-
-function copyQuote(): void {
-  const state = read(stateAtom)
-  const page = read(pageAtom)
-  if (!page) {
-    set(quoteAtom, null)
-    return
-  }
-  const deps = page.dependentFiles.length > 0 ? page.dependentFiles.join(', ') : '（无）'
-  const head = state?.workspace?.name ?? 'repo'
-  set(
-    quoteAtom,
-    [
-      `@${head} Repo Wiki · ${page.title || '未命名页面'}`,
-      page.path ? `路径：.qoder/repowiki/${state?.language ?? 'zh'}/${page.path}` : null,
-      `引用文件：${deps}`
-    ]
-      .filter((line): line is string => line !== null)
-      .join('\n')
-  )
-}
-
-function toggleSource(): void {
-  set(sourceModeAtom, !read(sourceModeAtom))
-}
-
 async function load(): Promise<void> {
   const repo = read(repoAtom)
   const lang = read(langAtom)
@@ -403,7 +279,8 @@ async function generate(kind: 'full' | 'stale'): Promise<void> {
 
 async function openPage(path: string): Promise<void> {
   set(errorMessageAtom, null)
-  const repo = read(repoAtom)
+  // 一律带上当前展示的仓，避免 worker 回落到聚焦工作区时开错仓
+  const repo = currentRepo(read(stateAtom))
   try {
     if (repo) {
       await plugin.request('wiki.openPage', {
@@ -649,26 +526,13 @@ export default function Panel() {
     home,
     overview,
     tree: read(treeAtom),
-    page: read(pageAtom),
-    sourceMode: read(sourceModeAtom),
-    quote: read(quoteAtom),
+    selectedNode: read(selectedNodeAtom),
     pageQuery: read(pageQueryAtom),
     working,
     onGenerate: (kind) => void generate(kind),
     onOpenPage: (path) => void openPage(path),
-    onSelectNode: (nodeId) => void selectNode(nodeId),
-    onToggleSource: toggleSource,
-    onOpenEditor: () => void openEditor(),
-    onOpenFile: (file) => void openFile(file),
-    onCopyQuote: copyQuote,
-    onDispatch: () => void dispatchPage(),
+    onSelectNode: selectNode,
     onPageQuery: (value) => set(pageQueryAtom, value),
-    editing: read(editingAtom),
-    draft: read(draftAtom),
-    onEdit: startEdit,
-    onDraft: (value) => set(draftAtom, value),
-    onSavePage: () => void savePageDraft(),
-    onCancelEdit: () => set(editingAtom, false),
     cards: read(cardsAtom),
     card: read(cardAtom),
     cardTabs: read(cardTabsAtom),

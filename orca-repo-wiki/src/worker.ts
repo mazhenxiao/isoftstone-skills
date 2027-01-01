@@ -572,7 +572,8 @@ function postHome(orca: OrcaWorkerApi, scanning: boolean): RepoSummary[] {
       .join(';')
   if (sig !== homeSig) {
     homeSig = sig
-    orca.panels.post('wiki.home', { repos: list, scanning })
+    // 推送体也要满足 HomeView：漏掉 cli 会把面板里的 home.cli 变成 undefined，整页渲染直接崩
+    orca.panels.post('wiki.home', { repos: list, scanning, cli: cliCache?.info ?? UNKNOWN_CLI })
   }
   return list
 }
@@ -1120,6 +1121,7 @@ let storeHandle: {
 } | null = null
 let managerHandle: RunManager | null = null
 let cliCache: { command: string; info: CliInfo } | null = null
+const UNKNOWN_CLI: CliInfo = { available: false, command: 'qoder', version: null, checkedAt: 0 }
 const cliRef = { available: false, command: 'qoder' }
 
 function isLive(run: RunView | null): boolean {

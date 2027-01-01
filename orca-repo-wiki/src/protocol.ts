@@ -21,7 +21,7 @@ export type {
   RunState,
   RunView
 } from './status'
-export { CARD_CATEGORY_NAMES, RELATION_KINDS } from './repowiki-cards'
+export { CARD_CATEGORY_NAMES, RELATION_KINDS } from './card-taxonomy'
 export { ERROR_CODES, STATUS_LABEL, errorCopy, stageLabel, worseStatus } from './status'
 export { availableActions } from './actions'
 export type { ActionItem, ActionsSettings } from './actions'

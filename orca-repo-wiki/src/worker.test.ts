@@ -1041,6 +1041,14 @@ test('the home view details the focused repo first and batches the rest', async 
   const posts = workerHandle.posts.filter((post) => post.event === 'wiki.home')
   const batches = posts.map((post) => (post.payload as { repos: unknown[] }).repos.length)
   assert.ok(batches.every((count) => count >= 1), '每次事件至少带一个条目')
+  for (const post of posts) {
+    const payload = post.payload as { cli?: { available?: boolean } }
+    assert.equal(
+      typeof payload.cli?.available,
+      'boolean',
+      '推送体必须带 cli：漏了会把面板 home.cli 变成 undefined，整页渲染崩掉'
+    )
+  }
   // 禁止每仓一事件：30 仓的推送数必须远小于仓数（批量 3 + 每次请求的全量推送）
   assert.ok(posts.length < 30, `推送了 ${posts.length} 条事件`)
   assert.ok(posts.length <= Math.ceil(29 / 3) + 3, `推送了 ${posts.length} 条事件`)
