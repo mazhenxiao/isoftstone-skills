@@ -177,6 +177,17 @@ async function loadTree(): Promise<void> {
   }
 }
 
+/** 仓库或语言换了：丢掉上一个仓的目录/卡片与本地筛选态，再整组重拉 */
+function reloadArtifactViews(): void {
+  set(treeAtom, null)
+  set(selectedNodeAtom, null)
+  set(pageQueryAtom, '')
+  set(cardsAtom, null)
+  set(cardScopeAtom, null)
+  set(cardQueryAtom, '')
+  void Promise.all([loadTree(), loadCards()])
+}
+
 /** 卡片视角只拉文件层快照：模块树/列表本地过滤，正文交中间编辑区 */
 async function loadCards(): Promise<void> {
   const state = read(stateAtom)
@@ -377,8 +388,12 @@ function selectLang(value: string): void {
 export function setup(ctx: PanelContext): void {
   ctx.subscriptions.push(
     plugin.on('wiki.state', (state) => {
+      const before = `${currentRepo(read(stateAtom)) ?? ''}#${read(langAtom) ?? read(stateAtom)?.language ?? ''}`
       applyState(state)
       void loadOverview(state)
+      // 聚焦仓或语言换了：目录/卡片还是上一个仓的就会把旧相对路径带进新仓，必须整组重拉
+      const after = `${currentRepo(state) ?? ''}#${read(langAtom) ?? state.language ?? ''}`
+      if (before !== after) reloadArtifactViews()
     }),
     plugin.on('wiki.home', (home) => set(homeAtom, home)),
     plugin.on('wiki.run', () => {

@@ -778,6 +778,28 @@ function buildModuleTree(cards: CardsViewResult): TreeItem[] {
   return walk(null)
 }
 
+function moduleLabelOf(cards: CardsViewResult, path: string | null): string {
+  if (path === null) return '仓库级'
+  return cards.modules.find((item) => item.path === path)?.title || path
+}
+
+/** 卡片标题自带「模块·类别」前缀，所以列表按模块分组、行内只留类别，同一文案不重复出现 */
+function groupCards(cards: CardItem[], labelOf: (path: string | null) => string) {
+  const groups: { key: string; title: string; items: CardItem[] }[] = []
+  const index = new Map<string, number>()
+  for (const card of cards) {
+    const key = card.modulePath ?? ''
+    const at = index.get(key)
+    if (at === undefined) {
+      index.set(key, groups.length)
+      groups.push({ key, title: labelOf(card.modulePath), items: [card] })
+    } else {
+      groups[at].items.push(card)
+    }
+  }
+  return groups
+}
+
 export function CardsView({ state, cards, cardQuery, cardScope, working, onGenerate, onOpenCard, onCardQuery, onCardScope }: PanelViewProps) {
   if (!state) return <Spinner label="正在读取知识卡片" />
   if (cards === null) return <Skeleton shape="block" lines={4} label="正在读取知识卡片" />
@@ -813,6 +835,16 @@ export function CardsView({ state, cards, cardQuery, cardScope, working, onGener
   const visible = [...visibleModule, ...visibleRepo]
   const filtering = query !== '' || cardScope !== null
   const tree = buildModuleTree(cards)
+  const row = (item: CardItem) => (
+    <ListItem
+      key={item.id}
+      title={categoryOf(item, cards.language)}
+      description={item.summary || undefined}
+      icon="file-text"
+      disabled={item.relPath === ''}
+      onPress={() => onOpenCard(item.relPath)}
+    />
+  )
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
@@ -868,21 +900,19 @@ export function CardsView({ state, cards, cardQuery, cardScope, working, onGener
           <Text size="sm" muted>
             没有匹配的卡片。
           </Text>
+        ) : cardScope !== null ? (
+          <List label="知识卡片列表">{visible.map(row)}</List>
         ) : (
-          <List label="知识卡片列表">
-            {visible.map((item) => (
-              <ListItem
-                key={item.id}
-                title={item.title || item.id}
-                description={`${categoryOf(item, cards.language)}${item.modulePath ? ` · ${item.modulePath}` : ''}${item.summary ? ` · ${item.summary}` : ''}`}
-                icon="package"
-                disabled={item.relPath === ''}
-                onPress={() => onOpenCard(item.relPath)}
-              />
-            ))}
-          </List>
+          groupCards(visible, (path) => moduleLabelOf(cards, path)).map((group) => (
+            <Stack key={group.key || 'repo-level'} gap="xs">
+              <Text size="xs" weight="semibold" muted>
+                {`${group.title}（${group.items.length} 张）`}
+              </Text>
+              <List label={`知识卡片 · ${group.title}`}>{group.items.map(row)}</List>
+            </Stack>
+          ))
         )}
-        <Text size="xs" muted>点击卡片即在 Orca 中间编辑区打开正文，标注「知识卡模块」的树只按模块筛选。</Text>
+        <Text size="xs" muted>点击卡片即在 Orca 中间编辑区打开正文；模块名只在分组标题出现一次。</Text>
       </Stack>
     </Stack>
   )
