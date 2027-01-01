@@ -13,6 +13,13 @@ export interface Stamp {
   size: number
 }
 
+/** 本地知识作用计数：查看次数、被用作上下文的次数、最后一次发生时间 */
+export interface EffectCount {
+  views: number
+  usedInPrompt: number
+  lastAt: number
+}
+
 export interface Kv {
   get<T>(key: string): T | undefined
   set(key: string, value: unknown): void
@@ -170,6 +177,15 @@ export class IndexStore {
     if (run === null) delete runs[id]
     else runs[id] = run
     writeBlob(this.kv, 'runs', JSON.stringify(runs))
+  }
+
+  /** 作用计数按仓库分片，键为 `page:<relPath>` / `card:<cardId>`；计数丢了不影响产物 */
+  effects(key: string): Record<string, EffectCount> {
+    return parse<Record<string, EffectCount>>(this.kv, `effects:${key}`, {})
+  }
+
+  putEffects(key: string, effects: Record<string, EffectCount>): void {
+    writeBlob(this.kv, `effects:${key}`, JSON.stringify(effects))
   }
 
   pinned(): string[] {

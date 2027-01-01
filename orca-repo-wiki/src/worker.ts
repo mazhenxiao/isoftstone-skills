@@ -30,6 +30,7 @@ import { buildGenerationGuide, buildGenerationPrompt, buildPageRegenerationPromp
 import { deriveLegacyStatus, errorCopy, legacyToDomain, STATUS_LABEL } from './status'
 import { exchangeDir, importPackage, teamAction, zipExport } from './exchange'
 import { IndexStore, keyOf, splitRunId, syncKv } from './index-store'
+import type { EffectCount } from './index-store'
 import { RunManager } from './run-manager'
 import type { RunKey } from './run-manager'
 import { detectQoder } from './cli'
@@ -769,6 +770,7 @@ async function loadCard(orca: OrcaWorkerApi, repoPath: string, lang: string, car
     null
   if (!domain || !card) throw pluginError('invalid_params', `Knowledge card not found: ${cardId}`)
 
+  bump(orca, keyOf(workspace.path, workspace.branch ?? null, language), `card:${cardId}`, 'views')
   const file = card.relPath ? knowledgeFilePath(workspace.path, language, card.relPath) : null
   const raw = file === null ? null : await readText(file)
   const stripped = stripCategoryAnchors(raw ?? '')
@@ -963,6 +965,17 @@ async function computeState(
     logError(orca, 'wiki.summary.scan', error)
   }
 
+  // 作用计数只是插件观测，读失败不能让状态面板空掉
+  const effectsKey = keyOf(workspace.path, workspace.branch ?? null, scan.language)
+  let effects: Record<string, EffectCount> = {}
+  try {
+    const { store, prime } = await ensureStore(orca)
+    await prime(`effects:${effectsKey}`)
+    effects = foldEffects(store.effects(effectsKey), effectsKey)
+  } catch (error) {
+    logError(orca, 'wiki.effects.read', error)
+  }
+
   const editedSet = new Set(snapshot.edited)
   const pages: WikiPageMeta[] = scan.pages.map((page) => ({
     path: page.path,
@@ -996,7 +1009,8 @@ async function computeState(
       summary,
       run: summary?.wiki.run ?? null,
       domains: summary ? { wiki: summary.wiki.status, cards: summary.cards.status } : null,
-      recent
+      recent,
+      effects
     },
     finished
   }
@@ -1099,7 +1113,11 @@ function startGeneration(
 const LIVE_STATES: RunView['state'][] = ['queued', 'running', 'cancelling']
 
 let api: OrcaWorkerApi | null = null
-let storeHandle: { orca: OrcaWorkerApi; store: IndexStore } | null = null
+let storeHandle: {
+  orca: OrcaWorkerApi
+  store: IndexStore
+  prime: (key: string) => Promise<void>
+} | null = null
 let managerHandle: RunManager | null = null
 let cliCache: { command: string; info: CliInfo } | null = null
 const cliRef = { available: false, command: 'qoder' }
@@ -1112,7 +1130,10 @@ function normalizePath(value: string): string {
   return String(value ?? '').replace(/\\/g, '/').replace(/\/+$/, '')
 }
 
-async function runStore(orca: OrcaWorkerApi): Promise<IndexStore> {
+async function ensureStore(orca: OrcaWorkerApi): Promise<{
+  store: IndexStore
+  prime: (key: string) => Promise<void>
+}> {
   if (!storeHandle || storeHandle.orca !== orca) {
     const bridge = syncKv({
       get: async (key) => await orca.storage.get(key),
@@ -1122,10 +1143,83 @@ async function runStore(orca: OrcaWorkerApi): Promise<IndexStore> {
     })
     // 运行态是界面与恢复逻辑唯一的共享面，先把它读进内存
     await bridge.prime('runs')
-    storeHandle = { orca, store: new IndexStore(bridge.kv) }
+    storeHandle = { orca, store: new IndexStore(bridge.kv), prime: bridge.prime }
     managerHandle = null
   }
-  return storeHandle.store
+  return storeHandle
+}
+
+async function runStore(orca: OrcaWorkerApi): Promise<IndexStore> {
+  return (await ensureStore(orca)).store
+}
+
+// ---- 本地作用计数 ----
+// 服务端的效果评估口径拿不到，这里只记插件自己的观测：读正文/卡片算一次查看，
+// 单页重生成真的派发出去才算"被用作上下文"。攒 5 s 合并落盘，避免每次点页面都写 storage。
+const EFFECT_FLUSH_MS = 5000
+type EffectField = keyof Omit<EffectCount, 'lastAt'>
+let effectPending = new Map<string, Map<string, EffectCount>>()
+let effectTimer: ReturnType<typeof setTimeout> | null = null
+
+function emptyCount(): EffectCount {
+  return { views: 0, usedInPrompt: 0, lastAt: 0 }
+}
+
+function bump(orca: OrcaWorkerApi, storeKey: string, entryKey: string, field: EffectField): void {
+  let entries = effectPending.get(storeKey)
+  if (!entries) {
+    entries = new Map()
+    effectPending.set(storeKey, entries)
+  }
+  const current = entries.get(entryKey) ?? emptyCount()
+  entries.set(entryKey, { ...current, [field]: current[field] + 1, lastAt: Date.now() })
+  if (effectTimer === null) {
+    effectTimer = setTimeout(() => {
+      effectTimer = null
+      void flushEffects(orca)
+    }, EFFECT_FLUSH_MS)
+  }
+}
+
+function foldEffects(stored: Record<string, EffectCount>, storeKey: string): Record<string, EffectCount> {
+  const out: Record<string, EffectCount> = { ...stored }
+  for (const [entryKey, count] of effectPending.get(storeKey) ?? []) {
+    const current = out[entryKey] ?? emptyCount()
+    out[entryKey] = {
+      views: current.views + count.views,
+      usedInPrompt: current.usedInPrompt + count.usedInPrompt,
+      lastAt: Math.max(current.lastAt, count.lastAt)
+    }
+  }
+  return out
+}
+
+async function flushEffects(orca: OrcaWorkerApi): Promise<void> {
+  if (effectTimer !== null) {
+    clearTimeout(effectTimer)
+    effectTimer = null
+  }
+  if (effectPending.size === 0) return
+  const pending = [...effectPending]
+  effectPending = new Map()
+  try {
+    const { store, prime } = await ensureStore(orca)
+    for (const [storeKey, entries] of pending) {
+      await prime(`effects:${storeKey}`)
+      const merged = store.effects(storeKey)
+      for (const [entryKey, count] of entries) {
+        const current = merged[entryKey] ?? emptyCount()
+        merged[entryKey] = {
+          views: current.views + count.views,
+          usedInPrompt: current.usedInPrompt + count.usedInPrompt,
+          lastAt: Math.max(current.lastAt, count.lastAt)
+        }
+      }
+      store.putEffects(storeKey, merged)
+    }
+  } catch (error) {
+    logError(orca, 'wiki.effects.flush', error)
+  }
 }
 
 async function runManager(orca: OrcaWorkerApi): Promise<RunManager> {
@@ -1474,6 +1568,7 @@ async function readPage(
     ? buildWikiTree(meta.catalogs).nodes.find((item) => item.relPath === relativePath)
     : null
   const fitted = pageContentFits((await readText(file)) ?? page.content)
+  bump(orca, keyOf(workspace.path, workspace.branch ?? null, scan.language), `page:${relativePath}`, 'views')
   const changed = new Set(store.repos()[normalizePath(workspace.path)]?.wiki.changedFiles ?? [])
   const dependentFiles = node?.dependentFiles ?? []
   return {
@@ -1852,7 +1947,16 @@ export default function activate(orca: OrcaWorkerApi): void {
     const file = pageFilePath(ctx.workspace.path, ctx.language, node.relPath)
     if (!file) return { dispatched: false, reason: '页面路径不在 content/ 下' }
     const current = (await readText(file)) ?? ''
-    return regeneratePage({ path: ctx.workspace.path, lang: ctx.language, node, current })
+    const result = await regeneratePage({ path: ctx.workspace.path, lang: ctx.language, node, current })
+    if (result.dispatched) {
+      bump(
+        orca,
+        keyOf(ctx.workspace.path, ctx.workspace.branch ?? null, ctx.language),
+        `page:${node.relPath}`,
+        'usedInPrompt'
+      )
+    }
+    return result
   })
   orca.panels.handle('wiki.cards', async (input) => loadCards(orca, input?.path, input?.lang))
   orca.panels.handle('wiki.card', async (input) =>
@@ -1942,6 +2046,7 @@ async function recoverRuns(orca: OrcaWorkerApi): Promise<void> {
 }
 
 export function deactivate(): void {
+  if (api) void flushEffects(api)
   if (checkTimer) clearInterval(checkTimer)
   checkTimer = null
   if (managerHandle) managerHandle.dispose()

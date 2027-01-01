@@ -3,6 +3,7 @@
 export {}
 
 import type { CliInfo } from './cli'
+import type { EffectCount } from './index-store'
 import type { CardItem, CardModule, CardsDomain, CardRelation } from './repowiki-cards'
 import type { RepoSummary } from './scan'
 import type { Domain, DomainStatus, Operation, RunView } from './status'
@@ -64,6 +65,8 @@ export interface WikiState {
   domains?: Record<Domain, DomainStatus> | null
   /** 口径：与上一次落盘的页面哈希基线相比的差异，最多留 20 条 */
   recent?: RecentChange[] | null
+  /** 当前分区的本地作用计数，键为 `page:<relPath>` / `card:<cardId>`；只是插件自己的观测 */
+  effects?: Record<string, EffectCount> | null
 }
 
 export interface RecentChange {

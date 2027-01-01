@@ -182,3 +182,22 @@ test('splits an oversized slice into shards that read back whole', () => {
   assert.equal((store.tree(key) as WikiNode[]).length, 3)
   assert.ok([...kv.map.values()].every((value) => value !== undefined))
 })
+
+// Task 23：作用计数按仓库分片存，键为 "<kind>:<key>"，kind ∈ page|card。
+test('effects stores per-repo counters and stays inside its own shard', () => {
+  const kv = memoryKv()
+  const store = new IndexStore(kv)
+  const zh = keyOf('/repo/a', 'main', 'zh')
+  const en = keyOf('/repo/a', 'main', 'en')
+  assert.deepEqual(store.effects(zh), {})
+
+  store.putEffects(zh, {
+    'page:content/概述.md': { views: 2, usedInPrompt: 1, lastAt: 1767225600000 },
+    'card:card-overview': { views: 1, usedInPrompt: 0, lastAt: 1767225601000 }
+  })
+  assert.deepEqual(store.effects(zh), {
+    'page:content/概述.md': { views: 2, usedInPrompt: 1, lastAt: 1767225600000 },
+    'card:card-overview': { views: 1, usedInPrompt: 0, lastAt: 1767225601000 }
+  })
+  assert.deepEqual(store.effects(en), {}, '不同语言分片互不影响')
+})

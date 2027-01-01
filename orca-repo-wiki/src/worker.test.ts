@@ -353,6 +353,48 @@ test('assertEditableRelPath keeps page paths inside content markdown only', () =
   }
 })
 
+// Task 23：本地作用计数——读正文/卡片算查看，派发或重新生成才算用作上下文。
+test('counts local page and card effects', async () => {
+  const repo = await initRepo()
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    await stampOfficialMeta(repo)
+    await cp(
+      new URL('../test/fixtures/official-repo', import.meta.url).pathname,
+      repo,
+      { recursive: true }
+    )
+    const polls = { count: 0 }
+    const host = hostFor(repo, {
+      'agents.list': agentList(polls, ['done', 'done', 'working']),
+      'terminal.sendText': { accepted: true }
+    })
+    const workerHandle = await mountWorker(worker, { host })
+    await workerHandle.request('wiki.state')
+
+    // 面板按目录树节点读正文，计数键要跟重生成用的是同一个 relPath
+    await workerHandle.request('wiki.page', { repo, lang: 'zh', nodeId: 'c_overview' })
+    await workerHandle.request('wiki.page', { repo, lang: 'zh', nodeId: 'c_overview' })
+    await workerHandle.request('wiki.card', { path: repo, lang: 'zh', cardId: 'card-overview' })
+    const regen = await workerHandle.request('wiki.regeneratePage', { path: repo, lang: 'zh', nodeId: 'c_overview' })
+    assert.ok(regen.dispatched, `单页重生成没有派发：${regen.reason}`)
+
+    const state = await workerHandle.request('wiki.state')
+    assert.deepEqual(
+      state.effects?.['page:content/概述.md'],
+      { views: 2, usedInPrompt: 1, lastAt: state.effects['page:content/概述.md'].lastAt }
+    )
+    assert.ok(state.effects?.['page:content/概述.md'].lastAt > 0)
+    assert.equal(state.effects?.['card:card-overview']?.views, 1)
+    assert.equal(state.effects?.['card:card-overview']?.usedInPrompt, 0)
+
+    await workerHandle.deactivate()
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
 function agentList(polls: { count: number }, sequence: string[]) {
   return () => {
     polls.count += 1

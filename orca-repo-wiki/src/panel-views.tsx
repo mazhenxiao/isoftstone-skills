@@ -434,12 +434,54 @@ function cardRows(summary: RepoSummary): TableRow[] {
     .sort((left, right) => Number(right.cells.count) - Number(left.cells.count))
 }
 
+const EFFECT_COLUMNS: TableColumn[] = [
+  { key: 'target', label: '对象' },
+  { key: 'views', label: '查看', align: 'end', width: 'xs' },
+  { key: 'used', label: '用作上下文', align: 'end', width: 'md' }
+]
+
+/** 服务端的效果评估口径拿不到，这里只报插件自己观测到的引用次数 */
+function effectRows(state: WikiState): TableRow[] {
+  return Object.entries(state.effects ?? {})
+    .filter(([, count]) => count.views > 0 || count.usedInPrompt > 0)
+    .sort(
+      (left, right) =>
+        right[1].views + right[1].usedInPrompt - (left[1].views + left[1].usedInPrompt)
+    )
+    .map(([entryKey, count]) => ({
+      key: entryKey,
+      cells: {
+        target: effectLabel(state, entryKey),
+        views: `${count.views} 次`,
+        used: `${count.usedInPrompt} 次`
+      }
+    }))
+}
+
+function effectLabel(state: WikiState, entryKey: string): string {
+  const [kind, ...rest] = entryKey.split(':')
+  const path = rest.join(':')
+  if (kind === 'card') return `卡片 ${path}`
+  const page = state.pages.find((item) => item.path === path)
+  return page?.title ? `页面 ${page.title}` : `页面 ${path}`
+}
+
+function effectNote(state: WikiState | null, entryKey: string | null) {
+  const count = entryKey ? state?.effects?.[entryKey] : undefined
+  if (!count || (count.views === 0 && count.usedInPrompt === 0)) return null
+  return (
+    <Text size="xs" muted>
+      {`本地统计，非服务端口径 · 查看 ${count.views} 次 · 用作上下文 ${count.usedInPrompt} 次`}
+    </Text>
+  )
+}
+
 function recentTime(at: number): string {
   const date = new Date(at)
   return Number.isNaN(date.getTime()) ? '—' : date.toLocaleString('zh-CN', { hour12: false })
 }
 
-export function OverviewView({ state, overview, working, onGenerate }: PanelViewProps) {
+export function OverviewView({ state, overview, working, onGenerate, onOpenPage }: PanelViewProps) {
   if (!state) return <Spinner label="正在读取仓库摘要" />
   const summary = state.summary
   if (!summary) {
@@ -527,6 +569,22 @@ export function OverviewView({ state, overview, working, onGenerate }: PanelView
           rows={rows}
           emptyText="还没有知识卡片"
         />
+      </Stack>
+
+      <Stack gap="xs">
+        <Text weight="semibold" size="sm">
+          作用分布
+        </Text>
+        {effectRows(state).length > 0 ? (
+          <Table label="本地知识作用计数" columns={EFFECT_COLUMNS} rows={effectRows(state)} />
+        ) : (
+          <Text size="sm" muted>
+            暂无作用统计
+          </Text>
+        )}
+        <Text size="xs" muted>
+          口径：本地统计，非服务端口径
+        </Text>
       </Stack>
 
       <Stack gap="xs">
@@ -701,6 +759,7 @@ export function PagesView({
                   </Text>
                 ) : null}
               </Row>
+              {effectNote(state, page.path ? `page:${page.path}` : null)}
               {quote ? (
                 <CodeView
                   code={quote}
@@ -977,6 +1036,7 @@ export function CardsView({ state, cards, card, cardTabs, cardQuery, cardScope, 
                   {card.modulePath ? `${moduleTitle(cards, card.modulePath)} · ${card.modulePath}` : '仓库级卡片'}
                 </Text>
               </Row>
+              {effectNote(state, `card:${card.id}`)}
               {card.body ? (
                 <Markdown content={card.body} />
               ) : (

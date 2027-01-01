@@ -790,11 +790,20 @@ Qoder 的"知识卡片对我的帮助"是服务端口径，拿不到。这里只
 - Modify: `src/panel-views.tsx`（`OverviewView` 的"作用分布"区块 + `PagesView`/`CardsView` 详情显示次数）
 - Test: `src/index-store.test.ts`、`src/worker.test.ts`
 
-- [ ] **Step 1：写失败测试** —— 断言 `effects` 记录形如 `Record<"<kind>:<key>", { views: number; usedInPrompt: number; lastAt: number }>`，`kind ∈ {'page','card'}`；同一 key 连续请求两次 → `views === 2`；只有走 `regeneratePage` / `作为上下文派发` 才递增 `usedInPrompt`；面板区块文案含"本地统计，非服务端口径"，且全为 0 时显示"暂无作用统计"而不是空表。
+- [x] **Step 1：写失败测试** —— 断言 `effects` 记录形如 `Record<"<kind>:<key>", { views: number; usedInPrompt: number; lastAt: number }>`，`kind ∈ {'page','card'}`；同一 key 连续请求两次 → `views === 2`；只有走 `regeneratePage` / `作为上下文派发` 才递增 `usedInPrompt`；面板区块文案含"本地统计，非服务端口径"，且全为 0 时显示"暂无作用统计"而不是空表。
 
-- [ ] **Step 2：跑测试确认失败** → **Step 3：实现**（计数写入走 Task 8 的分片，不在每次读正文时同步落盘 —— 攒 5 s 或面板失焦时合并写）→ **Step 4：跑 `orca plugin test` + `check` 通过**。
+- [x] **Step 2：跑测试确认失败** → **Step 3：实现**（计数写入走 Task 8 的分片，不在每次读正文时同步落盘 —— 攒 5 s 或面板失焦时合并写）→ **Step 4：跑 `orca plugin test` + `check` 通过**。
 
-- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 本地知识作用计数（替代服务端效果评估）"`
+- [x] **Step 5：提交** `git commit -m "feat(repo-wiki): 本地知识作用计数（替代服务端效果评估）"`
+
+**实测修正（Task 23 完成后补记）**
+
+1. `EffectCount` 定在 `src/index-store.ts`，`WikiState.effects` 是可选字段——旧夹具不带它也不会变红；分片键 `effects:<keyOf(path,branch,lang)>`，`syncKv` 只认已 prime 的键，所以 `runStore` 拆出 `ensureStore` 把 `bridge.prime` 交出来，写之前先 prime。
+2. 计数先进内存缓冲、攒 5 s 合并落盘；`computeState` 读取时把未刷出的部分折叠进来，界面立刻见数（否则刚点的页要等 5 s），`deactivate` 尽力再刷一次（异步不保证落盘，丢了也只是少几个计数）。
+3. `views` 只在 `readPage` 真正取到正文时 +1，`readNodePage` 复用 `readPage` 所以不会重复计数；`usedInPrompt` 只在单页重生成 `dispatched === true` 时 +1，被拦下（已有运行/没有 CLI 且未开兜底）不算。
+4. 键必须统一用目录树节点的 relPath：同一页面用英文文件名（`content/overview.md`）和元数据中文名（`content/概述.md`）两种入口会分裂成两条计数。测试因此改成按 `nodeId` 读正文，与重生成走同一个键。
+5. 顺带修掉一处遗留缺陷：`OverviewView` 里用了 `onOpenPage` 却没在参数解构中取出（点击才报未定义，`check` 与 `test` 都不报）。
+6. 面板文本断言一律走 `view.find({ text })`：`summary()` 只吐 Heading/Tabs/Table/Callout/EmptyState/Spinner，`Text` 节点不在里面；`Table` 的 `emptyText` 同理，所以"暂无作用统计"要自己渲染。
 
 ---
 

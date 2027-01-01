@@ -458,6 +458,28 @@ test('the pages tab draws the catalog tree and loads the selected page body', as
 })
 
 // Task 22：面板内的"编辑此页"——行内改正文并回写，编辑器打开仍是首选路径。
+// Task 23：概览页的"作用分布"必须写明口径，且没数据时不摆空表。
+test('the overview shows local effect counts with an honest caption', async () => {
+  const bare = await mount(panel, { host: hostFor(makeState()) })
+  await bare.select({ type: 'Tabs' }, 'overview')
+  assert.ok(bare.find({ text: /暂无作用统计/ }), '没有计数时不摆空表')
+  await bare.unmount()
+
+  const host = hostFor(
+    makeState({
+      effects: {
+        'page:content/概述.md': { views: 4, usedInPrompt: 2, lastAt: 1 },
+        'card:card-overview': { views: 1, usedInPrompt: 0, lastAt: 1 }
+      }
+    })
+  )
+  const view = await mount(panel, { host })
+  await view.select({ type: 'Tabs' }, 'overview')
+  assert.ok(view.find({ text: /本地统计，非服务端口径/ }), '口径要写在界面上')
+  assert.ok(view.find({ text: /4 次/ }), '作用分布给出可读次数')
+  await view.unmount()
+})
+
 test('the pages view edits the body in place and saves it back', async () => {
   const host = hostFor(makeState())
   const view = await openPages(host)
