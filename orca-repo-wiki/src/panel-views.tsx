@@ -37,6 +37,7 @@ import {
   worseStatus,
   pageContentFits,
   stageLabel,
+  type ActionItem,
   type CardContent,
   type CardItem,
   type CardsViewResult,
@@ -51,6 +52,60 @@ import {
   type WikiTreeNode,
   type WikiTreeResult
 } from './protocol'
+
+/** 操作区：矩阵由 availableActions 决定，消耗 Credits 的动作先内联确认再下发 */
+export interface ActionsBarProps {
+  actions: ActionItem[]
+  pending: string | null
+  confirmKey: string | null
+  onAction: (key: string) => void
+  onConfirm: () => void
+  onDiscard: () => void
+}
+
+export function ActionsBar({ actions, pending, confirmKey, onAction, onConfirm, onDiscard }: ActionsBarProps) {
+  if (actions.length === 0) return null
+  const confirmed = actions.find((entry) => entry.key === confirmKey && entry.confirm !== null) ?? null
+  const hints = [...new Set(actions.filter((entry) => !entry.enabled && entry.hint).map((entry) => entry.hint as string))]
+  return (
+    <Stack gap="xs">
+      <Row gap="xs" wrap>
+        {actions.map((entry) => (
+          <Button
+            key={entry.key}
+            icon={entry.icon}
+            tone={entry.tone}
+            size="sm"
+            disabled={!entry.enabled || pending !== null}
+            onPress={() => onAction(entry.key)}
+          >
+            {entry.label}
+          </Button>
+        ))}
+      </Row>
+      {hints.length > 0 ? (
+        <Text size="xs" muted>
+          {hints.join('；')}
+        </Text>
+      ) : null}
+      {confirmed ? (
+        <Callout tone="warning" title={`确认${confirmed.label}？`} icon="warning">
+          <Stack gap="xs">
+            <Text size="xs">{confirmed.confirm}</Text>
+            <Row gap="xs">
+              <Button tone="accent" size="sm" disabled={pending !== null} onPress={onConfirm}>
+                确认开始
+              </Button>
+              <Button size="sm" onPress={onDiscard}>
+                先不
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
+    </Stack>
+  )
+}
 
 export interface PanelViewProps {
   state: WikiState | null

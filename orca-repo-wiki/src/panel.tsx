@@ -22,6 +22,7 @@ import {
   type Tone
 } from 'orca'
 import {
+  ActionsBar,
   CardsView,
   HomeView,
   OverviewView,
@@ -30,8 +31,11 @@ import {
 } from './panel-views'
 import {
   STATUS_LABEL,
+  availableActions,
+  type ActionItem,
   type CardContent,
   type CardsViewResult,
+  type CliInfo,
   type DomainStatus,
   type HomeView as HomeData,
   type WikiPageContent,
@@ -60,6 +64,9 @@ const cardScopeAtom = atom<string | null>(null)
 const homeQueryAtom = atom<string>('')
 const homeStatusAtom = atom<string>('all')
 const homeLayoutAtom = atom<string>('card')
+const pendingActionAtom = atom<string | null>(null)
+const confirmActionAtom = atom<string | null>(null)
+const noticeAtom = atom<string | null>(null)
 
 // 旧面板只有 WikiStatus；有了 domains 之后一律读文件层状态
 const LEGACY_DOMAIN: Record<WikiStatus, DomainStatus> = {
@@ -80,6 +87,23 @@ const DOMAIN_TONE: Record<DomainStatus, Tone> = {
 }
 
 const OVERVIEW_TITLES = new Set(['概述', '概览', 'Overview'])
+
+const NO_CLI: CliInfo = { available: false, command: 'qoder', version: null, checkedAt: 0 }
+
+/** 动作 key → worker 入参：一个 key 只对应一次请求，不做乐观状态 */
+const RUN_OPS: Record<string, { op: Operation; domain: Domain }> = {
+  generate: { op: 'generate', domain: 'wiki' },
+  generateCards: { op: 'generate', domain: 'cards' },
+  update: { op: 'update', domain: 'wiki' },
+  regenerate: { op: 'regenerate', domain: 'wiki' }
+}
+
+const EXCHANGE_OPS: Record<string, 'export' | 'import' | 'download' | 'upload'> = {
+  export: 'export',
+  import: 'import',
+  pull: 'download',
+  upload: 'upload'
+}
 
 function errorText(error: unknown): string {
   if (error instanceof Error) return error.message
@@ -378,6 +402,76 @@ async function retryRepo(path: string): Promise<void> {
   }
 }
 
+function actionList(state: WikiState | null, home: HomeData | null): ActionItem[] {
+  return availableActions(state, home?.cli ?? NO_CLI)
+}
+
+async function runAction(key: string): Promise<void> {
+  const state = read(stateAtom)
+  const repo = currentRepo(state)
+  set(errorMessageAtom, null)
+  set(noticeAtom, null)
+  set(confirmActionAtom, null)
+  set(pendingActionAtom, key)
+  try {
+    if (key === 'refresh') {
+      await load()
+      return
+    }
+    if (key === 'cancel') {
+      const domain: Domain = state?.run?.domain ?? 'wiki'
+      const result = await plugin.request('wiki.cancel', { ...(repo ? { path: repo } : {}), domain })
+      if (!result.cancelled) set(errorMessageAtom, '当前没有可取消的生成')
+      await load()
+      return
+    }
+    const exchange = EXCHANGE_OPS[key]
+    if (exchange) {
+      const result = await plugin.request('wiki.exchange', {
+        action: exchange,
+        ...(repo ? { path: repo } : {})
+      })
+      if (!result.ok) set(errorMessageAtom, result.message)
+      else {
+        set(noticeAtom, result.message)
+        await load()
+      }
+      return
+    }
+    if (key === 'openDir') {
+      const result = await plugin.request('wiki.openDir', {
+        ...(repo ? { path: repo } : {}),
+        ...(state?.language ? { lang: state.language } : {})
+      })
+      set(noticeAtom, `已在终端进入 ${result.dir}`)
+      return
+    }
+    const plan = RUN_OPS[key]
+    if (!plan) return
+    const result = await plugin.request('wiki.run', {
+      op: plan.op,
+      domain: plan.domain,
+      ...(repo ? { path: repo } : {})
+    })
+    if (!result.started) set(errorMessageAtom, result.reason ?? '未能开始生成')
+    else if (result.state) applyState(result.state)
+    await load()
+  } catch (error) {
+    set(errorMessageAtom, errorText(error))
+  } finally {
+    set(pendingActionAtom, null)
+  }
+}
+
+function pressAction(key: string): void {
+  const hit = actionList(read(stateAtom), read(homeAtom)).find((entry) => entry.key === key)
+  if (hit?.confirm) {
+    set(confirmActionAtom, key)
+    return
+  }
+  void runAction(key)
+}
+
 function selectRepo(value: string): void {
   set(repoAtom, value || null)
   void load()
@@ -503,6 +597,7 @@ export default function Panel() {
   const overview = read(overviewAtom)
   const working = read(busyAtom)
   const error = read(errorMessageAtom)
+  const notice = read(noticeAtom)
   const views: PanelViewProps = {
     state,
     home,
@@ -578,6 +673,23 @@ export default function Panel() {
       ) : null}
 
       {alerts(state, working)}
+
+      {state?.workspace ? (
+        <ActionsBar
+          actions={actionList(state, home)}
+          pending={read(pendingActionAtom)}
+          confirmKey={read(confirmActionAtom)}
+          onAction={pressAction}
+          onConfirm={() => void runAction(read(confirmActionAtom) ?? '')}
+          onDiscard={() => set(confirmActionAtom, null)}
+        />
+      ) : null}
+
+      {notice && !error ? (
+        <Callout tone="success" title="操作完成" icon="check">
+          <Text size="xs">{notice}</Text>
+        </Callout>
+      ) : null}
 
       <Tabs
         label="Repo Wiki 视图"

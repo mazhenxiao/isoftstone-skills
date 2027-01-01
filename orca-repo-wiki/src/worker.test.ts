@@ -58,6 +58,38 @@ async function seedWiki(repo: string): Promise<void> {
   await writeFile(join(repo, 'src', 'main.ts'), 'export const main = 1\n', 'utf8')
 }
 
+function gitText(cwd: string, args: string[]): Promise<string> {
+  return new Promise((resolvePromise, reject) => {
+    execFile('git', args, { cwd, timeout: 10000, windowsHide: true }, (error, stdout) => {
+      if (error) reject(new Error(error.message))
+      else resolvePromise(stdout.trim())
+    })
+  })
+}
+
+/** 官方 metadata 要有 wiki_catalogs 与 wiki_repo.last_commit_id，缺一页文件层都报"读取失败" */
+async function stampOfficialMeta(repo: string, lang = 'zh'): Promise<void> {
+  const head = await gitText(repo, ['rev-parse', 'HEAD'])
+  const file = join(repo, '.qoder', 'repowiki', lang, 'meta', 'repowiki-metadata.json')
+  await writeFile(
+    file,
+    JSON.stringify({
+      wiki_repo: {
+        id: 'r-fake',
+        name: 'repo-wiki-fixture',
+        last_commit_id: head,
+        last_commit_update: '2027-01-01T00:00:00.000Z'
+      },
+      wiki_catalogs: [
+        { id: 'c_overview', name: 'overview', description: 'Overview', parent_id: '', dependent_files: 'src/main.ts' },
+        { id: 'c_arch', name: 'architecture', description: 'Architecture', parent_id: '', dependent_files: 'src/main.ts' }
+      ],
+      wiki_items: [{ catalog_id: 'c_overview' }, { catalog_id: 'c_arch' }]
+    }),
+    'utf8'
+  )
+}
+
 async function commitAll(repo: string, message: string): Promise<void> {
   await run(repo, ['add', '-A'])
   await run(repo, ['commit', '-qm', message])
@@ -846,4 +878,158 @@ test('the home view details the focused repo first and batches the rest', async 
 
   await workerHandle.deactivate()
   await rm(sandbox, { recursive: true, force: true })
+})
+
+// Task 19：操作区的写动作一律经 wiki.run / wiki.cancel —— CLI 优先、Wiki 域才允许 Agent 兜底、
+// 卡片域没 CLI 直接说明原因；自动检查只提示不生成。
+test('wiki.run starts a CLI run, refuses to stack a second one and can be cancelled', async () => {
+  const repo = await initRepo()
+  let cli: { dir: string; file: string } | null = null
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    cli = await fakeCli([
+      'if [ "$1" = "--version" ]; then echo "fake-qoder 9.9.9"; exit 0; fi',
+      `echo '{"level":"step","category":"content","message":"生成正文","data":{"stage":"content","index":2,"total":5}}'`,
+      'exec sleep 30'
+    ].join('\n'))
+    const host = hostFor(repo, {}, { settings: { wikiCliCommand: cli.file } })
+    const workerHandle = await mountWorker(worker, { host })
+
+    const started = await workerHandle.request('wiki.run', { op: 'generate', domain: 'wiki' })
+    assert.equal(started.started, true)
+    assert.equal(started.state?.domains?.wiki, 'generating')
+
+    const again = await workerHandle.request('wiki.run', { op: 'update', domain: 'wiki' })
+    assert.equal(again.started, false)
+    assert.match(again.reason ?? '', /已有生成任务/)
+    assert.equal(host.callsOf('agent.launch').length, 0, 'CLI 可用时不该退回 Agent')
+
+    const cancelled = await workerHandle.request('wiki.cancel', { domain: 'wiki' })
+    assert.equal(cancelled.cancelled, true)
+
+    await workerHandle.deactivate()
+  } finally {
+    if (cli) await rm(cli.dir, { recursive: true, force: true })
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+test('wiki.run falls back to the agent only for the wiki domain', async () => {
+  const repo = await initRepo()
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    const polls = { count: 0 }
+    const host = hostFor(repo, {
+      'agents.list': agentList(polls, ['done', 'done', 'working']),
+      'terminal.sendText': { accepted: true }
+    })
+    const workerHandle = await mountWorker(worker, { host })
+
+    const cards = await workerHandle.request('wiki.run', { op: 'generate', domain: 'cards' })
+    assert.equal(cards.started, false)
+    assert.match(cards.reason ?? '', /CLI/)
+    assert.equal(host.callsOf('agent.launch').length, 0, '卡片生成不能靠 Agent 兜底')
+
+    const wiki = await workerHandle.request('wiki.run', { op: 'update', domain: 'wiki' })
+    assert.equal(wiki.started, true)
+    assert.equal(host.callsOf('agent.launch').length, 1)
+
+    await workerHandle.deactivate()
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+test('wiki.run reports the disabled fallback instead of starting anything', async () => {
+  const repo = await initRepo()
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    const host = hostFor(repo, {}, { settings: { fallbackToAgent: false } })
+    const workerHandle = await mountWorker(worker, { host })
+
+    const result = await workerHandle.request('wiki.run', { op: 'regenerate', domain: 'wiki' })
+    assert.equal(result.started, false)
+    assert.match(result.reason ?? '', /Agent 兜底/)
+    assert.equal(host.callsOf('agent.launch').length, 0)
+
+    await workerHandle.deactivate()
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+test('wiki.openDir lists the artifact folder in a workspace terminal', async () => {
+  const repo = await initRepo()
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    const host = hostFor(repo, { 'terminal.create': { terminalId: 'term-9' } })
+    const workerHandle = await mountWorker(worker, { host })
+
+    const result = await workerHandle.request('wiki.openDir', {})
+    assert.equal(result.opened, true)
+    assert.equal(result.dir, '.qoder/repowiki/zh')
+    const calls = host.callsOf('terminal.create') as { command?: string; workspaceId?: string }[]
+    assert.equal(calls[0]?.workspaceId, WORKSPACE_ID)
+    assert.equal(calls[0]?.command, 'ls -la .qoder/repowiki/zh')
+
+    await workerHandle.deactivate()
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+test('the auto check marks stale once and never starts a run', async () => {
+  const repo = await initRepo()
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    await stampOfficialMeta(repo)
+    const host = hostFor(repo, {}, { settings: { autoCheck: true, checkIntervalMinutes: 5 } })
+    const workerHandle = await mountWorker(worker, { host })
+    await workerHandle.request('wiki.state')
+
+    assert.deepEqual(await worker.runAutoCheck(), { stale: false, notified: false })
+
+    await writeFile(join(repo, 'src', 'feature.ts'), 'export const feature = true\n', 'utf8')
+    const first = await worker.runAutoCheck()
+    assert.equal(first.stale, true)
+    assert.equal(first.notified, true)
+    assert.equal((host.callsOf('notifications.show') as unknown[]).length, 1)
+
+    const bars = host.callsOf('statusBar.update') as { text?: string }[]
+    assert.equal(String(bars[bars.length - 1]?.text), 'Wiki: 有可用更新(1)', '状态栏按分域口径显示变更数')
+
+    const second = await worker.runAutoCheck()
+    assert.equal(second.stale, true)
+    assert.equal(second.notified, false, '同一状态只提示一次')
+    assert.equal((host.callsOf('notifications.show') as unknown[]).length, 1)
+    assert.equal(host.callsOf('agent.launch').length, 0, '自动检查绝不自动生成')
+
+    await workerHandle.deactivate()
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+test('the auto check stays silent when autoCheck is turned off', async () => {
+  const repo = await initRepo()
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    await writeFile(join(repo, 'src', 'feature.ts'), 'export const feature = true\n', 'utf8')
+    const host = hostFor(repo, {}, { settings: { autoCheck: false } })
+    const workerHandle = await mountWorker(worker, { host })
+    await workerHandle.request('wiki.state')
+
+    assert.deepEqual(await worker.runAutoCheck(), { stale: false, notified: false })
+    assert.equal((host.callsOf('notifications.show') as unknown[]).length, 0)
+
+    await workerHandle.deactivate()
+  } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
 })

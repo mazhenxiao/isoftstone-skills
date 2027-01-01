@@ -75,8 +75,21 @@ export function deriveDomainStatus(args: {
   }
   if (!args.produced) return 'missing'
   if (args.baselineCommit === null) return 'unreadable'
-  if (args.baselineCommit !== args.head && args.changedCount > 0) return 'stale'
+  // changedFiles 已经合并了工作区未提交变更与 baseline..HEAD 差异，非空即"wiki 落后于代码"
+  if (args.changedCount > 0) return 'stale'
   return 'ready'
+}
+
+const LEGACY_TO_DOMAIN: Record<LegacyStatus, DomainStatus> = {
+  missing: 'missing',
+  ready: 'ready',
+  stale: 'stale',
+  generating: 'generating'
+}
+
+/** 老的单值状态喂给分域口径（state.domains 缺失时的兜底） */
+export function legacyToDomain(status: LegacyStatus): DomainStatus {
+  return LEGACY_TO_DOMAIN[status] ?? 'missing'
 }
 
 /** 旧的整体状态口径（无分域、无基线）在协议升级前继续给 worker 用 */

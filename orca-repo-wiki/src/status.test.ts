@@ -45,6 +45,8 @@ test('missing, unreadable and stale follow the artifact facts', () => {
   assert.equal(deriveDomainStatus({ ...quiet, baselineCommit: 'b'.repeat(40), changedCount: 2 }), 'stale')
   assert.equal(deriveDomainStatus({ ...quiet, baselineCommit: 'b'.repeat(40), changedCount: 0 }), 'ready')
   assert.equal(deriveDomainStatus({ ...quiet, head: null, changedCount: 1, baselineCommit: 'b'.repeat(40) }), 'stale')
+  // 工作区未提交的变更同样算落后：baseline 与 HEAD 相同时不能报"已是最新"
+  assert.equal(deriveDomainStatus({ ...quiet, changedCount: 1 }), 'stale')
 })
 
 test('labels every status with the Qoder wording', () => {

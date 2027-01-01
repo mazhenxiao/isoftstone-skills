@@ -670,17 +670,30 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
 **Interfaces:**
 - Produces: manifest 新增 commands `repo-wiki.generate` / `repo-wiki.update` / `repo-wiki.regenerate` / `repo-wiki.cancel` / `repo-wiki.export` / `repo-wiki.import` / `repo-wiki.pull` / `repo-wiki.upload` / `repo-wiki.openDir` / `repo-wiki.refresh`；settings 新增 `autoCheck`(boolean, true) / `checkIntervalMinutes`(number, 30) / `uploadAfterGenerate`(boolean, true) / `qoderCommand`(string, "qoder") / `fallbackToAgent`(boolean, true)；`keybindings` ≤ 2 条；capabilities 补 `automation:write`。
 
-- [ ] **Step 1：写失败测试** —— `ActionsBar` 的可见性矩阵（用一个纯函数 `availableActions(state, cli, settings)` 承担，测试它）：`missing + cli.available` → 只有"生成"；`ready + changedCount>0` → "更新"+"重新生成"；`generating` → 只有"取消"；`failed + retriable` → "重试"；`failed + !retriable` → "重新生成"；`cards.missing && wiki.ready && cli.available` → 仍显示"生成"（生成会同时产出两域）；`cli.available === false` → "导出/导入到 Qoder/团队上传下载"全部禁用且 `hint` 非空（Review Focus ①）。
+- [x] **Step 1：写失败测试** —— `ActionsBar` 的可见性矩阵（用一个纯函数 `availableActions(state, cli, settings)` 承担，测试它）：`missing + cli.available` → 只有"生成"；`ready + changedCount>0` → "更新"+"重新生成"；`generating` → 只有"取消"；`failed + retriable` → "重试"；`failed + !retriable` → "重新生成"；`cards.missing && wiki.ready && cli.available` → 仍显示"生成"（生成会同时产出两域）；`cli.available === false` → "导出/导入到 Qoder/团队上传下载"全部禁用且 `hint` 非空（Review Focus ①）。
 
-- [ ] **Step 2：跑测试确认失败** → **Step 3：实现 `availableActions` + `ActionsBar`**（`Dialog` 二次确认文案含"会消耗 Qoder Credits，可能需要数十分钟"，确认按钮需真实点击）。
+- [x] **Step 2：跑测试确认失败** → **Step 3：实现 `availableActions` + `ActionsBar`**（`Dialog` 二次确认文案含"会消耗 Qoder Credits，可能需要数十分钟"，确认按钮需真实点击）。
 
-- [ ] **Step 4：worker 接 commands**，状态栏文本 `Wiki: <当前仓 wiki 状态>[ · <cards 状态>]`，多仓时取当前工作区；点击状态栏 → 面板切到首页并 `wiki.rescan`。`keybindings` 只给两个：`repo-wiki.refresh` 与 `repo-wiki.generate`（Qoder 面板本身无快捷键，除通知中心 `alt+T`，不凭空造一套）。
+- [x] **Step 4：worker 接 commands**，状态栏文本 `Wiki: <当前仓 wiki 状态>[ · <cards 状态>]`，多仓时取当前工作区；点击状态栏 → 面板切到首页并 `wiki.rescan`。`keybindings` 只给两个：`repo-wiki.refresh` 与 `repo-wiki.generate`（Qoder 面板本身无快捷键，除通知中心 `alt+T`，不凭空造一套）。
 
-- [ ] **Step 5：自动检查（不自动生成）** —— `autoCheck` 为真时按 `checkIntervalMinutes`（夹到 5–1440）用常驻 `setInterval` 复查当前工作区 HEAD，变化则把状态置 `stale` + `notifications.show` 一次（同一 commit 只提示一次，去重键 `notified:<repo>#<commit>`）；worker 需跨重启可靠时用 `automation.create`（cron）。测试断言：定时器回调**永不**调用 `RunManager.start`。
+- [x] **Step 5：自动检查（不自动生成）** —— `autoCheck` 为真时按 `checkIntervalMinutes`（夹到 5–1440）用常驻 `setInterval` 复查当前工作区 HEAD，变化则把状态置 `stale` + `notifications.show` 一次（同一 commit 只提示一次，去重键 `notified:<repo>#<commit>`）；worker 需跨重启可靠时用 `automation.create`（cron）。测试断言：定时器回调**永不**调用 `RunManager.start`。
 
-- [ ] **Step 6：跑 `orca plugin validate orca-repo-wiki`（期望通过，注意 `automation:write` 与 `engines.orca` 下限）+ `check`**（新增"未生成/生成中/失败"三个 `panel.check.ts` 场景）。
+- [x] **Step 6：跑 `orca plugin validate orca-repo-wiki`（期望通过，注意 `automation:write` 与 `engines.orca` 下限）+ `check`**（新增"未生成/生成中/失败"三个 `panel.check.ts` 场景）。
 
-- [ ] **Step 7：提交** `git commit -m "feat(repo-wiki): 操作按钮矩阵、二次确认、自动检查与状态栏"`
+- [x] **Step 7：提交** `git commit -m "feat(repo-wiki): 操作按钮矩阵、二次确认、自动检查与状态栏"`
+
+**实测修正（Task 19 完成后补记）：**
+1. 二次确认用面板内联 `Callout tone="warning"` + `确认开始`/`先不` 两个按钮，不是 `Dialog` —— 组件面（`.orca/types/orca/index.d.ts`）没有 Dialog/Modal；测试断言首次点击后 `wiki.run` 调用数为 0，必须真实二次点击才发请求。
+2. `availableActions` 落在新文件 `src/actions.ts`，由 `src/protocol.ts` 再导出，面板按钮 / 命令面板 / `wiki.run` 共用同一份判定。矩阵在计划之外补了 `generateCards`（wiki 已就绪、只缺卡片时不再重复跑整域生成）与 `openDir`。
+3. 未加 `automation:write` capability，也未用 `automation.create`：自动检查由 worker 内 `setInterval`（`checkIntervalMinutes` 夹到 5–1440、`unref()`）实现，避免新增能力声明；代价是 worker 不常驻时不跑，靠 `repo-wiki.check` 命令手动补。
+4. 通知只带文案 —— `notifications.show` 无 action/command 字段，点通知不能直达 Tab；跳面板走状态栏点击（`repo-wiki.refresh`）。
+5. `terminal.close` 需 Orca ≥1.4.259，`validate` 会警告：取消 Agent 生成前用 `orca.host.has('terminal.close')` 守门，`engines.orca` 下限保持 1.4.248。
+6. `openDir` 实现为在工作区终端 `ls -la .qoder/repowiki/<lang>`：`terminal.create` 无 `cwd` 参数，宿主也没有 reveal/show-panel API；语言段用 `/^[a-z0-9-]{1,16}$/i` 白名单过滤，防命令注入。
+7. 多加一条命令 `repo-wiki.check`（共 11 条），让自动检查可手动触发、可被测试覆盖。
+8. settings 键沿用既有 `wikiCliCommand`（不是计划里写的 `qoderCommand`），避免同一含义两个键；`fallbackToAgent` 为 false 时 `wiki.run` 直接返回原因文案。
+9. Task 20/21 未实现前，`repo-wiki.export/import/pull/upload` 四个命令与 `wiki.exchange` 显式回 `notWired`（不静默成功）。
+10. 修状态栏暴露的两个既有缺陷：`deriveLegacyStatus(state.status)` 传字符串恒返回 `missing`（新增 `legacyToDomain` 做单值→分域映射，`actions.ts` 同步复用）；`deriveDomainStatus` 原来要求 `baselineCommit !== head` 才算 stale，导致工作区未提交变更被判"已是最新"，现按 `changedCount > 0` 判 stale，并补测试钉住。
+11. 测试夹具补 `stampOfficialMeta()`：`seedWiki` 写的 `{version:1,pages:[]}` 被 `parseLegacy` 判成空目录 → 分域状态 `unreadable`，与 stale 场景不符，故按官方 `wiki_catalogs` + `wiki_repo.last_commit_id` 形状补一份带基线的 metadata。
 
 ---
 

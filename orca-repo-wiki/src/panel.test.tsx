@@ -17,6 +17,8 @@ const TAB_LABELS = ['首页', '概览', 'Repo Wiki 页面', '知识卡片']
 
 const cli: CliInfo = { available: false, command: 'qoder', version: null, checkedAt: 0 }
 
+const CLI_OK: CliInfo = { available: true, command: 'qoder', version: '1.0.0', checkedAt: 0 }
+
 function makeRun(overrides: Partial<RunView> = {}): RunView {
   return {
     state: 'running',
@@ -97,8 +99,8 @@ function makeState(overrides: Partial<WikiState> = {}): WikiState {
   }
 }
 
-function makeHome(repos: RepoSummary[]): HomeView {
-  return { repos, scanning: false, cli }
+function makeHome(repos: RepoSummary[], cliInfo: CliInfo = cli): HomeView {
+  return { repos, scanning: false, cli: cliInfo }
 }
 
 const TREE_NODES: WikiTreeNode[] = [
@@ -245,7 +247,20 @@ function hostFor(
           domains: { wiki: 'generating', cards: 'ready' }
         })
       },
-      'wiki.openPage': { opened: true }
+      'wiki.openPage': { opened: true },
+      'wiki.run': (input) => ({
+        started: true,
+        reason: null,
+        state: makeState({
+          status: 'generating',
+          generating: { terminalId: 'term-1', startedAt: 1000, kind: 'full' },
+          run: makeRun({ domain: input.domain as 'wiki' | 'cards', operation: input.op as 'generate' | 'update' | 'regenerate' }),
+          domains: { wiki: 'generating', cards: 'ready' }
+        })
+      }),
+      'wiki.cancel': () => ({ cancelled: true }),
+      'wiki.openDir': () => ({ opened: true, dir: '.qoder/repowiki/zh' }),
+      'wiki.exchange': () => ({ ok: true, message: '已导出到交换包' })
     }
   })
 }
@@ -539,6 +554,53 @@ test('shows stale changes and regenerates stale pages', async () => {
 
   const generateCall = requestsOf(host, 'wiki.generate')[0]
   assert.deepEqual(generateCall?.input, { kind: 'stale' })
+
+  await view.unmount()
+})
+
+test('the actions bar confirms a credit-consuming run before asking the worker', async () => {
+  const state = makeState({
+    status: 'stale',
+    changedFiles: ['src/api.ts'],
+    domains: { wiki: 'stale', cards: 'ready' }
+  })
+  const host = hostFor(state, makeHome([state.summary], CLI_OK))
+  const view = await mount(panel, { host })
+  const label = '更新 Wiki（1 个变更）'
+
+  assert.ok(view.find({ text: label }), '有变更时操作区给出更新入口')
+  await view.press({ text: label })
+  assert.equal(requestsOf(host, 'wiki.run').length, 0, '首次点击只出确认，不下发请求')
+  assert.ok(view.find({ text: /Credits/ }), '确认文案要交代 Credits 与耗时')
+
+  await view.press({ text: '确认开始' })
+  assert.deepEqual(requestsOf(host, 'wiki.run')[0]?.input, { op: 'update', domain: 'wiki', path: '/tmp/sample' })
+
+  await view.unmount()
+})
+
+test('the actions bar disables CLI-only actions and says why', async () => {
+  const state = makeState({ changedFiles: ['src/api.ts'] })
+  const view = await mount(panel, { host: hostFor(state, makeHome([state.summary])) })
+
+  assert.equal(view.find({ type: 'Button', text: '导出到 Qoder' })?.disabled, true)
+  assert.equal(view.find({ type: 'Button', text: '团队上传' })?.disabled, true)
+  assert.ok(view.find({ text: /未检测到 qoder CLI/ }), '禁用必须给出原因')
+  assert.equal(view.find({ type: 'Button', text: '刷新' })?.disabled, false)
+
+  await view.unmount()
+})
+
+test('a live run collapses the actions bar to cancel', async () => {
+  const state = makeState({ status: 'generating', run: makeRun(), domains: { wiki: 'generating', cards: 'ready' } })
+  const host = hostFor(state, makeHome([state.summary], CLI_OK))
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ text: '取消生成' }))
+  assert.equal(view.find({ text: '重新生成' }), null, '生成中不给任何写操作')
+
+  await view.press({ text: '取消生成' })
+  assert.deepEqual(requestsOf(host, 'wiki.cancel')[0]?.input, { path: '/tmp/sample', domain: 'wiki' })
 
   await view.unmount()
 })

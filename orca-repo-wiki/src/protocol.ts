@@ -22,6 +22,8 @@ export type {
 } from './status'
 export { CARD_CATEGORY_NAMES, RELATION_KINDS } from './repowiki-cards'
 export { ERROR_CODES, STATUS_LABEL, errorCopy, stageLabel, worseStatus } from './status'
+export { availableActions } from './actions'
+export type { ActionItem, ActionsSettings } from './actions'
 
 export type WikiStatus = 'missing' | 'ready' | 'stale' | 'generating'
 
@@ -202,6 +204,11 @@ declare module 'orca' {
     'wiki.openPage': {
       input: { path: string; relPath?: string; lang?: string; repo?: string }
       output: { opened: boolean }
+    },
+    /** 操作区"打开产物目录"：在终端里列出 .qoder/repowiki/{lang} */
+    'wiki.openDir': {
+      input: { path?: string; lang?: string } | undefined
+      output: { opened: boolean; dir: string }
     }
   }
   interface PluginPanelEvents {
