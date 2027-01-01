@@ -2,7 +2,20 @@ import { execFile } from 'node:child_process'
 import { cp, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
 import { join, relative } from 'node:path'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
-import type { WikiGenerating, WikiPageContent, WikiPageMeta, WikiState } from './protocol'
+import { pageContentFits } from './protocol'
+import type {
+  CardContent,
+  HomeView,
+  WikiGenerating,
+  WikiPageContent,
+  WikiPageMeta,
+  WikiState
+} from './protocol'
+import { buildWikiTree as _buildWikiTree } from './paths'
+import { discoverRepos, scanRepo } from './scan'
+import type { RepoSummary } from './scan'
+import type { Domain } from './status'
+import type { GitRunner } from './scan'
 import {
   collectChangedFiles,
   hashText,
@@ -373,7 +386,8 @@ function emptyState(language: string): WikiState {
     changedFiles: [],
     head: null,
     generating: null,
-    lastGeneratedAt: null
+    lastGeneratedAt: null,
+    summary: null
   }
 }
 
@@ -462,6 +476,65 @@ async function isGenerationDone(
   }
 }
 
+const gitRunner: GitRunner = (args, cwd) => git(cwd, [...args])
+
+let homeScanning = false
+
+/** 首页多仓视图：聚焦仓 + 工作区列表，逐个走 scanRepo（stamp 命中时不跑 git） */
+async function homeNow(orca: OrcaWorkerApi): Promise<HomeView> {
+  const settings = await readSettings(orca)
+  const store = await runStore(orca)
+  const cli = await ensureCli(orca, settings)
+  const focused = await resolveWorkspace(orca)
+  const lists = await orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
+  const found = discoverRepos([
+    focused ? [{ path: focused.path, branch: focused.branch ?? null }] : [],
+    (lists?.workspaces ?? []).map((item) => ({ path: item.path, branch: item.branch ?? null }))
+  ])
+  homeScanning = true
+  const repos: RepoSummary[] = []
+  try {
+    for (const entry of found) {
+      try {
+        repos.push(
+          await scanRepo(entry.path, {
+            branch: entry.branch,
+            git: gitRunner,
+            store,
+            lang: settings.language
+          })
+        )
+      } catch (error) {
+        logError(orca, 'wiki.home.scan', error)
+      }
+    }
+  } finally {
+    homeScanning = false
+  }
+  const pinned = new Set(store.pinned())
+  repos.sort(
+    (a, b) =>
+      Number(pinned.has(b.path)) - Number(pinned.has(a.path)) || a.name.localeCompare(b.name, 'zh')
+  )
+  const view: HomeView = { repos, scanning: false, cli }
+  orca.panels.post('wiki.home', { repos, scanning: view.scanning })
+  return view
+}
+
+async function pinRepo(orca: OrcaWorkerApi, path: string, pinned: boolean): Promise<HomeView> {
+  const store = await runStore(orca)
+  const wanted = normalizePath(path)
+  const ids = store.pinned().filter((item) => normalizePath(item) !== wanted)
+  if (pinned) ids.push(wanted)
+  store.setPinned(ids)
+  const summary = store.repos()[wanted]
+  if (summary) store.putRepo({ ...summary, pinned })
+  return homeNow(orca)
+}
+
+function notWired(name: string): never {
+  throw pluginError('action_failed', `${name} 还没接线`)}
+
 async function hasLiveRun(
   orca: OrcaWorkerApi,
   workspace: WorkspaceInfo,
@@ -474,9 +547,10 @@ async function hasLiveRun(
 
 async function computeState(
   orca: OrcaWorkerApi,
-  explicitDone?: { terminalId: string; at: number }
+  explicitDone?: { terminalId: string; at: number },
+  repoPath?: string
 ): Promise<{ state: WikiState; finished: boolean }> {
-  const workspace = await resolveWorkspace(orca)
+  const workspace = repoPath ? await workspaceForPath(orca, repoPath) : await resolveWorkspace(orca)
   const settings = await readSettings(orca)
   if (!workspace) return { state: emptyState(settings.language), finished: false }
 
@@ -551,6 +625,20 @@ async function computeState(
     await saveSnapshot(orca, workspace.id, snapshot)
   }
 
+  // 官方文件层的摘要（含运行态）；失败不影响旧面板字段
+  let summary: RepoSummary | null = null
+  try {
+    const store = await runStore(orca)
+    summary = await scanRepo(workspace.path, {
+      branch: workspace.branch ?? null,
+      git: gitRunner,
+      store,
+      lang: scan.language
+    })
+  } catch (error) {
+    logError(orca, 'wiki.summary.scan', error)
+  }
+
   const editedSet = new Set(snapshot.edited)
   const pages: WikiPageMeta[] = scan.pages.map((page) => ({
     path: page.path,
@@ -580,7 +668,10 @@ async function computeState(
       changedFiles: gitInfo.changedFiles,
       head: gitInfo.head,
       generating: snapshot.generating,
-      lastGeneratedAt: snapshot.lastGeneratedAt
+      lastGeneratedAt: snapshot.lastGeneratedAt,
+      summary,
+      run: summary?.wiki.run ?? null,
+      domains: summary ? { wiki: summary.wiki.status, cards: summary.cards.status } : null
     },
     finished
   }
@@ -929,11 +1020,25 @@ async function readPage(orca: OrcaWorkerApi, pagePath: string): Promise<WikiPage
   const page = scan.pages.find((item) => item.path === relativePath)
   if (!page) throw pluginError('action_failed', `Wiki page not found: ${relativePath}`)
   const snapshot = await loadSnapshot(orca, workspace.id)
+  const store = await runStore(orca)
+  const meta = await readRepowikiMeta(workspace.path, scan.language)
+  const node = meta
+    ? buildWikiTree(meta.catalogs).nodes.find((item) => item.relPath === relativePath)
+    : null
+  const fitted = pageContentFits(page.content)
+  const changed = new Set(store.repos()[normalizePath(workspace.path)]?.wiki.changedFiles ?? [])
+  const dependentFiles = node?.dependentFiles ?? []
   return {
     path: page.path,
     title: page.title,
-    content: page.content,
-    edited: snapshot?.edited.includes(page.path) ?? false
+    content: fitted.body,
+    edited: snapshot?.edited.includes(page.path) ?? false,
+    truncated: fitted.truncated,
+    dependentFiles,
+    stale: dependentFiles.some((file) => changed.has(file)),
+    nonStandard: meta ? meta.nonStandard : true,
+    nodeId: node?.id ?? null,
+    updatedAt: page.modifiedAt
   }
 }
 
@@ -1043,10 +1148,25 @@ async function finishGenerationForWorkspaceNow(
 
 export default function activate(orca: OrcaWorkerApi): void {
   api = orca
-  orca.panels.handle('wiki.state', async () => refresh(orca))
-  orca.panels.handle('wiki.refresh', async () => refresh(orca))
+  orca.panels.handle('wiki.state', async (input) => refresh(orca, undefined, input?.path))
+  orca.panels.handle('wiki.refresh', async (input) => refresh(orca, undefined, input?.path))
+  orca.panels.handle('wiki.home', async () => homeNow(orca))
+  orca.panels.handle('wiki.rescan', async () => homeNow(orca))
+  orca.panels.handle('wiki.pin', async (input) => pinRepo(orca, input.path, input.pinned))
   orca.panels.handle('wiki.page', async (input) => readPage(orca, input.path))
   orca.panels.handle('wiki.generate', async (input) => startGeneration(orca, input?.kind))
+  orca.panels.handle('wiki.regeneratePage', async (input) => {
+    const store = await runStore(orca)
+    const lang = input.lang
+    const node = (store.tree(keyOf(input.path, null, lang)) ?? []).find((item) => item.id === input.nodeId)
+    if (!node || !node.relPath) return { dispatched: false, reason: '找不到该页面' }
+    const current = await readText(join(repowikiRoot(input.path), lang, node.relPath)) ?? ''
+    return regeneratePage({ path: input.path, lang, node, current })
+  })
+  orca.panels.handle('wiki.card', async () => notWired('wiki.card'))
+  orca.panels.handle('wiki.run', async () => notWired('wiki.run'))
+  orca.panels.handle('wiki.cancel', async () => notWired('wiki.cancel'))
+  orca.panels.handle('wiki.exchange', async () => notWired('wiki.exchange'))
   orca.panels.handle('wiki.openPage', async (input) => openPageInEditor(orca, input.path))
 
   orca.commands.register('repo-wiki.generate', async () => {

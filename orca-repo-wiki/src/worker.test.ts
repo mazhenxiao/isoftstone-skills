@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
@@ -532,4 +532,63 @@ test('does not dispatch a page regeneration when the fallback is off', async () 
   } finally {
     await rm(repo, { recursive: true, force: true })
   }
+})
+
+// 夹具复制到 git 仓外：否则 scanRepo 探到的是本仓库的 HEAD 与工作区状态，状态会随提交历史漂移
+test('home, pin and the single-repo state read the official file layer', async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), 'repo-wiki-home-'))
+  const fixture = join(sandbox, 'official-repo')
+  await cp(new URL('../test/fixtures/official-repo', import.meta.url).pathname, fixture, { recursive: true })
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: WORKSPACE_ID,
+        branch: 'main',
+        displayName: 'official-repo',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: WORKSPACE_ID, kind: 'worktree', name: 'official-repo', path: fixture, branch: 'main', hostId: 'local' }
+        ],
+        truncated: false
+      }
+    }
+  })
+  const workerHandle = await mountWorker(worker, { host })
+
+  const home = await workerHandle.request('wiki.home')
+  assert.equal(home.repos.length, 1)
+  assert.equal(home.repos[0].name, 'official-repo')
+  assert.equal(home.repos[0].wiki.pageCount, 4)
+  assert.equal(home.repos[0].cards.status, 'ready')
+  assert.equal(home.repos[0].cardCount, 7)
+  assert.equal(home.repos[0].pinned, false)
+  // 实测：本机 qodercli 没有 wiki 子命令，未配置 CLI 时首页必须如实报"不可用"
+  assert.equal(home.cli.available, false)
+  assert.equal(home.scanning, false)
+
+  const pinned = await workerHandle.request('wiki.pin', { path: fixture, pinned: true })
+  assert.equal(pinned.repos[0].pinned, true)
+  const unpinned = await workerHandle.request('wiki.pin', { path: fixture, pinned: false })
+  assert.equal(unpinned.repos[0].pinned, false)
+
+  const state = await workerHandle.request('wiki.state', { path: fixture })
+  assert.equal(state.summary?.wiki.status, 'ready')
+  assert.equal(state.summary?.cardModuleCount, 4)
+  assert.deepEqual(state.domains, { wiki: 'ready', cards: 'ready' })
+  assert.equal(state.run, null)
+
+  const page = await workerHandle.request('wiki.page', { path: 'content/概述.md' })
+  assert.equal(page.truncated, false)
+  assert.match(page.content, /项目概览/)
+  assert.equal(page.nonStandard, false)
+  assert.equal(page.nodeId, 'c_overview')
+  assert.deepEqual(page.dependentFiles, ['README.md', 'pom.xml'])
+
+  const big = await workerHandle.request('wiki.page', { path: 'content/架构设计/架构设计.md' })
+  assert.equal(big.truncated, false)
+
+  await workerHandle.deactivate()
+  await rm(sandbox, { recursive: true, force: true })
 })

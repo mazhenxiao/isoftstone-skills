@@ -1,5 +1,27 @@
 // The panel <-> worker contract, declared once: src/panel.tsx and src/worker.ts both read it.
+// 视图类型一律 re-export 自契约/索引/扫描层，面板与 worker 不可能读到两套字段面。
 export {}
+
+import type { CliInfo } from './cli'
+import type { CardsDomain, CardRelation } from './repowiki-cards'
+import type { RepoSummary } from './scan'
+import type { Domain, DomainStatus, Operation, RunView } from './status'
+
+export type { CliInfo } from './cli'
+export type { CardItem, CardModule, CardRelation } from './repowiki-cards'
+export type { DomainSummary, RepoSummary } from './scan'
+export type {
+  Domain,
+  DomainStatus,
+  ErrorCopy,
+  LegacyStatus,
+  Operation,
+  RunStage,
+  RunState,
+  RunView
+} from './status'
+export { CARD_CATEGORY_NAMES, RELATION_KINDS } from './repowiki-cards'
+export { ERROR_CODES, STATUS_LABEL, errorCopy, stageLabel } from './status'
 
 export type WikiStatus = 'missing' | 'ready' | 'stale' | 'generating'
 
@@ -33,6 +55,11 @@ export interface WikiState {
   head: string | null
   generating: WikiGenerating | null
   lastGeneratedAt: number | null
+  /** 官方文件层的单仓摘要；旧字段留给旧面板，新视角一律读这里 */
+  summary: RepoSummary | null
+  /** 当前分区的运行态（CLI 或 Agent 兜底登记的那条） */
+  run?: RunView | null
+  domains?: Record<Domain, DomainStatus> | null
 }
 
 export interface WikiPageContent {
@@ -40,20 +67,84 @@ export interface WikiPageContent {
   title: string
   content: string
   edited: boolean
+  /** 超过面板预算时为 true，content 是截断后的正文 */
+  truncated: boolean
+  dependentFiles: string[]
+  stale: boolean
+  nonStandard: boolean
+  nodeId?: string | null
+  updatedAt?: number | null
+}
+
+export interface CardContent {
+  id: string
+  title: string
+  cardType: string
+  categoryLabel: string
+  body: string
+  truncated: boolean
+  modulePath: string | null
+  parents: string[]
+  children: string[]
+  relations: CardRelation[]
+}
+
+/** 面板一次能吃的正文上限（宿主对单次 event/post 有体积限制，超了先截断并标注） */
+export const PAGE_LIMIT = 65536
+
+export function pageContentFits(text: string): { body: string; truncated: boolean } {
+  const body = typeof text === 'string' ? text : ''
+  if (body.length <= PAGE_LIMIT) return { body, truncated: false }
+  let cut = PAGE_LIMIT
+  const tail = body.charCodeAt(cut - 1)
+  // 高位代理正好压在上限时，切在这里会留下半个 emoji
+  if (tail >= 0xd800 && tail <= 0xdbff) cut -= 1
+  return { body: body.slice(0, cut), truncated: true }
+}
+
+export interface HomeView {
+  repos: RepoSummary[]
+  scanning: boolean
+  cli: CliInfo
 }
 
 declare module 'orca' {
   interface PluginRequests {
-    'wiki.state': { output: WikiState }
-    'wiki.refresh': { output: WikiState }
-    'wiki.page': { input: { path: string }; output: WikiPageContent }
+    /** 首页多仓卡片墙 */
+    'wiki.home': { output: HomeView }
+    /** 旧名保留：形状改为单仓详情，path 省略时用聚焦工作区 */
+    'wiki.state': { input: { path?: string } | undefined; output: WikiState }
+    'wiki.refresh': { input: { path?: string } | undefined; output: WikiState }
+    'wiki.rescan': { input: { path?: string } | undefined; output: HomeView }
+    'wiki.pin': { input: { path: string; pinned: boolean }; output: HomeView }
+    'wiki.page': {
+      input: { path: string; lang?: string; nodeId?: string }
+      output: WikiPageContent
+    }
+    'wiki.card': { input: { path: string; lang: string; cardId: string }; output: CardContent }
+    'wiki.run': {
+      input: { path?: string; op: Operation; domain: Domain }
+      output: { started: boolean; reason: string | null; state: WikiState | null }
+    }
+    'wiki.cancel': { input: { path?: string; domain: Domain }; output: { cancelled: boolean } }
+    'wiki.exchange': {
+      input: { path?: string; action: 'export' | 'import' | 'upload' | 'download'; source?: string }
+      output: { ok: boolean; message: string }
+    }
     'wiki.generate': {
       input: { kind?: 'full' | 'stale' } | undefined
       output: { terminalId: string | null; state: WikiState }
     }
-    'wiki.openPage': { input: { path: string }; output: { opened: boolean } }
+    'wiki.regeneratePage': {
+      input: { path: string; lang: string; nodeId: string }
+      output: { dispatched: boolean; reason: string | null }
+    }
+    /** 旧调用只给页面路径（聚焦仓）；新调用给仓路径 + relPath */
+    'wiki.openPage': { input: { path: string; relPath?: string; lang?: string }; output: { opened: boolean } }
   }
   interface PluginPanelEvents {
     'wiki.state': WikiState
+    'wiki.home': HomeView
+    'wiki.run': { key: string; run: RunView | null }
   }
 }

@@ -525,13 +525,20 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
   ```
   `WikiPageContent` 增加 `truncated: boolean; dependentFiles: string[]; stale: boolean; nonStandard: boolean`；新增 `CardContent { id, title, cardType, categoryLabel, body, truncated, parents: string[], children: string[], relations: CardRelation[] }`。
 
-- [ ] **Step 1：写失败测试** —— `pageContentFits`：输入 70000 字符 → `truncated===true` 且 `body.length <= 65536`；输入 1000 字符 → `truncated===false` 且原样返回（不得在 UTF-16 代理对中间切——断言 `body` 末尾不是孤立高位代理：`!/[\uD800-\uDBFF]$/.test(body)`）。
+- [x] **Step 1：写失败测试** —— `pageContentFits`：输入 70000 字符 → `truncated===true` 且 `body.length <= 65536`；输入 1000 字符 → `truncated===false` 且原样返回（不得在 UTF-16 代理对中间切——断言 `body` 末尾不是孤立高位代理：`!/[\uD800-\uDBFF]$/.test(body)`）。
 
-- [ ] **Step 2：跑测试确认失败** → **Step 3：实现 `pageContentFits`** → **Step 4：跑测试确认通过**。
+- [x] **Step 2：跑测试确认失败** → **Step 3：实现 `pageContentFits`** → **Step 4：跑测试确认通过**。
 
-- [ ] **Step 5：worker 侧注册全部请求**，逐个先返回"未接线"错误对象以外的一次真实实现（本 Task 只接 `wiki.home`、`wiki.state`、`wiki.pin`；其余留给对应 Task）；跑 `orca plugin validate` + `orca plugin test` 通过。
+- [x] **Step 5：worker 侧注册全部请求**，逐个先返回"未接线"错误对象以外的一次真实实现（本 Task 只接 `wiki.home`、`wiki.state`、`wiki.pin`；其余留给对应 Task）；跑 `orca plugin validate` + `orca plugin test` 通过。
 
-- [ ] **Step 6：提交** `git commit -m "feat(repo-wiki): 扩展 panel-worker 协议并接入首页状态请求"`
+- [x] **Step 6：提交** `git commit -m "feat(repo-wiki): 扩展 panel-worker 协议并接入首页状态请求"`
+
+> **实测修正（Task 14）**：
+> - 形状保持向后兼容，不一刀切改面板：`wiki.state`/`wiki.rescan` 收 `{path?}`，`wiki.page` 仍收页面相对路径 `{path, lang?, nodeId?}`（按焦点仓库解析），`wiki.openPage` 收 `{path, relPath?}`；只有新请求（`wiki.home/wiki.pin/wiki.regeneratePage`）按计划用 `path` 入参。
+> - `WikiState` 增加必填 `summary: RepoSummary | null` 与可选 `run`/`domains`，让概览页一次请求拿到"文件层扫描 + 运行态"，不必再发 `wiki.home`。
+> - 本 Task 真实接线：`wiki.home / wiki.state / wiki.refresh / wiki.rescan / wiki.pin / wiki.page / wiki.generate / wiki.regeneratePage / wiki.openPage`；`wiki.card / wiki.run / wiki.cancel / wiki.exchange` 统一 `notWired()` 抛 `action_failed`，留给 Task 18/19/21/22。
+> - `PAGE_LIMIT = 65536`；代理对保护是"末位若是高位代理就退一格"，所以整页正好压线时 `body.length` 会是 `PAGE_LIMIT - 1`。
+> - 首页扫描在 `wiki.home` 里现扫（`discoverRepos` 只取焦点仓 + `workspace.list`），并把 `cli` 探测结果一起回传；`home.scanning` 由 `homeScanning` 闸门保证并发只扫一次。
 
 ### Task 15: Panel Tabs 骨架与概览视角
 
