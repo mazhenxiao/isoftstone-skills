@@ -605,16 +605,28 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
 - Modify: `src/worker.ts`（`wiki.card`）
 - Test: `src/panel.test.tsx`、`src/worker.test.ts`
 
-- [ ] **Step 1：写失败测试** —— 断言 `wiki.card` 返回的 `parents`（`version_of`/`depends_on` 的上游）、`children`（`module_card` 反向）、`relations` 按 `kind` 分组；卡片正文里的自定义锚点不进正文而在 `categoryLabel` 呈现；`cards.status === 'missing'` 时 `CardsView` 渲染"知识卡未生成"空态（Review Focus ②）。
+- [x] **Step 1：写失败测试** —— 断言 `wiki.card` 返回的 `parents`（`version_of`/`depends_on` 的上游）、`children`（`module_card` 反向）、`relations` 按 `kind` 分组；卡片正文里的自定义锚点不进正文而在 `categoryLabel` 呈现；`cards.status === 'missing'` 时 `CardsView` 渲染"知识卡未生成"空态（Review Focus ②）。
 
-- [ ] **Step 2：跑测试确认失败**。
+- [x] **Step 2：跑测试确认失败**。
 
-- [ ] **Step 3：实现** —— 模块 `Tree`（`parentPath` 组树）+ 卡片 `List`（标题 + 摘要 + 类别 `Badge`）+ 详情区自绘 tab 条（可开多个卡片、逐个关闭）；关系区显示 `depends_on / related_to / version_of / similar_to` 四组，`reason` 存在时以 `Text tone:"muted"` 附注；顶部保留 `SearchInput`（本地过滤标题+摘要，未生成时 `disabled`）。
+- [x] **Step 3：实现** —— 模块 `Tree`（`parentPath` 组树）+ 卡片 `List`（标题 + 摘要 + 类别 `Badge`）+ 详情区自绘 tab 条（可开多个卡片、逐个关闭）；关系区显示 `depends_on / related_to / version_of / similar_to` 四组，`reason` 存在时以 `Text tone:"muted"` 附注；顶部保留 `SearchInput`（本地过滤标题+摘要，未生成时 `disabled`）。
 
-- [ ] **Step 4：跑 `orca plugin test` + `check` 通过**。
+- [x] **Step 4：跑 `orca plugin test` + `check` 通过**。
 
-- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 知识卡片视角（模块树 / 卡片详情 / 关系）"`
+- [x] **Step 5：提交** `git commit -m "feat(repo-wiki): 知识卡片视角（模块树 / 卡片详情 / 关系）"`
 
+**实测修正（Task 17 落地时确认）**
+
+- 计划只列了 `wiki.card`，但模块树与卡片列表需要整份文件层快照，故新增 `wiki.cards`
+  （`{path?, lang?}` → `CardsViewResult`）；`wiki.card` 仍按 `{path, lang, cardId}` 取单张卡片正文。
+- 状态口径与首页/概览一致：`wiki.cards` 先跑 `scanRepo` 取 `summary.cards.status`，正文数据一律现读
+  `readCardsDomain`，不取索引缓存（缓存里的 `dir_name`/`relPath` 是仓库自带内容，不可信）。
+- `dir_name` 不可信 ⇒ 新增 `repowiki-fs.knowledgeFilePath()`，relPath 先 resolve 再断言落在
+  `knowledge/<lang>/` 内；跨语言目录（zh 视角指 en）也判为越界，宁可显示"正文缺失"。
+- 宿主没有 `SearchInput` 组件，用 `Input type="search"`；`Text` 也没有 `tone:"muted"`，附注一律 `muted` 属性。
+- 自定义类别锚点（`## 标题 <!-- category:my_aspect -->`）从正文剔除，只并进 `categoryLabel`
+  （如 `概述 · my_aspect`）；`truncated` 只表示正文超预算，正文文件缺失另有文案，两个口径不混用。
+- `parents`/`children` 只收能在模块表里解析到的路径，悬空目标（`unknown-target`）留在 `relations` 中如实展示。
 ### Task 18: 首页多仓卡片墙
 
 **Files:**
