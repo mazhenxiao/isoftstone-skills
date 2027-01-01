@@ -406,7 +406,7 @@ function actionList(state: WikiState | null, home: HomeData | null): ActionItem[
   return availableActions(state, home?.cli ?? NO_CLI)
 }
 
-async function runAction(key: string): Promise<void> {
+async function runAction(key: string, confirmed = false): Promise<void> {
   const state = read(stateAtom)
   const repo = currentRepo(state)
   set(errorMessageAtom, null)
@@ -429,6 +429,7 @@ async function runAction(key: string): Promise<void> {
     if (exchange) {
       const result = await plugin.request('wiki.exchange', {
         action: exchange,
+        ...(confirmed ? { confirmed: true } : {}),
         ...(repo ? { path: repo } : {})
       })
       if (!result.ok) set(errorMessageAtom, result.message)
@@ -680,7 +681,7 @@ export default function Panel() {
           pending={read(pendingActionAtom)}
           confirmKey={read(confirmActionAtom)}
           onAction={pressAction}
-          onConfirm={() => void runAction(read(confirmActionAtom) ?? '')}
+          onConfirm={() => void runAction(read(confirmActionAtom) ?? '', true)}
           onDiscard={() => set(confirmActionAtom, null)}
         />
       ) : null}

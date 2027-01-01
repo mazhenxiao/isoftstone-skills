@@ -7,6 +7,7 @@
 // 三个文件（bg.mjs / daemon.mjs / main.cjs）里都搜不到 export-hash / exportHash：
 // 当前版本的导入侧不校验每模块目录的哈希文件，设计文档里担心的"插件手写的目录被静默拒绝"不成立，
 // 因此导入可以继续走 node:fs 拼接，不必退化成"只让 Qoder 自己 sync --export"。
+// 团队上传/下载走 `qoder wiki sync <upload|download>`：这会碰共享空间，所以未确认不放行。
 // 官方导出根目录是仓库内的 .knowledge/exports，本插件不占它，zip 落在 $TMPDIR/repo-wiki-exchange。
 // 另外：导出只打文件层的包，绝不在点击时代跑 `qoder wiki sync --export`（那是需要用户先点头的 CLI 动作）。
 import { spawn } from 'node:child_process'
@@ -15,6 +16,7 @@ import { cp, mkdir, readdir, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, resolve, sep } from 'node:path'
 import { repowikiRoot } from './repowiki-fs'
+import { errorCopy } from './status'
 
 export interface ExchangeResult {
   ok: boolean
@@ -194,4 +196,73 @@ export async function importPackage(
       ? nested
       : work
   return copyExportFrom(repoPath, root, lang)
+}
+
+interface CliLike {
+  available: boolean
+  command: string
+}
+
+export type TeamAction = 'upload' | 'download'
+
+export interface TeamOptions {
+  /** 面板上真的点过"确认开始" */
+  confirmed?: boolean
+  /** 设置里的"生成完成后自动上传" */
+  uploadAfterGenerate?: boolean
+  /** 注入以便测试断言 argv，而不真起进程 */
+  run?: (argv: readonly string[]) => Promise<{ code: number; tail: string }>
+}
+
+export function teamArgv(
+  cli: { command: string },
+  repoPath: string,
+  action: TeamAction,
+  branch: string,
+  lang: string
+): string[] {
+  return [
+    cli.command,
+    'wiki',
+    'sync',
+    '--repo',
+    repoPath,
+    action,
+    '--branch',
+    branch,
+    '--language',
+    lang
+  ]
+}
+
+/** 团队同步：下载把共享空间的产物拉到本地文件层，上传反向；两者都要 git 远端 */
+export async function teamAction(
+  cli: CliLike,
+  repoPath: string,
+  action: TeamAction,
+  branch: string | null,
+  lang: string,
+  options: TeamOptions = {}
+): Promise<ExchangeResult> {
+  const locale = cleanLang(lang)
+  if (!locale) return { ok: false, message: '语言代码不合法' }
+  if (!branch) {
+    return { ok: false, message: errorCopy('repoWikiPullNoGitRemote')?.text ?? '仓库没有配置远端' }
+  }
+  if (!cli.available) {
+    return { ok: false, message: `未检测到 ${cli.command} wiki 子命令，团队同步不可用` }
+  }
+  if (action === 'upload' && !options.confirmed && !options.uploadAfterGenerate) {
+    return { ok: false, message: '团队上传会改动共享空间，需要先确认' }
+  }
+  const runner = options.run ?? ((argv: readonly string[]) => run(argv))
+  const result = await runner(teamArgv(cli, repoPath, action, branch, locale))
+  if (result.code !== 0) {
+    const label = action === 'upload' ? '上传' : '下载'
+    return { ok: false, message: `团队${label}未生效：${result.tail.trim() || `退出码 ${result.code}`}` }
+  }
+  return {
+    ok: true,
+    message: action === 'upload' ? '已上传到团队空间' : '已从团队空间下载最新产物'
+  }
 }

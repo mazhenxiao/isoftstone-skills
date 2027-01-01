@@ -740,12 +740,21 @@ git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
 - Modify: `src/exchange.ts`、`src/worker.ts`
 - Test: `src/exchange.test.ts`
 
-- [ ] **Step 1：写失败测试** —— 断言 `teamAction(cli, repoPath, 'upload'|'download', branch, lang)` 拼出的 argv 严格为 `['wiki','sync','--repo',repoPath, action, '--branch',branch, '--language',lang]`；`branch === null`（非 git）时返回 `{ok:false, message: errorCopy('repoWikiPullNoGitRemote').text}` 且不 spawn；`upload` 前要求 `settings.uploadAfterGenerate` 或显式确认（测试断言未经确认时 `ok:false, message` 含"确认"）。
+- [x] **Step 1：写失败测试** —— 断言 `teamAction(cli, repoPath, 'upload'|'download', branch, lang)` 拼出的 argv 严格为 `['wiki','sync','--repo',repoPath, action, '--branch',branch, '--language',lang]`；`branch === null`（非 git）时返回 `{ok:false, message: errorCopy('repoWikiPullNoGitRemote').text}` 且不 spawn；`upload` 前要求 `settings.uploadAfterGenerate` 或显式确认（测试断言未经确认时 `ok:false, message` 含"确认"）。
 
-- [ ] **Step 2：跑测试确认失败** → **Step 3：实现** → **Step 4：跑测试确认通过**（下载完成后强制 `wiki.rescan` 该仓）。
+- [x] **Step 2：跑测试确认失败** → **Step 3：实现** → **Step 4：跑测试确认通过**（下载完成后强制 `wiki.rescan` 该仓）。
 
-- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 团队上传与下载（经 qoder wiki sync）"`
+- [x] **Step 5：提交** `git commit -m "feat(repo-wiki): 团队上传与下载（经 qoder wiki sync）"`
 
+**实测修正（Task 21 完成后补记）：**
+1. `teamAction` 的守卫顺序定为 语言 → 分支 → CLI → 确认：非 git 仓库先回 `repoWikiPullNoGitRemote`（"仓库没有配置远端"），
+   没配 `wikiCliCommand` 时回 `未检测到 … wiki 子命令，团队同步不可用`，两种情况都不起进程（测试用 `spawns.length === 0` 钉住）。
+2. 团队动作真的接进 worker：`exchangeRequested` 把 `upload`/`download` 转给 `teamExchange(orca, action, path, confirmed)`，
+   成功后先 `homeNow(orca, { wait: true, only: repo })`（就是 Step 4 要的强制重扫该仓）再 `refresh`，下载回来的文件层立刻反映到界面。
+3. `wiki.exchange` 入参加 `confirmed?: boolean`，只有面板二次确认按钮会带 `true`；`availableActions` 给 `upload` 配了
+   `TEAM_CONFIRM`（交代"会覆盖团队共享空间里别人拉到的那一版"），与 Credits 确认并列但文案不同口径。
+4. **默认 `uploadAfterGenerate: true` 会让命令面板的 `repo-wiki.upload` 跳过确认直接上传**——这条按计划原文保留（命令是人主动敲的，
+   视为授权），但 worker 测试把该设置显式关掉来验证"未经确认不放行"，避免默认值把确认逻辑测成哑谜。
 ### Task 22: 人工编辑保护与页面编辑
 
 **Files:**

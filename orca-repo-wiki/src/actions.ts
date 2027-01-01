@@ -24,6 +24,7 @@ export interface ActionsSettings {
 }
 
 const CREDIT_CONFIRM = '这会调用 Qoder 生成，消耗 Qoder Credits，全量重建可能需要数十分钟。确认继续？'
+const TEAM_CONFIRM = '这会把本仓当前产物覆盖到团队共享空间，其他人拉到的就是这一版。确认继续？'
 const NO_CLI = '未检测到 qoder CLI，此操作只能走 CLI'
 
 function item(
@@ -104,7 +105,11 @@ export function availableActions(
         hint: cli.available ? null : NO_CLI
       }),
       item('pull', '团队下载', 'cloud', 'neutral', { enabled: teamEnabled, hint: teamEnabled ? null : teamHint }),
-      item('upload', '团队上传', 'upload', 'neutral', { enabled: teamEnabled, hint: teamEnabled ? null : teamHint }),
+      item('upload', '团队上传', 'upload', 'neutral', {
+        enabled: teamEnabled,
+        hint: teamEnabled ? null : teamHint,
+        confirm: TEAM_CONFIRM
+      }),
       item('openDir', '打开产物目录', 'folder', 'neutral')
     )
   }

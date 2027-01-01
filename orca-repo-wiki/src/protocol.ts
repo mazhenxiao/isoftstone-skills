@@ -189,7 +189,13 @@ declare module 'orca' {
     }
     'wiki.cancel': { input: { path?: string; domain: Domain }; output: { cancelled: boolean } }
     'wiki.exchange': {
-      input: { path?: string; action: 'export' | 'import' | 'upload' | 'download'; source?: string }
+      input: {
+        path?: string
+        action: 'export' | 'import' | 'upload' | 'download'
+        source?: string
+        /** 团队上传会改共享空间，只有面板确认按钮会带 true */
+        confirmed?: boolean
+      }
       output: { ok: boolean; message: string }
     }
     'wiki.generate': {

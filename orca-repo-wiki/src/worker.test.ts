@@ -1,5 +1,5 @@
 import { execFile } from 'node:child_process'
-import { chmod, cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { chmod, cp, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { assert, hostError, mockHost, mountWorker, test } from 'orca/testing'
@@ -136,6 +136,56 @@ test('reports missing wiki when workspace has none', async () => {
     assert.deepEqual(state.pages, [])
     await workerHandle.deactivate()
   } finally {
+    await rm(repo, { recursive: true, force: true })
+  }
+})
+
+// Task 21：团队上传/下载经 `qoder wiki sync`；上传必须先确认，下载成功后要重扫该仓。
+test('team sync refuses an unconfirmed upload and rescans after a download', async () => {
+  const repo = await initRepo()
+  const scratch = await mkdtemp(join(tmpdir(), 'repo-wiki-team-'))
+  const log = join(scratch, 'calls.log')
+  let cli: { dir: string; file: string } | null = null
+  try {
+    await seedWiki(repo)
+    await commitAll(repo, 'init wiki')
+    await stampOfficialMeta(repo)
+    cli = await fakeCli([
+      'if [ "$1" = "--version" ]; then echo "fake-qoder 9.9.9"; exit 0; fi',
+      `echo "$*" >> "${log}"`,
+      `for arg in "$@"; do if [ "$arg" = "download" ]; then printf '# Team\\n' > "${repo}/.qoder/repowiki/zh/content/team.md"; fi; done`,
+      'exit 0'
+    ].join('\n'))
+    // 关掉"生成后自动上传"，团队上传才只剩显式确认这一条放行路径
+    const host = hostFor(repo, {}, { settings: { wikiCliCommand: cli.file, uploadAfterGenerate: false } })
+    const workerHandle = await mountWorker(worker, { host })
+    await workerHandle.request('wiki.state')
+
+    const cold = await workerHandle.request('wiki.exchange', { action: 'upload' })
+    assert.equal(cold.ok, false)
+    assert.match(cold.message, /确认/)
+    assert.deepEqual((await readdir(scratch)).filter((n) => n === 'calls.log'), [], '未经确认不该起进程')
+
+    const up = await workerHandle.request('wiki.exchange', { action: 'upload', confirmed: true })
+    assert.equal(up.ok, true, up.message)
+    assert.match(
+      await readFile(log, 'utf8'),
+      /wiki sync --repo .* upload --branch main --language zh/
+    )
+
+    const down = await workerHandle.request('wiki.exchange', { action: 'download' })
+    assert.equal(down.ok, true, down.message)
+    const state = await workerHandle.request('wiki.state')
+    assert.equal(
+      state.pages.some((page) => page.path === 'content/team.md'),
+      true,
+      '下载后要重扫文件层'
+    )
+
+    await workerHandle.deactivate()
+  } finally {
+    if (cli) await rm(cli.dir, { recursive: true, force: true })
+    await rm(scratch, { recursive: true, force: true })
     await rm(repo, { recursive: true, force: true })
   }
 })
@@ -1066,9 +1116,10 @@ test('wiki.exchange exports a package and imports one back', async () => {
       /交换包版本/
     )
 
-    const team = await workerHandle.request('wiki.exchange', { action: 'upload' })
+    // 没配 wikiCliCommand 时团队动作只报错，不会偷偷起进程
+    const team = await workerHandle.request('wiki.exchange', { action: 'upload', confirmed: true })
     assert.equal(team.ok, false)
-    assert.match(team.message, /还没接线/)
+    assert.match(team.message, /团队同步不可用/)
 
     await workerHandle.deactivate()
   } finally {

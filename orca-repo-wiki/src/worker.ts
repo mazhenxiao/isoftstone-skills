@@ -28,7 +28,7 @@ import {
 } from './wiki-core'
 import { buildGenerationGuide, buildGenerationPrompt, buildPageRegenerationPrompt, guidePath } from './prompt'
 import { deriveLegacyStatus, errorCopy, legacyToDomain, STATUS_LABEL } from './status'
-import { exchangeDir, importPackage, zipExport } from './exchange'
+import { exchangeDir, importPackage, teamAction, zipExport } from './exchange'
 import { IndexStore, keyOf, splitRunId, syncKv } from './index-store'
 import { RunManager } from './run-manager'
 import type { RunKey } from './run-manager'
@@ -1676,13 +1676,18 @@ async function openArtifactDir(
   return { opened: true, dir }
 }
 
-/** 交换包动作：导出＝打包（CLI 可用时先让 Qoder 自己导出补齐），导入＝并回文件层 */
+/** 交换包动作：导出＝只打文件层的包，导入＝并回文件层，团队动作＝经 CLI 同步共享空间 */
 async function exchangeRequested(
   orca: OrcaWorkerApi,
-  input: { path?: string; action: 'export' | 'import' | 'upload' | 'download'; source?: string }
+  input: {
+    path?: string
+    action: 'export' | 'import' | 'upload' | 'download'
+    source?: string
+    confirmed?: boolean
+  }
 ): Promise<{ ok: boolean; message: string }> {
   if (input.action === 'upload' || input.action === 'download') {
-    return teamExchange(orca, input.action, input.path)
+    return teamExchange(orca, input.action, input.path, input.confirmed)
   }
   const settings = await readSettings(orca)
   const workspace = await targetWorkspace(orca, input.path)
@@ -1702,16 +1707,27 @@ async function exchangeRequested(
   return { ok: result.ok, message: result.message }
 }
 
-/** Task 21 之前，团队动作只说明缺什么，不假装成功 */
+/** 团队同步：真的起了 `qoder wiki sync` 才重扫该仓，下载回来的产物要立刻反映到界面 */
 async function teamExchange(
   orca: OrcaWorkerApi,
   action: 'upload' | 'download',
-  path?: string
+  path?: string,
+  confirmed?: boolean
 ): Promise<{ ok: boolean; message: string }> {
-  void orca
-  void action
-  void path
-  return { ok: false, message: '团队上传/下载还没接线' }
+  const settings = await readSettings(orca)
+  const workspace = await targetWorkspace(orca, path)
+  if (!workspace) return { ok: false, message: '没有聚焦的工作区' }
+  const raw = String(settings.language ?? 'zh').trim()
+  const lang = LANGUAGE_TOKEN.test(raw) ? raw : 'zh'
+  const cli = await ensureCli(orca, settings)
+  const result = await teamAction(cli, workspace.path, action, workspace.branch ?? null, lang, {
+    confirmed,
+    uploadAfterGenerate: settings.uploadAfterGenerate
+  })
+  if (!result.ok) return { ok: false, message: result.message }
+  await homeNow(orca, { wait: true, only: workspace.path })
+  await refresh(orca, undefined, workspace.path, lang)
+  return { ok: true, message: result.message }
 }
 
 let checkTimer: ReturnType<typeof setInterval> | null = null
@@ -1811,7 +1827,7 @@ export default function activate(orca: OrcaWorkerApi): void {
     const result = await openArtifactDir(orca)
     return `Repo Wiki：已在终端进入 ${result.dir}`
   })
-  // 导出/导入已接交换包；团队上传下载在 Task 21 接线，先如实回原因
+  // 命令面板与操作区共用同一条入口；团队动作的确认也只在面板按钮上给
   for (const action of ['export', 'import', 'pull', 'upload'] as const) {
     orca.commands.register(`repo-wiki.${action}`, async () => {
       const result = await exchangeRequested(orca, {
