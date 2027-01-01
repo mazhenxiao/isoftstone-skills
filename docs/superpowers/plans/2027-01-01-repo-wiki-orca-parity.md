@@ -1,0 +1,703 @@
+# Orca Repo Wiki 1:1 复刻实施计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 把 `orca-repo-wiki/` 从"页面平铺列表 + 派发 Agent"升级为 Qoder Repo Wiki 的 1:1 复刻：多仓首页、概览 / 页面 / 知识卡片三视角、生成与增量、导入导出、团队同步。
+
+**Architecture:** 四层。① 契约层 = `<repo>/.qoder/repowiki/` 官方导出 layout（唯一互通面）；② 生产者 = spawn `qoder wiki` / `qoder wiki sync` 并解析 NDJSON，CLI 缺失时降级 `agent.launch` 写同一套契约；③ 索引层 = 插件 `storage` 的 JSON 分片（不用 sqlite）；④ 呈现层 = 单 panel 的 `Tabs` 四视角 + 状态栏 + 命令。
+
+**Tech Stack:** TypeScript（Orca 直接转译，无构建、无 `package.json`）、`node:fs` / `node:child_process`、Orca pluginApi 1（`ui: "components"`）、node:test。
+
+**Spec:** `docs/superpowers/specs/2027-01-01-repo-wiki-orca-parity-design.md`
+
+工作区：`/Users/issuser/orca/workspaces/isoftstone-skills/bonefish`（Orca worktree，分支 `mazhenxiao/bonefish`）。
+
+## Global Constraints
+
+- `manifestVersion: 2`、`execution: "trusted-worker"`、`pluginApi: 1`、`engines.orca: ">=1.4.248"`（用到 `statusBarItems.alignment:"left"` 才提到 `>=1.4.300`）。
+- 插件 id 保持 `repo-wiki`；不加 `publisher`；无 `package.json`、无构建步骤。
+- `contributes` 只用合法键（`panels/commands/events/settings/statusBarItems/capabilities/keybindings/...`）；settings 类型只有 `string|number|integer|boolean`。
+- 渲染上限：单篇 `Markdown` ≤ 65536 字符、`Tree` ≤ 2000 项 / 深 16、`maxNodes` 5000、`maxTextLength` 16384；`Markdown` 不渲染 mermaid。
+- 面板↔worker：请求 ≤ 120s、应答 ≤ 1 MiB、`panels.post` ≤ 256 KiB 且 ≤ 200 次/10s。
+- **不打开、不写入 `~/.qoder/**`**（含 `qoder-knowledge/*.v1.db`），即使 `node:fs` 能读到。
+- CLI 探测只允许 `--version` / `--help`；禁止任何试探性生成调用（实测 `qoder wiki -f /nonexistent` 会进入生成）。
+- 生成/重新生成/上传/导入必须由显式点击 + 二次确认发起；worker 永不自动触发。
+- UI 文案中文，术语对齐 Qoder（未生成 / Wiki 未生成 / 知识卡未生成 / 正在生成 / 部分完成 / 生成失败 / 有可用更新 / 已是最新 / 读取失败）。
+- 提交遵循 Conventional Commits 中文，只 `git add <具体文件>`，禁止 `git add -A` / `--no-verify`。
+- 临时产物写 `/tmp/repo-wiki-orca/`，不进 `~/.qoder`。
+- 每步测试命令：`orca plugin test orca-repo-wiki`（期望 `code 0`）；面板改动加跑 `orca plugin check orca-repo-wiki`（期望 `"ok": true`）。
+
+## Review Focus
+
+规格没写、但用的人一定会撞到的五类输入，逐条在对应 Task 里钉测试：
+
+1. **CLI 不在 PATH 或未登录时点"生成"** —— 期望：按钮可用但立即给出"未检测到 qoder / 请先 `qoder login`"的可执行提示，并自动改走 Agent 兜底；绝不能静默失败，也绝不能把一次探测当成生成。→ Task 11、Task 19。
+2. **非标准导出**（现网 legacy `pages[]` 形状、或完全没有 `knowledge/` 目录）—— 期望：页面视角降级可读并标注"非标准导出"，卡片视角显示"知识卡未生成"空态，不崩、不把整个仓库判成读取失败。→ Task 4、Task 6、Task 18。
+3. **标题里的路径分隔符与非 ASCII** —— `content/a:b?c*.md` 之类必须清洗后落在 `content/` 内，拼接结果不得越出 `<repo>/.qoder/repowiki/`（防目录穿越），中文与 80 字以上目录名不截断成正好重复。→ Task 3。
+4. **worker 在生成途中被 Orca 停掉** —— 期望：重启后按落盘 `pid` 判存活，标记为"生成已中断（可重试）"，界面上不出现永远转圈的"正在生成"。→ Task 12。
+5. **仓库数量多 + 大文档** —— 30 个仓时首屏只详扫当前工作区、其余排队增量推送（不得撞 post 限速）；单篇正文 > 64 KiB 时截断并给"在编辑器打开"，不得吞掉整页。→ Task 10、Task 16。
+
+---
+
+## Phase 0 · 官方样本
+
+### Task 1: 取得 Qoder 官方导出样本并定稿字段面
+
+先跑**不消耗 Credits** 的 `qoder wiki sync --export`：smartpark 的 `cards.v1.db` 里有 94 卡 / 31 模块的真实数据，导出即可拿到权威的 `knowledge/<lang>/` 布局；wiki 域本机 0 行，拿不到正文样本 —— 是否再花 Credits 跑一次全量生成，由样本结果决定并交用户批准。
+
+**Files:**
+- Create: `/tmp/repo-wiki-orca/sample/README.md`（记录命令、输出、字段清单）
+- Create: `test/fixtures/official-repo/.qoder/repowiki/...`（由样本裁剪成最小可用夹具）
+
+**Interfaces:**
+- Produces: 本计划后续所有解析/序列化步骤所依据的"权威字段表"，写进 `src/repowiki-fs.ts` 顶部注释块（字段名 + 实际类型 + 是否必填）。
+
+- [ ] **Step 0：把将要执行的完整命令报给用户确认**（含目标仓库绝对路径、以及"会覆盖该仓库现有 `.qoder/repowiki` 导出"这一句；已确认 smartpark 的 `.qoder/*` 命中 `.gitignore:36`，不会污染 git 工作树）。未获yes不执行。
+
+- [ ] **Step 1：免费导出卡片样本**
+
+```bash
+qoder wiki sync --repo "/Users/issuser/work/中国远洋/smartpark" --export -o json 2>&1 | tee /tmp/repo-wiki-orca/sample/sync-export.ndjson
+find "/Users/issuser/work/中国远洋/smartpark/.qoder/repowiki" -maxdepth 4 | sort > /tmp/repo-wiki-orca/sample/tree.txt
+```
+
+Expected: `ndjson` 里出现 `level:"success"` 或 `status` 字段；`tree.txt` 里出现 `knowledge/zh/_index.yaml` 与至少一个 `knowledge/zh/<dir>/_module.yaml`。
+
+- [ ] **Step 2：逐字段比对并写权威字段表**
+
+对样本里的 `repowiki-metadata.json` / `_index.yaml` / `_module.yaml` / `.export-hash` 逐个 `python3 -I -c 'import json,sys;print(sorted(json.load(open(sys.argv[1]))))'`（或 `jq keys`）列出键与值的实际类型，特别确认三件事：`parent_id` 是 `""` 还是 `null`、`dependent_files` 是 `string` 还是 `string[]`、正文路径是否真的按层级嵌套（`content/<祖先>/<自身>.md`）。结论写进 `sample/README.md`。
+
+- [ ] **Step 3：判定是否需要付费样本**
+
+若 Step 1 未产出 `knowledge/`，或 `tree.txt` 显示正文为平铺（与逆向结论矛盾），停下来把差异报告给用户并申请一次受控全量生成（`qoder wiki --repo <用户指定小仓> --language zh -o json`）；否则继续。
+
+- [ ] **Step 4：裁剪成 `official-repo` 夹具**
+
+从样本取 2 层以上目录嵌套、含中文标题、含至少 3 个卡片类别的最小集合，复制进 `test/fixtures/official-repo/`；把样本里的邮箱/绝对路径/时间戳换成固定值。原始样本留在 `/tmp`，不入库。
+
+- [ ] **Step 5：提交**
+
+```bash
+git add orca-repo-wiki/test/fixtures/official-repo
+git commit -m "test(repo-wiki): 增加 Qoder 官方导出 layout 夹具"
+```
+
+---
+
+## Phase 1 · 契约层（M0）
+
+### Task 2: 轻量 YAML 子集
+
+契约层的 `wiki_plan.yaml` / `_index.yaml` / `_module.yaml` 都是 YAML，插件无 `package.json` 装不了依赖，必须自带解析器。
+
+**Files:**
+- Create: `src/yaml-mini.ts`
+- Test: `src/yaml-mini.test.ts`
+
+**Interfaces:**
+- Produces:
+  ```ts
+  export type YamlNode = string | YamlNode[] | { [key: string]: YamlNode }
+  export function parseYaml(text: string): YamlNode
+  export function toYaml(value: YamlNode, opts?: { indent?: number }): string
+  export function asString(value: YamlNode | undefined): string        // undefined/null/非串 → ''
+  export function asArray(value: YamlNode | undefined): YamlNode[]     // 非序列 → []
+  export function asRecord(value: YamlNode | undefined): Record<string, YamlNode>
+  ```
+
+- [ ] **Step 1：写失败测试** —— 覆盖：两层 map、序列 of map（`- text: "..."`）、inline list（`scope: [a, b]`）、带引号含 `:` 的串、`null`/空值、`#` 注释行、块标量 `|` 与 `>`（读到即保留换行/折成空格）、CRLF。
+
+- [ ] **Step 2：跑测试确认失败** —— `orca plugin test orca-repo-wiki`，期望报 `yaml-mini` 模块/函数不存在。
+
+- [ ] **Step 3：实现** —— 按缩进栈解析；键值只在"行首非 `- ` 且含 `:`"时切分，值里的 `:` 不切；序列化时含 `:`、`#`、前后空格、以 `- ` 开头的字符串必须加双引号（转义 `\` 与 `"`）。
+
+- [ ] **Step 4：跑测试确认通过**，再补一个 `parseYaml(toYaml(x))` 的往返断言。
+
+- [ ] **Step 5：提交** `git add orca-repo-wiki/src/yaml-mini.ts orca-repo-wiki/src/yaml-mini.test.ts && git commit -m "feat(repo-wiki): 增加无依赖 YAML 子集解析器"`
+
+### Task 3: 正文路径规则与目录树构建
+
+**Files:**
+- Create: `src/paths.ts`
+- Modify: `src/wiki-core.ts`（`titleFromPath` 保留为兜底，不动行为）
+- Test: `src/paths.test.ts`
+
+**Interfaces:**
+- Consumes: Task 1 权威字段表里 `wiki_catalogs` 的形状。
+- Produces:
+  ```ts
+  export function sanitizeName(name: string): string                      // 官方写入器实测：name.replace(/[/\\:*?"<>|]/g,'_').trim()，空格保留、中文保留
+  export function contentRelPath(ancestors: readonly string[], name: string): string
+  export interface WikiCatalog { id: string; name: string; parentId: string | null; order: number
+    description?: string; prompt?: string; dependentFiles: string[]; relatedCommits?: string[] }
+  export interface WikiNode { id: string; parentId: string | null; ordinal: number; title: string
+    relPath: string | null; summary: string; dependentFiles: string[]; relatedCommits: string[] }
+  export function buildWikiTree(catalogs: readonly WikiCatalog[]): { nodes: WikiNode[]; truncated: boolean }
+  ```
+
+- [ ] **Step 1：写失败测试** —— 断言：`sanitizeName('a/b:c*d?e"f<g>h|i') === 'a_b_c_d_e_f_g_h_i'`；中文标题原样保留；`contentRelPath(['架构','公共模块'],'Redis 封装') === 'content/架构/公共模块/Redis 封装.md'`（已按 `knowledge-background-worker.mjs` 里的 `replace(/[/\\:*?"<>|]/g,"_").trim()` 定稿：空格不改写，Orca 侧只对控制字符、点号开头、>80 字符加防护）；父链存在环时不死循环（返回 `truncated:true`）；同一父下 `order` 相同则按 `name` 稳定排序；`nodes.length > 2000` 时 `truncated:true` 且不抛。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现** —— 树用 `Map<id, node>` 两趟（先建索引再挂 `depth`）；`parentId` 归一化：`''`/`null`/`undefined`/不在 id 集合内 → 根（对齐 Qoder"未知 parent 降级"）；有子节点的目录节点自身也产出 `relPath`（`…/<name>/<name>.md`）。
+
+- [ ] **Step 4：加防穿越断言测试** —— 对 20 组随机标题（含 `..`、绝对路径、`%2e%2e`、超长 300 字）断言 `contentRelPath(...)` 以 `content/` 开头、不含 `..` 路径段、总长 ≤ 200 字符（超长时按 `sanitizeName` 后截断并加 8 位哈希后缀）。
+
+- [ ] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 按层级嵌套规则解析 Wiki 正文路径"`
+
+### Task 4: `repowiki-metadata.json` 读写
+
+**Files:**
+- Create: `src/repowiki-fs.ts`
+- Test: `src/repowiki-fs.test.ts`
+- Test data: `test/fixtures/legacy-repo/.qoder/repowiki/zh/meta/repowiki-metadata.json`（从现有 smartpark 那份裁剪，重命名目录）
+
+**Interfaces:**
+- Consumes: Task 3 `WikiCatalog` / `buildWikiTree`，Task 2 `asString`。
+- Produces:
+  ```ts
+  export interface RepowikiMeta { baselineCommit: string | null; catalogs: WikiCatalog[]
+    items: Array<{ catalogId: string }>; nonStandard: boolean }
+  export function parseRepowikiMeta(raw: unknown): RepowikiMeta | null   // 官方优先，退化 legacy，都无法识别 → null
+  export function serializeRepowikiMeta(meta: RepowikiMeta): string      // 写端 = 权威形状（Task 1 字段表）
+  export function isWikiProduced(repoPath: string, lang: string): boolean
+  ```
+
+- [ ] **Step 1：写失败测试** —— 三组夹具输入：官方样本、legacy（顶层 `version/language/pages[{id,title,path,summary,sourceFiles[]}]`）、损坏 JSON。断言：官方 → `baselineCommit` 与 `catalogs.length` 正确、`nonStandard === false`；legacy → 同样能出 `catalogs`（`sourceFiles → dependentFiles`）且 `nonStandard === true`；损坏 → `null` 不抛。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现读取** —— 全程"未知字段忽略、已知字段类型宽容"：`dependent_files` 接受 `string | string[]`（串按 `,` 切并 `trim`），`parent_id` 接受 `"" | null | 缺失`，数值字段接受字符串数字。序列化输出用 Task 1 定稿的权威形状（不是 legacy）。
+
+- [ ] **Step 4：跑测试确认通过**；补 `parseRepowikiMeta(JSON.parse(serializeRepowikiMeta(x)))` 的往返断言（`baselineCommit` 与 `catalogs` 的 `id/name/parentId/order` 必须等值）。
+
+- [ ] **Step 5：提交** `git commit -m "fix(repo-wiki): 按官方形状解析并序列化 repowiki-metadata"`
+
+### Task 5: `wiki_plan.yaml` 读写与校验
+
+修掉反目标①：现有 `buildGenerationPrompt` 让 Agent 写 `documents[{id,title,path,summary}]` + `scope`，Qoder 会丢弃缺 `goal` 的条目。
+
+**Files:**
+- Create: `src/wiki-plan.ts`
+- Modify: `src/wiki-core.ts`（删除 `parsePlanTemplate`，调用点改到本模块）
+- Test: `src/wiki-plan.test.ts`
+
+**Interfaces:**
+- Produces:
+  ```ts
+  export interface PlanDoc { title: string; goal: string; parent?: string; hints?: string; template?: string }
+  export interface WikiPlan { version: 1; template: string; notes: Array<{ text: string; author?: string }>
+    documents: PlanDoc[]; cardNotes: Array<{ text: string; author?: string }> }
+  export interface PlanIssue { level: 'error' | 'warn'; path: string; message: string }
+  export function parseWikiPlan(yaml: string): WikiPlan | null
+  export function serializeWikiPlan(plan: WikiPlan): string
+  export function validateWikiPlan(plan: WikiPlan): PlanIssue[]
+  export function detectTemplate(yaml: string): string | null   // 兼容旧调用点的轻量读取
+  ```
+
+- [ ] **Step 1：写失败测试** —— 断言 `validateWikiPlan` 命中：`documents[*].goal` 为空 → `error`；`documents.length > 500` → `error`；某 doc 的 `parent` 不在任何 `title` 中 → `warn`（"会被降级为根节点"）；同一 `parent` 子项 > 80 → `warn`；`notes.length > 50` → `warn`；整体序列化 > 2 MB → `error`；标题 > 100 字符 → `warn`（截断）。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现** —— 解析必须同时接受 `notes: [{text: ...}]`（官方）与 `notes: ["..."]` / 裸串（现网 agent 写法）并归一化成 `{text}`；序列化**不写 `scope`**（官方声明不支持）。
+
+- [ ] **Step 4：跑测试确认通过**；再加一条：`parseWikiPlan(serializeWikiPlan(plan))` 与原对象深度相等。
+
+- [ ] **Step 5：提交** `git commit -m "fix(repo-wiki): wiki_plan 契约改为 title/goal/parent 并去掉 scope"`
+
+### Task 6: 知识卡片布局解析
+
+**Files:**
+- Create: `src/repowiki-cards.ts`
+- Test: `src/repowiki-cards.test.ts`
+- Test data: 复用 Task 1 的 `official-repo`（若样本缺失，先用按 Task 1 字段表手写的 `knowledge/zh/` 最小夹具，并在文件顶注明待样本替换）
+
+**Interfaces:**
+- Consumes: Task 2 YAML。
+- Produces:
+  ```ts
+  export type RelationKind = 'depends_on' | 'related_to' | 'version_of' | 'similar_to'
+  export interface CardModule { path: string; dirName: string; title: string; scope: string[]
+    parentPath: string | null; ordinal: number }
+  export interface CardItem { id: string; modulePath: string | null; cardType: string; title: string
+    relPath: string; summary: string; entityKey?: string }
+  export interface CardRelation { from: string; to: string; kind: RelationKind; reason?: string }
+  export interface CardsDomain { commit: string | null; branch: string | null; exportedAt: string | null
+    modules: CardModule[]; cards: CardItem[]; repoCards: CardItem[]; relations: CardRelation[] }
+  export const CARD_CATEGORY_NAMES: Record<string, string>   // zh/en 对照 5 类
+  export function parseCategoryAnchor(line: string): string | null   // '## X <!-- category:abc -->'
+  export function readCardsDomain(repoPath: string, lang: string): CardsDomain | null
+  export function isCardsProduced(repoPath: string, lang: string): boolean
+  ```
+
+- [ ] **Step 1：写失败测试** —— 断言：`_index.yaml` 的 `modules` map 按 `path` 建索引、`children` 挂成 `parentPath`；`_module.yaml` 的四种关系读成 `CardRelation`（含 `reason` 可选）；类别文件名映射回 `card_type`（`架构设计 → architecture_design`，`tech_stack → 架构设计` 反向同理，中文环境给中文显示名）；自定义锚点 `<!-- category:my_slug -->` 被识别、非法 slug（大写/含空格/超 64）返回 `null`；`_unnamed` 目录仍能被解析。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现 `readCardsDomain`** —— 从 `knowledge/<lang>/_index.yaml` 起步，模块目录用 `fs.readdir` 递归但**深度上限 6**（对齐"6 层内找 `_module.yaml`"）；单模块解析失败不影响其余（收集进返回值的 `scanError` 字段或写日志，由实现者择一，测试只断言"部分坏不影响整体"）。
+
+- [ ] **Step 4：`isCardsProduced`** —— 有 `_index.yaml` **且**至少一个 `_module.yaml` 才算有产物；只有目录没有索引 → `false`（对应"知识卡未生成"）。跑测试确认通过。
+
+- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 解析 knowledge 卡片导出布局"`
+
+### Task 7: 兜底生成的契约提示词
+
+**Files:**
+- Create: `src/prompt.ts`
+- Modify: `src/wiki-core.ts`（移除 `buildGenerationPrompt` 及其导出，调用点改 `src/worker.ts`）
+- Test: `src/prompt.test.ts`
+
+**Interfaces:**
+- Consumes: Task 5 `WikiPlan`/`PlanDoc`，Task 3 `WikiNode`。
+- Produces:
+  ```ts
+  export function buildGenerationPrompt(args: {
+    language: string; template: string; kind: 'full' | 'update'
+    changedFiles: readonly string[]; nodes: readonly WikiNode[]
+    editedPages: readonly string[]; cardNotes: readonly string[]
+  }): string
+  ```
+
+- [ ] **Step 1：写失败测试** —— 断言提示词里逐字出现：`version: 1`、`documents:`、`goal:`、`knowledge/<lang>/_index.yaml`、`schema_version: 1`、以及"只允许改动 `.qoder/repowiki/` 下的文件"；断言 `editedPages` 非空时出现"不得覆盖"清单；断言提示词中**不含** `scope:`、不含 `path:` 作为 documents 字段、不含任何家目录绝对路径。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现** —— 内嵌一段 `wiki_plan.yaml` 与 `repowiki-metadata.json` 的最小可用样例（从 Task 5 / Task 4 的序列化函数真实生成，而不是手写字符串 —— 用 `serializeWikiPlan` 拼进模板，保证契约单改一处即可）。
+
+- [ ] **Step 4：跑测试确认通过**，并手工核对 `orca plugin test` 输出里打印出的提示词可读（把样例 prompt 写进 `--` 注释，不进仓库）。
+
+- [ ] **Step 5：提交** `git commit -m "fix(repo-wiki): 兜底生成提示词改用 Qoder 官方契约"`
+
+---
+
+## Phase 2 · 索引层（M1）
+
+### Task 8: storage 分片与 mtime 缓存
+
+**Files:**
+- Create: `src/index-store.ts`
+- Test: `src/index-store.test.ts`
+
+**Interfaces:**
+- Consumes: `host.call('storage.get'|'storage.set')`（现有 worker 已在用 storage）。
+- Produces:
+  ```ts
+  export interface Stamp { mtime: number; size: number }
+  export function keyOf(path: string, branch: string | null, lang: string): string
+  export function fileStamp(filePath: string): Stamp | null        // 不存在 → null
+  export function isFresh(stamp: Stamp | null, cached: Stamp | null): boolean
+  export class IndexStore {
+    constructor(private kv: { get<T>(k: string): T | undefined; set(k: string, v: unknown): void })
+    repos(): Record<string, RepoSummary>; putRepo(s: RepoSummary): void
+    tree(key: string): WikiNode[] | null; putTree(key: string, nodes: WikiNode[]): void
+    cards(key: string): CardsDomain | null; putCards(key: string, c: CardsDomain): void
+    hashes(key: string): Record<string, string>; putHashes(key: string, h: Record<string, string>): void
+    run(key: string, domain: 'wiki' | 'cards'): RunView | null; putRun(key: string, domain: 'wiki' | 'cards', r: RunView | null): void
+    pinned(): string[]; setPinned(ids: string[]): void
+  }
+  ```
+
+- [ ] **Step 1：写失败测试** —— 用内存 `kv` 假件断言：`keyOf` 对 `branch === null` 生成稳定且与有分支时不同的键；`isFresh` 在 mtime 或 size 任一变化时为 `false`；`putRun(..., null)` 能清除键；`repos()` 读空存储返回 `{}` 而不是抛。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现** —— 所有写入走"整片覆盖"，键名与 spec 的 `repos` / `pinned` / `tree:` / `cards:` / `snapshot:` / `runs:` 前缀一致；单片体积超过 900 KiB 时按模块/目录再拆（键加 `:N`，读时按 N 升序合并）。
+
+- [ ] **Step 4：跑测试确认通过**，补一条拆片往返断言（写入 3000 个节点，读回长度一致）。
+
+- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 增加插件侧 JSON 索引分片与 mtime 缓存"`
+
+### Task 9: 分域状态机与错误码文案
+
+**Files:**
+- Create: `src/status.ts`
+- Test: `src/status.test.ts`
+- Modify: `src/wiki-core.ts`（删除 `deriveStatus`）
+
+**Interfaces:**
+- Produces:
+  ```ts
+  export type DomainStatus = 'missing' | 'ready' | 'stale' | 'partial' | 'failed' | 'unreadable' | 'generating'
+  export type RunState = 'idle' | 'queued' | 'running' | 'cancelling' | 'cancelled' | 'failed' | 'interrupted'
+  export type RunStage = 'initializing' | 'catalogue' | 'content' | 'ancestors' | 'relations' | 'repository_cards' | 'finalizing'
+  export type Operation = 'generate' | 'update' | 'regenerate' | 'export' | 'import' | 'upload' | 'download'
+  export interface RunView { state: RunState; operation: Operation; domain: 'wiki' | 'cards'
+    stage: RunStage | null; done: number; total: number | null; percent: number | null
+    errorCode: string | null; retriable: boolean; startedAt: number; message: string | null }
+  export interface ErrorCopy { text: string; hint: string; action: 'retry' | 'regenerate' | 'login' | 'none' }
+  export function deriveDomainStatus(a: { produced: boolean; baselineCommit: string | null
+    head: string | null; changedCount: number; run: RunView | null; failedCount: number }): DomainStatus
+  export function stageLabel(stage: RunStage | null, domain: 'wiki' | 'cards'): string
+  export function errorCopy(code: string | null): ErrorCopy | null
+  export const STATUS_LABEL: Record<DomainStatus, string>
+  ```
+
+- [ ] **Step 1：写失败测试** —— 断言优先级：`run.state` 为 `queued|running|cancelling` → `'generating'`；其次 `run.state==='failed'` 且 `failedCount>0` 且 `done>0` → `'partial'`；`!produced` → `'missing'`；`produced && baselineCommit===null` → `'unreadable'`；`baselineCommit !== head && changedCount>0` → `'stale'`；否则 `'ready'`。再断言 `errorCopy('creditsInsufficient').action === 'regenerate'` 且文案含"Credits"、`errorCopy('incrementalBaselineUnavailable').action === 'regenerate'`、`errorCopy('signedOut').action === 'login'`、未知 code 返回 `null`（界面退回通用"生成失败"）。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现** —— `errorCopy` 表覆盖 spec 列出的码：`creditsInsufficient / creditsCheckFailed / planRestricted / teamsSubscriptionExpired / signedOut / unauthorized / operationConflict / modelUnavailable / daemonUnavailable / network / timeout / protocolMismatch / unsupportedMethod / repoWikiAutoUpdateRequiresGit / incrementalCommitLimit / incrementalFileLimit / incrementalBaselineUnavailable / nonGitUpdateUnavailable / regenerateRequired / repoWikiPullNoGitRemote / repoWikiPullAccessDenied / repoWikiPullUnrelated / importInterrupted / disk_space / homeDirectory`。
+
+- [ ] **Step 4：跑测试确认通过**；断言 `stageLabel(null,'cards') === ''`（无阶段时界面只显示状态词）。
+
+- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 分域状态机与 Qoder 错误码文案表"`
+
+### Task 10: 多仓发现与摘要扫描
+
+**Files:**
+- Create: `src/scan.ts`
+- Test: `src/scan.test.ts`
+- Test data: `official-repo` / `legacy-repo` 夹具
+
+**Interfaces:**
+- Consumes: Task 4 `isWikiProduced`/`parseRepowikiMeta`，Task 6 `isCardsProduced`/`readCardsDomain`，Task 8 `IndexStore` + `fileStamp`/`isFresh`/`keyOf`，Task 9 `deriveDomainStatus`。
+- Produces:
+  ```ts
+  export interface DomainSummary { status: DomainStatus; baselineCommit: string | null; pageCount: number
+    changedFiles: string[]; run: RunView | null; nonStandard: boolean }
+  export interface RepoSummary { path: string; name: string; branch: string | null; gitAvailable: boolean
+    languages: string[]; wiki: DomainSummary; cards: DomainSummary; cardModuleCount: number
+    cardCount: number; updatedAt: number | null; scanAt: number; scanError: string | null; pinned: boolean }
+  export function discoverRepos(lists: Array<{ path: string; branch?: string | null }>): Array<{ path: string; branch: string | null }>
+  export function scanRepo(repoPath: string, opts: { branch: string | null; git: GitRunner; store: IndexStore; lang: string }): Promise<RepoSummary>
+  ```
+
+- [ ] **Step 1：写失败测试** —— 用夹具目录 + `git` 假件断言：`discoverRepos` 按绝对路径去重并保留首次出现的 branch、对 `.qoder/repowiki` 不存在的目录仍然返回（状态会是 missing）；`scanRepo` 对 `legacy-repo` 返回 `wiki.nonStandard === true`、`cards.status === 'missing'` 且 `scanError === null`；对 `official-repo` 返回 `cardCount === 样本卡数`；`languages` 来自 `<lang>/meta/` 与 `knowledge/<lang>/` 的并集去重排序。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现 `scanRepo`** —— 缓存优先：`fileStamp(metadata)` + `fileStamp(_index.yaml)` 与索引里存的 stamp 一致时直接返回缓存的 `RepoSummary`（只更新 `run`/`pinned` 两个易变字段）；git 调用复用现有 `execFile` 封装（`rev-parse HEAD`、`rev-parse --abbrev-ref HEAD`、`status --porcelain --untracked-files=all`、`diff --name-only <baseline>..HEAD`），非 git 目录 → `gitAvailable:false` 且 `changedFiles` 只取 `status` 不可用时的空数组。
+
+- [ ] **Step 4：Review Focus ② 的扫描面测试**：新增一条断言 —— 把 `official-repo` 的 `zh/meta/repowiki-metadata.json` 换成 `"{}"`（损坏 JSON）后 `scanRepo` 返回 `wiki.status === 'unreadable'`、`scanError` 非空、且进程不抛。
+
+- [ ] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 多仓发现与摘要扫描（带 mtime 缓存）"`
+
+---
+
+## Phase 3 · 生产者（M2）
+
+### Task 11: CLI 探测、spawn 与 NDJSON 解析
+
+**Files:**
+- Create: `src/cli.ts`
+- Modify: `src/node.d.ts`（补 `spawn` / `ChildProcess` 最小声明）
+- Test: `src/cli.test.ts`
+
+**Interfaces:**
+- Consumes: Task 9 `RunView`/`RunStage`。
+- Produces:
+  ```ts
+  export interface CliInfo { available: boolean; command: string; version: string | null; checkedAt: number }
+  export interface WikiCliEvent { level: 'info'|'step'|'success'|'warning'|'error'; category: string
+    message: string; data: Record<string, unknown> }
+  export function parseWikiEvent(line: string): WikiCliEvent | null      // 非 JSON / 空行 → null
+  export function eventToRunView(e: WikiCliEvent, base: RunView): RunView
+  export function detectQoder(command: string): Promise<CliInfo>
+  export function startWikiRun(argv: readonly string[], handlers: {
+    onEvent: (e: WikiCliEvent) => void; onError: (message: string) => void; onExit: (code: number | null) => void
+  }): { pid: number | null; kill: () => void }
+  ```
+
+- [ ] **Step 1：写失败测试** —— 用真实 NDJSON 行样本（从 Task 1 的 `sync-export.ndjson` 摘 6 行，含 `level:"step"` 带 `index/total`、`level:"error"` 带 `errorCode`、一行非 JSON 噪声、一行空行）断言：`parseWikiEvent` 对噪声返回 `null` 不抛；`eventToRunView` 在 `total>0` 时给出 `percent = Math.round(index/total*100)`，`total` 缺失时 `percent === null` 且 `done` 仍递增；`level:"error"` 时 `state==='failed'`、`retriable` 由 `errorCopy(...).action` 决定；`data.status === 'NO_FILE_FAILED'` → `errorCode` 透传。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现 `detectQoder`** —— 仅 `spawn(cmd, ['--version'])`，超时 5 s kill；**不得**调用任何带 `wiki` 子命令的探测。`available` 判定要求 exit 0 且 stdout 匹配 `/^\d+\.\d+/`。
+
+- [ ] **Step 4：实现 `startWikiRun`** —— `spawn` + `stdout` 按 `\n` 切行（半行留缓冲区，进程退出时把残留行也交付一次）；`kill()` 先 `SIGTERM`，1.5 s 未退再 `SIGKILL`；`pid` 透出给上层落盘。
+
+- [ ] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 接入 qoder wiki CLI 与 NDJSON 事件流"`
+
+### Task 12: 运行编排（互斥、孤儿恢复、推送限速）
+
+**Files:**
+- Modify: `src/worker.ts`（新增 `runManager` 段，替换现有 `startGenerationNow` 的 CLI 优先路径）
+- Create: `src/run-manager.ts`
+- Test: `src/run-manager.test.ts`
+
+**Interfaces:**
+- Consumes: Task 11 `startWikiRun`/`eventToRunView`，Task 8 `IndexStore.putRun`，Task 9 状态机，Task 10 `RepoSummary`。
+- Produces:
+  ```ts
+  export interface RunKey { path: string; branch: string | null; lang: string; domain: 'wiki' | 'cards' }
+  export function runKeyOf(k: RunKey): string
+  export class RunManager {
+    constructor(deps: { store: IndexStore; onPatch: (key: string, run: RunView | null) => void
+      cli: { available: boolean; command: string } })
+    start(key: RunKey, op: 'generate' | 'update' | 'regenerate', extraArgs?: readonly string[]):
+      { ok: true } | { ok: false; reason: 'conflict' | 'no-cli' | 'bad-args' }
+    cancel(key: RunKey): { ok: boolean }
+    recover(): RunView[]                     // 启动时把 pid 已死的 run 标 interrupted
+    activeKeys(): string[]
+  }
+  ```
+
+- [ ] **Step 1：写失败测试** —— 注入假 `startWikiRun`，断言：同键二次 `start` 返回 `{ok:false, reason:'conflict'}`（Review Focus ④ 前半）；`cli.available === false` 时返回 `{ok:false, reason:'no-cli'}` 且不 spawn 任何进程；`cancel` 后 `onPatch` 收到 `state:'cancelled'`；`recover()` 对存储里 `pid` 不存在的 run 返回 `state:'interrupted'` 并落盘 —— 且 `run.state` 为 `interrupted` 时 `deriveDomainStatus` 不再返回 `'generating'`。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现** —— pid 存活检测用 `process.kill(pid, 0)` 的 try/catch；`onPatch` 合并推送：同一键 400 ms 窗口内的多次事件只发最后一次（对齐 ≤200 次/10s），测试里断言 10 次连续 `onEvent` 只触发 ≤1 次 `onPatch`。
+
+- [ ] **Step 4：跑测试确认通过**，再跑 `orca plugin validate orca-repo-wiki` 期望通过。
+
+- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 生成运行编排（互斥锁、孤儿恢复、限速）"`
+
+### Task 13: Agent 兜底生成
+
+**Files:**
+- Modify: `src/worker.ts`（现有 `agent.launch` / `submitPromptWhenReady` 路径改为仅在 `reason:'no-cli'` 且设置 `fallbackToAgent` 为真时使用）
+- Test: `src/worker.test.ts`（扩展已有用例）
+
+**Interfaces:**
+- Consumes: Task 7 `buildGenerationPrompt`，Task 12 `RunManager.start` 的失败原因。
+- Produces:
+  ```ts
+  // worker.ts
+  export function dispatchAgent(args: { path: string; prompt: string }): Promise<{ terminalId: string | null }>
+  export function regeneratePage(args: { path: string; lang: string; node: WikiNode; current: string }): Promise<{ dispatched: boolean; reason: string | null }>
+  ```
+  `regeneratePage` 是 Qoder `SingleItemRegeneration` 的等价物（CLI 无对应 flag）：只喂该节点的 `dependentFiles` + 现有正文，走 Agent 派发，并登记一条 `operation:'generate'` 的 `RunView`。
+
+- [ ] **Step 1：写失败测试** —— 断言：`cli.available === true` 时 `wiki.generate` 走 CLI，**不**调用 `agent.launch`；`available === false && fallbackToAgent === true` 时调用 `agent.launch` 且 prompt 来自 `buildGenerationPrompt`（断言其中含 `goal:`）；`fallbackToAgent === false` 时返回 `{ok:false}` 且带 `errorCopy('daemonUnavailable')` 之外的新文案（提示"未检测到 qoder CLI"）；`regeneratePage` 的 prompt 中**只**出现该节点的 `dependentFiles`，且含"保留其他页面不改动"。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现** —— 兜底路径同样登记 `RunView{state:'running', operation, percent:null}`（Agent 路径拿不到百分比，只显示阶段文案）；`agent.status.changed` 收到 `done` 后强制重扫该仓并使 `wiki`/`cards` 两域各产出一条 `DomainSummary` 更新。
+
+- [ ] **Step 4：跑测试确认通过** 并 **提交** `git commit -m "refactor(repo-wiki): 生成优先走 qoder wiki CLI，Agent 仅作兜底"`
+
+---
+
+## Phase 4 · 呈现层（M3 + M4）
+
+### Task 14: 协议扩展与请求路由
+
+**Files:**
+- Modify: `src/protocol.ts`
+- Modify: `src/worker.ts`（请求注册）
+- Test: `src/protocol.test.ts`（新建，仅测类型守卫函数）
+
+**Interfaces:**
+- Produces:
+  ```ts
+  // protocol.ts 新增（沿用 Task 9/10 的类型，re-export 而非重复定义）
+  declare module 'orca' {
+    interface PluginRequests {
+      'wiki.home': { output: { repos: RepoSummary[]; scanning: boolean; cli: CliInfo } }
+      'wiki.state': { input: { path?: string } | undefined; output: WikiState }      // 旧名保留，形状改为单仓详情
+      'wiki.page': { input: { path: string; lang: string; nodeId: string }; output: WikiPageContent }
+      'wiki.card': { input: { path: string; lang: string; cardId: string }; output: CardContent }
+      'wiki.run': { input: { path: string; op: Operation; domain: 'wiki' | 'cards' }; output: { started: boolean; reason: string | null; state: WikiState } }
+      'wiki.cancel': { input: { path: string; domain: 'wiki' | 'cards' }; output: { cancelled: boolean } }
+      'wiki.exchange': { input: { path: string; action: 'export' | 'import' | 'upload' | 'download'; source?: string }; output: { ok: boolean; message: string } }
+      'wiki.pin': { input: { path: string; pinned: boolean }; output: { repos: RepoSummary[] } }
+      'wiki.rescan': { input: { path?: string } | undefined; output: { repos: RepoSummary[] } }
+      'wiki.openPage': { input: { path: string; relPath: string }; output: { opened: boolean } }
+    }
+    interface PluginPanelEvents { 'wiki.home': { repos: RepoSummary[]; scanning: boolean }
+      'wiki.state': WikiState; 'wiki.run': { key: string; run: RunView | null } }
+  }
+  export function pageContentFits(text: string): { body: string; truncated: boolean }   // 65536 上限
+  ```
+  `WikiPageContent` 增加 `truncated: boolean; dependentFiles: string[]; stale: boolean; nonStandard: boolean`；新增 `CardContent { id, title, cardType, categoryLabel, body, truncated, parents: string[], children: string[], relations: CardRelation[] }`。
+
+- [ ] **Step 1：写失败测试** —— `pageContentFits`：输入 70000 字符 → `truncated===true` 且 `body.length <= 65536`；输入 1000 字符 → `truncated===false` 且原样返回（不得在 UTF-16 代理对中间切——断言 `body` 末尾不是孤立高位代理：`!/[\uD800-\uDBFF]$/.test(body)`）。
+
+- [ ] **Step 2：跑测试确认失败** → **Step 3：实现 `pageContentFits`** → **Step 4：跑测试确认通过**。
+
+- [ ] **Step 5：worker 侧注册全部请求**，逐个先返回"未接线"错误对象以外的一次真实实现（本 Task 只接 `wiki.home`、`wiki.state`、`wiki.pin`；其余留给对应 Task）；跑 `orca plugin validate` + `orca plugin test` 通过。
+
+- [ ] **Step 6：提交** `git commit -m "feat(repo-wiki): 扩展 panel-worker 协议并接入首页状态请求"`
+
+### Task 15: Panel Tabs 骨架与概览视角
+
+**Files:**
+- Modify: `src/panel.tsx`（重写为 `Tabs` 容器）
+- Create: `src/panel-views.tsx`
+- Modify: `src/panel.check.ts`
+- Test: `src/panel.test.tsx`
+
+**Interfaces:**
+- Consumes: Task 14 全部请求名；Task 9 `STATUS_LABEL`/`stageLabel`。
+
+- [ ] **Step 1：写失败测试（组件层）** —— 断言渲染出的树里存在 tab 组且四个标签文案依次为 `首页 / 概览 / Repo Wiki 页面 / 知识卡片`；`repos` 为空时首页区渲染空态文案（含"打开本地项目后"）；`run.state === 'running'` 时出现两条 `Progress`（wiki 与 cards）。
+
+- [ ] **Step 2：跑 `orca plugin check orca-repo-wiki` 确认失败**（check 会挂载每个 components 面板）。
+
+- [ ] **Step 3：实现 `src/panel.tsx`** —— 只留 `Tabs` 外壳 + 顶部条（仓库下拉、语言切换 `zh/en`、状态徽标、刷新按钮）；四个视角实现放 `src/panel-views.tsx` 导出 `HomeView/OverviewView/PagesView/CardsView`。若 Orca 转译拒绝跨文件 import（check 报模块解析失败），退化为把 `panel-views.tsx` 内容并入 `panel.tsx` 并在两处注释说明 —— 这是本 Task 唯一允许的替代路径。
+
+- [ ] **Step 4：实现 `OverviewView`** —— 仓库摘要 `Markdown`（`pageContentFits` 截断）；双进度条区块：`stageLabel(stage,domain)` + `percent ?? '—'` + `{done}/{total ?? '?'}`；知识卡片构成用 `Table`（列 `类别 / 数量`，数据来自 `cardCount` 按 `cardType` 分组）；"最新更新"列表：由 Task 8 的 `snapshot` 哈希 diff 自算（新增/更新/删除三类，条目数 ≤10，旁边标注"口径：本地快照差异"）。
+
+- [ ] **Step 5：跑 `orca plugin check` 期望 `"ok": true, "issues": []`**，补 `panel.check.ts` 场景：`missing` / `generating` / `stale` / `unreadable` 四种状态各渲染一次。
+
+- [ ] **Step 6：提交** `git commit -m "feat(repo-wiki): 面板改为四视角 Tabs 并实现概览页"`
+
+### Task 16: 页面视角
+
+**Files:**
+- Modify: `src/panel-views.tsx`（`PagesView`）
+- Modify: `src/worker.ts`（`wiki.page` 实现：按 `relPath` 从磁盘读正文）
+- Test: `src/panel.test.tsx`、`src/worker.test.ts`
+
+**Interfaces:**
+- Consumes: Task 3 `WikiNode`，Task 4 解析结果，Task 14 `wiki.page`。
+
+- [ ] **Step 1：写失败测试** —— `worker` 侧：请求一个 `nodeId` → 返回正文且 `path` 落在 `<repo>/.qoder/repowiki/<lang>/content/` 内；对 `relPath === null` 的纯目录节点返回 `{ content: '', emptyDir: true }`；对越界 `relPath`（夹具里塞一个 `content/../../evil.md`）返回错误而不是读文件（路径必须先 `path.resolve` 再断言 `startsWith(wikiRoot)`）。面板侧：`Tree` 项数超过 2000 时显示"仅展示前 2000 项"而不是渲染失败。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现 worker `wiki.page`**（含上面那条越界防护，Review Focus ③ 的磁盘面）与 `PagesView`：左 `Tree`（`buildWikiTree` 结果）+ 右上工具条（`渲染 / 源码` 切换、`在编辑器打开`、`复制引用`、`作为上下文派发`）+ 右下 `Markdown`；`truncated` 时正文下方显示"内容已截断，点击在编辑器查看"；mermaid 代码块保留为源码 + 同一按钮（文案："图表需在编辑器预览"）；`dependentFiles` 列表每项点击 → `editor.open` 到源码路径；`stale` 节点在树里加 `Badge`。`作为上下文派发` = 把 `title + relPath + dependentFiles` 拼成 prompt 片段交给 Task 13 的 Agent 派发路径（不新增网络调用）。
+
+- [ ] **Step 4：跑 `orca plugin test` + `orca plugin check` 通过**（Review Focus ⑤ 后半：>64 KiB 夹具页显示截断而非空白）。
+
+- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 页面视角（目录树 / 正文渲染 / 引用文件 / 路径防穿越）"`
+
+### Task 17: 知识卡片视角
+
+**Files:**
+- Modify: `src/panel-views.tsx`（`CardsView`）
+- Modify: `src/worker.ts`（`wiki.card`）
+- Test: `src/panel.test.tsx`、`src/worker.test.ts`
+
+- [ ] **Step 1：写失败测试** —— 断言 `wiki.card` 返回的 `parents`（`version_of`/`depends_on` 的上游）、`children`（`module_card` 反向）、`relations` 按 `kind` 分组；卡片正文里的自定义锚点不进正文而在 `categoryLabel` 呈现；`cards.status === 'missing'` 时 `CardsView` 渲染"知识卡未生成"空态（Review Focus ②）。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现** —— 模块 `Tree`（`parentPath` 组树）+ 卡片 `List`（标题 + 摘要 + 类别 `Badge`）+ 详情区自绘 tab 条（可开多个卡片、逐个关闭）；关系区显示 `depends_on / related_to / version_of / similar_to` 四组，`reason` 存在时以 `Text tone:"muted"` 附注；顶部保留 `SearchInput`（本地过滤标题+摘要，未生成时 `disabled`）。
+
+- [ ] **Step 4：跑 `orca plugin test` + `check` 通过**。
+
+- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 知识卡片视角（模块树 / 卡片详情 / 关系）"`
+
+### Task 18: 首页多仓卡片墙
+
+**Files:**
+- Modify: `src/panel-views.tsx`（`HomeView`）
+- Modify: `src/worker.ts`（`wiki.home` 后台扫描队列 + `wiki.rescan` + `wiki.pin`）
+- Test: `src/panel.test.tsx`、`src/worker.test.ts`
+
+- [ ] **Step 1：写失败测试** —— 断言 `wiki.home` 首屏返回：当前工作区条目已详扫、其余条目 `scanAt === 0`（待扫）而不是同步扫全部；队列每完成一个仓 `post` 一次合并补丁（一次 `wiki.home` 事件里携带 ≥1 个条目，禁止每仓一事件）；`pinned` 条目排序在最前；`scanError` 非空的条目状态标签为"读取失败"并带重试动作。
+
+- [ ] **Step 2：跑测试确认失败**。
+
+- [ ] **Step 3：实现 `HomeView`** —— `SearchInput`（按 name/path 过滤）+ `Segmented`（卡片/列表）+ 状态 `Select`（全部/已生成/未生成/读取失败）；卡片用 `Card` + `KeyValue`（分支、页数、知识卡数、最近更新）+ `Badge`（状态标签取 `STATUS_LABEL`，两域不一致时显示更"差"的那个并加副标签）；hover 显示固定图标，固定态显示 ★。
+
+- [ ] **Step 4：跑 `orca plugin test` + `check` 通过**（Review Focus ⑤ 前半：30 仓夹具下首屏请求耗时断言 `< 300 ms`，用假 `git` 计时）。
+
+- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 首页多仓卡片墙（搜索/筛选/固定/懒扫描）"`
+
+### Task 19: 操作区、二次确认、状态栏与 manifest
+
+**Files:**
+- Modify: `src/panel-views.tsx`（`ActionsBar`）
+- Modify: `src/worker.ts`（commands + `statusBar.update`）
+- Modify: `orca-repo-wiki/orca-plugin.json`
+- Test: `src/worker.test.ts`、`src/panel.test.tsx`
+
+**Interfaces:**
+- Produces: manifest 新增 commands `repo-wiki.generate` / `repo-wiki.update` / `repo-wiki.regenerate` / `repo-wiki.cancel` / `repo-wiki.export` / `repo-wiki.import` / `repo-wiki.pull` / `repo-wiki.upload` / `repo-wiki.openDir` / `repo-wiki.refresh`；settings 新增 `autoCheck`(boolean, true) / `checkIntervalMinutes`(number, 30) / `uploadAfterGenerate`(boolean, true) / `qoderCommand`(string, "qoder") / `fallbackToAgent`(boolean, true)；`keybindings` ≤ 2 条；capabilities 补 `automation:write`。
+
+- [ ] **Step 1：写失败测试** —— `ActionsBar` 的可见性矩阵（用一个纯函数 `availableActions(state, cli, settings)` 承担，测试它）：`missing + cli.available` → 只有"生成"；`ready + changedCount>0` → "更新"+"重新生成"；`generating` → 只有"取消"；`failed + retriable` → "重试"；`failed + !retriable` → "重新生成"；`cards.missing && wiki.ready && cli.available` → 仍显示"生成"（生成会同时产出两域）；`cli.available === false` → "导出/导入到 Qoder/团队上传下载"全部禁用且 `hint` 非空（Review Focus ①）。
+
+- [ ] **Step 2：跑测试确认失败** → **Step 3：实现 `availableActions` + `ActionsBar`**（`Dialog` 二次确认文案含"会消耗 Qoder Credits，可能需要数十分钟"，确认按钮需真实点击）。
+
+- [ ] **Step 4：worker 接 commands**，状态栏文本 `Wiki: <当前仓 wiki 状态>[ · <cards 状态>]`，多仓时取当前工作区；点击状态栏 → 面板切到首页并 `wiki.rescan`。`keybindings` 只给两个：`repo-wiki.refresh` 与 `repo-wiki.generate`（Qoder 面板本身无快捷键，除通知中心 `alt+T`，不凭空造一套）。
+
+- [ ] **Step 5：自动检查（不自动生成）** —— `autoCheck` 为真时按 `checkIntervalMinutes`（夹到 5–1440）用常驻 `setInterval` 复查当前工作区 HEAD，变化则把状态置 `stale` + `notifications.show` 一次（同一 commit 只提示一次，去重键 `notified:<repo>#<commit>`）；worker 需跨重启可靠时用 `automation.create`（cron）。测试断言：定时器回调**永不**调用 `RunManager.start`。
+
+- [ ] **Step 6：跑 `orca plugin validate orca-repo-wiki`（期望通过，注意 `automation:write` 与 `engines.orca` 下限）+ `check`**（新增"未生成/生成中/失败"三个 `panel.check.ts` 场景）。
+
+- [ ] **Step 7：提交** `git commit -m "feat(repo-wiki): 操作按钮矩阵、二次确认、自动检查与状态栏"`
+
+---
+
+## Phase 5 · 交换与团队（M5）
+
+### Task 20: 导出与导入
+
+**Files:**
+- Create: `src/exchange.ts`
+- Modify: `src/worker.ts`（`wiki.exchange`）
+- Test: `src/exchange.test.ts`
+
+**Interfaces:**
+- Produces:
+  ```ts
+  export interface ExchangeResult { ok: boolean; message: string; files?: number; bytes?: number }
+  export function exportViaCli(cli: CliInfo, repoPath: string, lang: string): Promise<ExchangeResult>
+  export function copyExportFrom(repoPath: string, sourceDir: string, lang: string): Promise<ExchangeResult>
+  export function validateExportDir(dir: string, lang: string): { ok: boolean; reason: string | null }
+  export function zipExport(repoPath: string, outPath: string): Promise<ExchangeResult>
+  ```
+
+- [ ] **Step 1：写失败测试** —— `validateExportDir`：缺 `meta/repowiki-metadata.json` → `{ok:false, reason:'wiki-metadata-missing'}`；缺 `knowledge/<lang>/_index.yaml` → `reason:'cards-index-missing'` 但仍允许"只导 wiki"（返回 `partial:true`）；`copyExportFrom` 对 `sourceDir` 位于 `repoPath` 内部时拒绝（防自我覆盖成嵌套目录）；`copyExportFrom` 只覆盖同名文件、**不删除**目标里多余文件，并返回改动文件数。
+
+- [ ] **Step 2：跑测试确认失败** → **Step 3：实现**（zip 用 `spawn('ditto','-ck',...)`，非 darwin 回退 `zip -r`；`files.saveAs` 由面板发起，worker 只产出 `/tmp` 里的 zip 路径）。
+
+- [ ] **Step 4：`.export-hash` 实测**：对 `official-repo` 样本跑 `qoder wiki sync --repo <样本仓库副本> --import` 前先记录 `sync --export` 产物里是否含 `.export-hash`；若插件手写的目录缺该文件导致导入失败，则把"导入到 Qoder"实现改为**只走 `sync --export`**（Qoder 自产自销）并在 UI 文案改为"导出（让 Qoder 重新导入）"。把结论写进 `src/exchange.ts` 顶部注释与 `sample/README.md`。
+
+- [ ] **Step 5：跑测试确认通过** 并 **提交** `git commit -m "feat(repo-wiki): 导出与导入（CLI 优先，node:fs 兜底）"`
+
+### Task 21: 团队上传与下载
+
+**Files:**
+- Modify: `src/exchange.ts`、`src/worker.ts`
+- Test: `src/exchange.test.ts`
+
+- [ ] **Step 1：写失败测试** —— 断言 `teamAction(cli, repoPath, 'upload'|'download', branch, lang)` 拼出的 argv 严格为 `['wiki','sync','--repo',repoPath, action, '--branch',branch, '--language',lang]`；`branch === null`（非 git）时返回 `{ok:false, message: errorCopy('repoWikiPullNoGitRemote').text}` 且不 spawn；`upload` 前要求 `settings.uploadAfterGenerate` 或显式确认（测试断言未经确认时 `ok:false, message` 含"确认"）。
+
+- [ ] **Step 2：跑测试确认失败** → **Step 3：实现** → **Step 4：跑测试确认通过**（下载完成后强制 `wiki.rescan` 该仓）。
+
+- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 团队上传与下载（经 qoder wiki sync）"`
+
+### Task 22: 人工编辑保护与页面编辑
+
+**Files:**
+- Modify: `src/worker.ts`（`snapshot` 哈希维护、写正文）
+- Modify: `src/panel-views.tsx`（`Edited` 徽标 + `编辑此页` 按钮）
+- Test: `src/worker.test.ts`
+
+- [ ] **Step 1：写失败测试** —— 首次观察写入哈希后，改动正文 → 该节点 `edited === true`；`edited` 节点在 `buildGenerationPrompt` 的 `editedPages` 清单里；"编辑此页"仅允许写 `<lang>/content/**/*.md`（对 `wiki_plan.yaml` / `meta/*.json` 的写请求返回拒绝），且写入前把原内容快照到 `snapshot` 键的 `backup:<nodeId>`。
+
+- [ ] **Step 2：跑测试确认失败** → **Step 3：实现**（`editor.open` 打开原文为首选路径，面板内编辑用 `TextArea` 保存 → 复用 `safePagePath` 的替代：新函数 `assertEditableRelPath(relPath, lang)` 只放过 `content/**.md`）→ **Step 4：跑测试确认通过**。
+
+- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 人工编辑识别、保护与页面编辑入口"`
+
+### Task 23: 本地作用计数（效果评估的降级等价物）
+
+Qoder 的"知识卡片对我的帮助"是服务端口径，拿不到。这里只做本插件可自证的事实：页面/卡片被引用的次数，并在标题旁写明口径。
+
+**Files:**
+- Modify: `src/index-store.ts`（`effects` 键）
+- Modify: `src/worker.ts`（`wiki.page` / `wiki.card` / `regeneratePage` 命中时计数）
+- Modify: `src/panel-views.tsx`（`OverviewView` 的"作用分布"区块 + `PagesView`/`CardsView` 详情显示次数）
+- Test: `src/index-store.test.ts`、`src/worker.test.ts`
+
+- [ ] **Step 1：写失败测试** —— 断言 `effects` 记录形如 `Record<"<kind>:<key>", { views: number; usedInPrompt: number; lastAt: number }>`，`kind ∈ {'page','card'}`；同一 key 连续请求两次 → `views === 2`；只有走 `regeneratePage` / `作为上下文派发` 才递增 `usedInPrompt`；面板区块文案含"本地统计，非服务端口径"，且全为 0 时显示"暂无作用统计"而不是空表。
+
+- [ ] **Step 2：跑测试确认失败** → **Step 3：实现**（计数写入走 Task 8 的分片，不在每次读正文时同步落盘 —— 攒 5 s 或面板失焦时合并写）→ **Step 4：跑 `orca plugin test` + `check` 通过**。
+
+- [ ] **Step 5：提交** `git commit -m "feat(repo-wiki): 本地知识作用计数（替代服务端效果评估）"`
+
+---
+
+## Phase 6 · 收尾（M6）
+
+### Task 24: 全绿、文档与知识沉淀
+
+**Files:**
+- Modify: `orca-repo-wiki/README.md`（四视角、契约 layout、CLI/兜底、设置项、红线）
+- Modify: `docs/superpowers/specs/2027-01-01-repo-wiki-orca-parity-design.md`（状态改"已实施"，把 Task 1/20 实测结论回写进"需要实测但不阻塞定稿"）
+- Modify: `docs/superpowers/plans/2026-12-31-repo-wiki-orca-plugin.md`（顶部加"被 2027-01-01 计划取代"链接）
+
+- [ ] **Step 1：跑全套** —— `orca plugin types orca-repo-wiki && orca plugin validate orca-repo-wiki && orca plugin test orca-repo-wiki && orca plugin check orca-repo-wiki`，期望全部 `code 0` / `"ok": true`。
+
+- [ ] **Step 2：跑仓库卫生** —— `bash scripts/skill-lint.sh`（期望 `0 FAIL`）；`git status --short` 确认无 `/tmp` 衍生物、无家目录绝对路径入库（`grep -rn "/Users/issuser" orca-repo-wiki/src` 期望无输出）。
+
+- [ ] **Step 3：更新 README 与两份文档链接**。
+
+- [ ] **Step 4：提交** `git commit -m "docs(repo-wiki): 记录 1:1 复刻的契约、能力边界与实测结论"`
+
+- [ ] **Step 5：沉淀 gbrain** —— `rules/api-repowiki-export`（官方 layout + 字段权威表）、`rules/comp-orca-plugin-limits`（渲染上限 / 无 sqlite / 事件只有 5 个 / 探测红线）、`experiences/orca-repowiki-contract-drift`（旧插件产物 Qoder 拒收的根因与修法）。
+
+- [ ] **Step 6：清理** —— `rm -rf /tmp/repo-wiki-orca`（先确认 `official-repo` 夹具已入库）。
