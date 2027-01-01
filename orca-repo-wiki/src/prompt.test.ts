@@ -95,13 +95,13 @@ test('keeps the prompt free of host absolute paths', () => {
     language: 'zh',
     template: 'architecture',
     kind: 'full',
-    changedFiles: ['/Users/issuser/secret/src/main.ts'],
+    changedFiles: ['/home/dev/secret/src/main.ts'],
     nodes: [node('架构设计', 'content/架构设计/架构设计.md', 0, true), node('Redis 封装', 'content/架构设计/Redis 封装.md', 1)],
     editedPages: [],
     cardNotes: []
   })
   assert.match(prompt, /content\/架构设计\/Redis 封装\.md/)
-  assert.ok(!prompt.includes('/Users/'), prompt)
+  assert.ok(!prompt.includes('/home/dev/'), prompt)
 })
 
 test('labels the target language for the agent', () => {
