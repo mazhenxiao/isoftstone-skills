@@ -17,7 +17,7 @@ import type {
 import { buildWikiTree as _buildWikiTree } from './paths'
 import { discoverRepos, scanRepo } from './scan'
 import type { RepoSummary } from './scan'
-import type { Domain } from './status'
+import type { Domain, DomainStatus } from './status'
 import type { GitRunner } from './scan'
 import {
   collectChangedFiles,
@@ -486,8 +486,126 @@ const gitRunner: GitRunner = (args, cwd) => git(cwd, [...args])
 
 let homeScanning = false
 
-/** 首页多仓视图：聚焦仓 + 工作区列表，逐个走 scanRepo（stamp 命中时不跑 git） */
-async function homeNow(orca: OrcaWorkerApi): Promise<HomeView> {
+const HOME_BATCH = 3
+
+type HomeEntry = { path: string; branch: string | null }
+
+/** 还没详扫的仓：只给占位摘要，scanAt 为 0 让首页显式标"待扫描" */
+function pendingSummary(entry: HomeEntry, language: string, pinned: boolean): RepoSummary {
+  const idle = {
+    status: 'missing' as DomainStatus,
+    baselineCommit: null,
+    pageCount: 0,
+    changedFiles: [] as string[],
+    run: null,
+    nonStandard: false
+  }
+  return {
+    path: entry.path,
+    name: entry.path.split('/').filter(Boolean).pop() ?? entry.path,
+    branch: entry.branch,
+    gitAvailable: false,
+    languages: [language],
+    wiki: idle,
+    cards: { ...idle },
+    cardTypes: {},
+    cardModuleCount: 0,
+    cardCount: 0,
+    updatedAt: null,
+    scanAt: 0,
+    scanError: null,
+    pinned
+  }
+}
+
+function sortRepos(repos: RepoSummary[]): RepoSummary[] {
+  return [...repos].sort(
+    (a, b) =>
+      Number(b.pinned) - Number(a.pinned) ||
+      Number(b.scanAt > 0) - Number(a.scanAt > 0) ||
+      a.name.localeCompare(b.name, 'zh')
+  )
+}
+
+let homeRepos: RepoSummary[] = []
+let homePending: HomeEntry[] = []
+let homeDrain: Promise<void> | null = null
+let homeSig = ''
+
+/** 只在内容真的变了时推送，且一次事件带一批（严禁每仓一事件撞宿主 post 限速） */
+function postHome(orca: OrcaWorkerApi, scanning: boolean): RepoSummary[] {
+  const list = sortRepos(homeRepos)
+  const sig =
+    `${scanning}|` +
+    list
+      .map((item) => `${item.path}#${item.scanAt}#${item.wiki.status}#${item.cards.status}#${item.pinned ? 1 : 0}#${item.scanError ?? ''}`)
+      .join(';')
+  if (sig !== homeSig) {
+    homeSig = sig
+    orca.panels.post('wiki.home', { repos: list, scanning })
+  }
+  return list
+}
+
+function upsertHomeRepo(summary: RepoSummary): void {
+  const at = homeRepos.findIndex((item) => item.path === summary.path)
+  if (at >= 0) homeRepos[at] = summary
+  else homeRepos.push(summary)
+}
+
+function markHomeError(path: string, message: string): void {
+  const at = homeRepos.findIndex((item) => item.path === path)
+  if (at >= 0 && homeRepos[at].scanAt === 0) homeRepos[at] = { ...homeRepos[at], scanError: message }
+}
+
+async function drainHome(orca: OrcaWorkerApi, store: IndexStore, lang: string, batched: boolean): Promise<void> {
+  let dirty = 0
+  while (homePending.length > 0) {
+    const entry = homePending.shift() as HomeEntry
+    try {
+      upsertHomeRepo(
+        await scanRepo(entry.path, { branch: entry.branch, git: gitRunner, store, lang })
+      )
+      dirty += 1
+    } catch (error) {
+      logError(orca, 'wiki.home.queue', error)
+      markHomeError(entry.path, '扫描失败')
+    }
+    if (batched && dirty >= HOME_BATCH) {
+      postHome(orca, true)
+      dirty = 0
+    }
+  }
+  if (dirty > 0 || !batched) postHome(orca, homePending.length > 0)
+}
+
+function ensureHomeDrain(orca: OrcaWorkerApi, store: IndexStore, lang: string): Promise<void> | null {
+  if (homeDrain) return homeDrain
+  if (homePending.length === 0) return null
+  const run = drainHome(orca, store, lang, true)
+  homeDrain = run
+  const release = () => {
+    if (homeDrain === run) homeDrain = null
+  }
+  void run.then(release, release)
+  return run
+}
+
+interface HomeOptions {
+  /** 等队列扫完再返回（重新扫描 / 单仓重试） */
+  wait?: boolean
+  /** 忽略索引缓存全量重扫 */
+  force?: boolean
+  /** 只详扫这一个仓（卡片墙上的"重试"按钮） */
+  only?: string | null
+}
+
+/**
+ * 首页多仓视图：首屏只同步详扫聚焦仓，其余用索引缓存兜住或先给占位，
+ * 未扫的排进共享队列按 HOME_BATCH 分批推送；重复请求不会把同一个仓排两次。
+ */
+async function homeNow(orca: OrcaWorkerApi, opts: HomeOptions = {}): Promise<HomeView> {
+  if (opts.wait && homeDrain) await homeDrain.catch(() => null)
   const settings = await readSettings(orca)
   const store = await runStore(orca)
   const cli = await ensureCli(orca, settings)
@@ -497,36 +615,45 @@ async function homeNow(orca: OrcaWorkerApi): Promise<HomeView> {
     focused ? [{ path: focused.path, branch: focused.branch ?? null }] : [],
     (lists?.workspaces ?? []).map((item) => ({ path: item.path, branch: item.branch ?? null }))
   ])
-  homeScanning = true
+  const pinnedSet = new Set(store.pinned())
+  const cache = store.repos()
+  const previous = new Map(homeRepos.map((item) => [item.path, item]))
+  const focusPath = focused ? normalizePath(focused.path) : null
+  const only = opts.only ? normalizePath(opts.only) : null
   const repos: RepoSummary[] = []
-  try {
-    for (const entry of found) {
-      try {
-        repos.push(
-          await scanRepo(entry.path, {
-            branch: entry.branch,
-            git: gitRunner,
-            store,
-            lang: settings.language
-          })
-        )
-      } catch (error) {
-        logError(orca, 'wiki.home.scan', error)
-      }
+  const queue: HomeEntry[] = []
+  const scanOne = async (entry: HomeEntry, fallback: RepoSummary): Promise<RepoSummary> => {
+    try {
+      return await scanRepo(entry.path, { branch: entry.branch, git: gitRunner, store, lang: settings.language })
+    } catch (error) {
+      logError(orca, 'wiki.home.scan', error)
+      return { ...fallback, scanError: '扫描失败' }
     }
-  } finally {
-    homeScanning = false
   }
-  const pinned = new Set(store.pinned())
-  repos.sort(
-    (a, b) =>
-      Number(pinned.has(b.path)) - Number(pinned.has(a.path)) || a.name.localeCompare(b.name, 'zh')
-  )
-  const view: HomeView = { repos, scanning: false, cli }
-  orca.panels.post('wiki.home', { repos, scanning: view.scanning })
-  return view
+  for (const entry of found) {
+    const cached = cache[entry.path] ?? previous.get(entry.path) ?? null
+    const pinned = pinnedSet.has(entry.path)
+    const base = cached && cached.scanAt > 0 ? { ...cached, pinned } : pendingSummary(entry, settings.language, pinned)
+    const stale = base.scanAt === 0
+    const targeted = entry.path === only
+    if (targeted || (stale && entry.path === focusPath && !opts.force)) {
+      repos.push(await scanOne(entry, base))
+      continue
+    }
+    repos.push(base)
+    if (stale || (opts.force && only === null)) queue.push(entry)
+  }
+  homeRepos = repos
+  const queued = new Set(homePending.map((item) => item.path))
+  for (const entry of queue) {
+    if (!queued.has(entry.path)) homePending.push(entry)
+  }
+  if (homeDrain) await ensureHomeDrain(orca, store, settings.language)
+  else if (opts.wait) await drainHome(orca, store, settings.language, false)
+  else ensureHomeDrain(orca, store, settings.language)
+  const list = opts.wait ? postHome(orca, homePending.length > 0) : sortRepos(homeRepos)
+  return { repos: list, scanning: homePending.length > 0, cli }
 }
-
 async function pinRepo(orca: OrcaWorkerApi, path: string, pinned: boolean): Promise<HomeView> {
   const store = await runStore(orca)
   const wanted = normalizePath(path)
@@ -1447,7 +1574,9 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('wiki.state', async (input) => refresh(orca, undefined, input?.path, input?.lang))
   orca.panels.handle('wiki.refresh', async (input) => refresh(orca, undefined, input?.path, input?.lang))
   orca.panels.handle('wiki.home', async () => homeNow(orca))
-  orca.panels.handle('wiki.rescan', async () => homeNow(orca))
+  orca.panels.handle('wiki.rescan', async (input) =>
+    homeNow(orca, input?.path ? { wait: true, only: input.path } : { wait: true, force: true })
+  )
   orca.panels.handle('wiki.pin', async (input) => pinRepo(orca, input.path, input.pinned))
   orca.panels.handle('wiki.page', async (input) =>
     input.nodeId && !input.path

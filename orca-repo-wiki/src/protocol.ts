@@ -21,7 +21,7 @@ export type {
   RunView
 } from './status'
 export { CARD_CATEGORY_NAMES, RELATION_KINDS } from './repowiki-cards'
-export { ERROR_CODES, STATUS_LABEL, errorCopy, stageLabel } from './status'
+export { ERROR_CODES, STATUS_LABEL, errorCopy, stageLabel, worseStatus } from './status'
 
 export type WikiStatus = 'missing' | 'ready' | 'stale' | 'generating'
 

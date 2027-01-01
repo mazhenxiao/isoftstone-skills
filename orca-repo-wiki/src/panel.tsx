@@ -57,6 +57,9 @@ const cardAtom = atom<CardContent | null>(null)
 const cardTabsAtom = atom<string[]>([])
 const cardQueryAtom = atom<string>('')
 const cardScopeAtom = atom<string | null>(null)
+const homeQueryAtom = atom<string>('')
+const homeStatusAtom = atom<string>('all')
+const homeLayoutAtom = atom<string>('card')
 
 // 旧面板只有 WikiStatus；有了 domains 之后一律读文件层状态
 const LEGACY_DOMAIN: Record<WikiStatus, DomainStatus> = {
@@ -357,6 +360,24 @@ async function openPage(path: string): Promise<void> {
   }
 }
 
+async function pinRepo(path: string, pinned: boolean): Promise<void> {
+  set(errorMessageAtom, null)
+  try {
+    set(homeAtom, await plugin.request('wiki.pin', { path, pinned }))
+  } catch (error) {
+    set(errorMessageAtom, errorText(error))
+  }
+}
+
+async function retryRepo(path: string): Promise<void> {
+  set(errorMessageAtom, null)
+  try {
+    set(homeAtom, await plugin.request('wiki.rescan', { path }))
+  } catch (error) {
+    set(errorMessageAtom, errorText(error))
+  }
+}
+
 function selectRepo(value: string): void {
   set(repoAtom, value || null)
   void load()
@@ -507,7 +528,17 @@ export default function Panel() {
     onSelectCard: (id) => void selectCard(id),
     onCloseCard: closeCard,
     onCardQuery: filterCards,
-    onCardScope: scopeCards
+    onCardScope: scopeCards,
+    homeQuery: read(homeQueryAtom),
+    homeStatus: read(homeStatusAtom),
+    homeLayout: read(homeLayoutAtom),
+    repoScope: currentRepo(state) ?? '',
+    onHomeQuery: (value) => set(homeQueryAtom, value),
+    onHomeStatus: (value) => set(homeStatusAtom, value),
+    onHomeLayout: (value) => set(homeLayoutAtom, value),
+    onFocusRepo: (path) => selectRepo(path),
+    onPin: (path, pinned) => void pinRepo(path, pinned),
+    onRetry: (path) => void retryRepo(path)
   }
   const status = state ? domainStatus(state) : 'missing'
 

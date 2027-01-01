@@ -50,6 +50,13 @@ export const STATUS_LABEL: Record<DomainStatus, string> = {
   unreadable: '读取失败'
 }
 
+/** 从严到宽的排序：首页要显示"更差"的那个域状态 */
+const SEVERITY: DomainStatus[] = ['ready', 'generating', 'stale', 'partial', 'missing', 'failed', 'unreadable']
+
+export function worseStatus(a: DomainStatus, b: DomainStatus): DomainStatus {
+  return SEVERITY.indexOf(b) > SEVERITY.indexOf(a) ? b : a
+}
+
 const ACTIVE_STATES: RunState[] = ['queued', 'running', 'cancelling']
 
 export function deriveDomainStatus(args: {

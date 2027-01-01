@@ -777,3 +777,73 @@ test('the knowledge-card view reads modules, card bodies and relations from the 
   await workerHandle.deactivate()
   await rm(sandbox, { recursive: true, force: true })
 })
+
+test('the home view details the focused repo first and batches the rest', async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), 'repo-wiki-home-'))
+  const fixture = join(sandbox, 'official-repo')
+  await cp(new URL('../test/fixtures/official-repo', import.meta.url).pathname, fixture, { recursive: true })
+  const others: string[] = []
+  for (let index = 0; index < 29; index += 1) {
+    const path = join(sandbox, `repo-${index}`)
+    await mkdir(path, { recursive: true })
+    others.push(path)
+  }
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: WORKSPACE_ID,
+        branch: 'main',
+        displayName: 'official-repo',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: WORKSPACE_ID, kind: 'worktree', name: 'official-repo', path: fixture, branch: 'main', hostId: 'local' },
+          ...others.map((path, index) => ({
+            id: `ws-${index + 2}`,
+            kind: 'folder',
+            name: path.split('/').pop() ?? path,
+            path,
+            branch: null,
+            hostId: 'local'
+          }))
+        ],
+        truncated: false
+      }
+    }
+  })
+  const workerHandle = await mountWorker(worker, { host })
+
+  const startedAt = Date.now()
+  const home = await workerHandle.request('wiki.home')
+  const elapsed = Date.now() - startedAt
+  // Review Focus ⑤：30 仓首屏只详扫聚焦仓，其余排队（假 git 下也必须 < 300ms）
+  assert.ok(elapsed < 300, `首屏耗时 ${elapsed}ms`)
+  assert.equal(home.repos.length, 30)
+  assert.deepEqual(
+    home.repos.filter((repo) => repo.scanAt > 0).map((repo) => repo.name),
+    ['official-repo']
+  )
+  assert.equal(home.repos.filter((repo) => repo.scanAt === 0).length, 29)
+  assert.equal(home.scanning, true)
+
+  const pinnedView = await workerHandle.request('wiki.pin', { path: others[3], pinned: true })
+  assert.equal(pinnedView.repos[0].path, others[3])
+  assert.equal(pinnedView.repos[0].pinned, true)
+
+  const rescan = await workerHandle.request('wiki.rescan')
+  assert.equal(rescan.repos.length, 30)
+  assert.equal(rescan.repos.filter((repo) => repo.scanAt === 0).length, 0)
+  assert.equal(rescan.scanning, false)
+  assert.equal(rescan.repos[0].path, others[3], '固定仓排序在最前')
+
+  const posts = workerHandle.posts.filter((post) => post.event === 'wiki.home')
+  const batches = posts.map((post) => (post.payload as { repos: unknown[] }).repos.length)
+  assert.ok(batches.every((count) => count >= 1), '每次事件至少带一个条目')
+  // 禁止每仓一事件：30 仓的推送数必须远小于仓数（批量 3 + 每次请求的全量推送）
+  assert.ok(posts.length < 30, `推送了 ${posts.length} 条事件`)
+  assert.ok(posts.length <= Math.ceil(29 / 3) + 3, `推送了 ${posts.length} 条事件`)
+
+  await workerHandle.deactivate()
+  await rm(sandbox, { recursive: true, force: true })
+})

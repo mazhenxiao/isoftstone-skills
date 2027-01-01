@@ -15,7 +15,9 @@ import {
   ListItem,
   Markdown,
   Progress,
+  RadioGroup,
   Row,
+  Select,
   Separator,
   Skeleton,
   Spinner,
@@ -32,6 +34,7 @@ import {
   CARD_CATEGORY_NAMES,
   STATUS_LABEL,
   errorCopy,
+  worseStatus,
   pageContentFits,
   stageLabel,
   type CardContent,
@@ -65,6 +68,11 @@ export interface PanelViewProps {
   cardTabs: string[]
   cardQuery: string
   cardScope: string | null
+  /** 首页卡片墙的本地筛选态 */
+  homeQuery: string
+  repoScope: string
+  homeStatus: string
+  homeLayout: string
   working: 'generate' | null
   onGenerate: (kind: 'full' | 'stale') => void
   onOpenPage: (path: string) => void
@@ -78,6 +86,12 @@ export interface PanelViewProps {
   onCloseCard: (id: string) => void
   onCardQuery: (value: string) => void
   onCardScope: (path: string | null) => void
+  onHomeQuery: (value: string) => void
+  onHomeStatus: (value: string) => void
+  onHomeLayout: (value: string) => void
+  onFocusRepo: (path: string) => void
+  onPin: (path: string, pinned: boolean) => void
+  onRetry: (path: string) => void
 }
 
 const STATUS_TONE: Record<DomainStatus, Tone> = {
@@ -111,7 +125,57 @@ function when(working: 'generate' | null) {
   return working !== null
 }
 
-export function HomeView({ home, state, working, onGenerate }: PanelViewProps) {
+const HOME_STATUS_OPTIONS = [
+  { value: 'all', label: '全部状态' },
+  { value: 'ready', label: '已生成' },
+  { value: 'missing', label: '未生成' },
+  { value: 'unreadable', label: '读取失败' }
+]
+
+const HOME_LAYOUT_OPTIONS = [
+  { value: 'card', label: '卡片' },
+  { value: 'list', label: '列表' }
+]
+
+const HOME_COLUMNS: TableColumn[] = [
+  { key: 'name', label: '仓库' },
+  { key: 'status', label: '状态', width: 'sm' },
+  { key: 'branch', label: '分支', width: 'xs' },
+  { key: 'wiki', label: '文档', align: 'end', width: 'xs' },
+  { key: 'cards', label: '知识卡', align: 'end', width: 'xs' },
+  { key: 'updated', label: '最近更新', width: 'md' }
+]
+
+/** 卡片墙只给一个主标签：两域里更差的那个；读不到算最高优先级 */
+function homeBadge(repo: RepoSummary): DomainStatus {
+  if (repo.scanError) return 'unreadable'
+  return worseStatus(repo.wiki.status, repo.cards.status)
+}
+
+function matchesHomeStatus(repo: RepoSummary, status: string): boolean {
+  if (status === 'all') return true
+  const primary = homeBadge(repo)
+  if (status === 'unreadable') return primary === 'unreadable' || primary === 'failed'
+  if (status === 'missing') return primary === 'missing' || primary === 'partial' || primary === 'generating'
+  return primary === status
+}
+
+export function HomeView({
+  home,
+  state,
+  working,
+  homeQuery,
+  homeStatus,
+  homeLayout,
+  onGenerate,
+  repoScope,
+  onHomeQuery,
+  onHomeStatus,
+  onHomeLayout,
+  onFocusRepo,
+  onPin,
+  onRetry
+}: PanelViewProps) {
   if (!home) {
     return (
       <Stack gap="sm">
@@ -139,6 +203,14 @@ export function HomeView({ home, state, working, onGenerate }: PanelViewProps) {
       </EmptyState>
     )
   }
+  const query = homeQuery.trim().toLowerCase()
+  const visible = home.repos.filter(
+    (repo) =>
+      matchesHomeStatus(repo, homeStatus) &&
+      (!query || repo.name.toLowerCase().includes(query) || repo.path.toLowerCase().includes(query))
+  )
+  const filtering = visible.length !== home.repos.length
+  const cards = homeLayout !== 'list'
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
@@ -149,29 +221,119 @@ export function HomeView({ home, state, working, onGenerate }: PanelViewProps) {
             : '未检测到 qoder wiki CLI，生成走 Agent 兜底'}
         </Text>
       </Row>
-      {home.scanning ? <Spinner label="正在重新扫描仓库" /> : null}
-      <Grid minItemWidth="md" gap="sm">
-        {home.repos.map((repo) => (
-          <Card key={repo.path} title={repo.name} description={repo.path}>
-            <Stack gap="xs">
-              <Row gap="xs" align="center">
-                {statusBadge(repo.wiki.status)}
-                <Text muted size="xs">{`${repo.wiki.pageCount} 个页面`}</Text>
-              </Row>
-              <Row gap="xs" align="center">
-                {statusBadge(repo.cards.status)}
-                <Text muted size="xs">{`${repo.cardCount} 张卡片 · ${repo.cardModuleCount} 个模块`}</Text>
-              </Row>
-              {repo.pinned ? <Text size="xs" muted>已固定到首页</Text> : null}
-              {repo.scanError ? (
-                <Text size="xs" tone="danger" truncate>
-                  {repo.scanError}
-                </Text>
-              ) : null}
-            </Stack>
-          </Card>
-        ))}
-      </Grid>
+
+      <Row gap="sm" align="end" wrap>
+        <Input
+          label="搜索仓库"
+          type="search"
+          value={homeQuery}
+          placeholder="按名称或路径过滤"
+          onChange={onHomeQuery}
+        />
+        <Select label="状态筛选" value={homeStatus} options={HOME_STATUS_OPTIONS} onChange={onHomeStatus} />
+        <RadioGroup
+          label="展示方式"
+          orientation="horizontal"
+          value={homeLayout}
+          options={HOME_LAYOUT_OPTIONS}
+          onChange={onHomeLayout}
+        />
+      </Row>
+
+      {home.scanning ? <Spinner label="正在扫描剩余仓库" /> : null}
+      {filtering ? (
+        <Row gap="xs" align="center">
+          <Text muted size="xs">{`筛选出 ${visible.length}/${home.repos.length} 个仓库`}</Text>
+          <Button variant="ghost" size="xs" icon="delete" onPress={() => { onHomeQuery(''); onHomeStatus('all') }}>
+            清除筛选
+          </Button>
+        </Row>
+      ) : null}
+
+      {visible.length === 0 ? (
+        <EmptyState title="没有符合条件的仓库" description="换个关键词或把状态筛选改回全部状态。" icon="search" />
+      ) : null}
+
+      {visible.length > 0 && cards ? (
+        <Grid minItemWidth="md" gap="sm">
+          {visible.map((repo) => (
+            <Card
+              key={repo.path}
+              title={repo.pinned ? `★ ${repo.name}` : repo.name}
+              description={repo.path}
+            >
+              <Stack gap="xs">
+                <Row gap="xs" align="center" wrap>
+                  {statusBadge(homeBadge(repo))}
+                  {repo.scanAt === 0 ? <Badge tone="neutral">待扫描</Badge> : null}
+                  {repo.path === repoScope ? <Badge tone="accent">当前</Badge> : null}
+                </Row>
+                {repo.scanError ? (
+                  <Text size="xs" tone="danger" truncate>
+                    {repo.scanError}
+                  </Text>
+                ) : null}
+                <KeyValue
+                  items={[
+                    { label: '分支', value: repo.branch ?? '—' },
+                    { label: '文档', value: `${repo.wiki.pageCount} 页` },
+                    { label: '知识卡', value: `${repo.cardCount} 张 · ${repo.cardModuleCount} 个模块` },
+                    { label: '最近更新', value: recentTime(repo.updatedAt ?? 0) }
+                  ]}
+                />
+                <Text muted size="xs">{`文档 ${STATUS_LABEL[repo.wiki.status]} · 知识卡 ${STATUS_LABEL[repo.cards.status]}`}</Text>
+                <Row gap="xs" align="center" wrap>
+                  <Button size="xs" variant="ghost" icon="book" onPress={() => onFocusRepo(repo.path)}>
+                    {`查看 ${repo.name}`}
+                  </Button>
+                  <IconButton
+                    icon="star"
+                    label={`${repo.pinned ? '取消固定' : '固定'} ${repo.name}`}
+                    onPress={() => onPin(repo.path, !repo.pinned)}
+                  />
+                  {repo.scanError || repo.scanAt === 0 ? (
+                    <Button
+                      size="xs"
+                      variant="ghost"
+                      icon="refresh"
+                      disabled={when(working)}
+                      onPress={() => onRetry(repo.path)}
+                    >
+                      {`重试 ${repo.name}`}
+                    </Button>
+                  ) : null}
+                </Row>
+              </Stack>
+            </Card>
+          ))}
+        </Grid>
+      ) : null}
+
+      {visible.length > 0 && !cards ? (
+        <Table
+          label="仓库列表"
+          columns={HOME_COLUMNS}
+          rows={visible.map((repo) => ({
+            key: repo.path,
+            cells: {
+              name: repo.pinned ? `★ ${repo.name}` : repo.name,
+              status: STATUS_LABEL[homeBadge(repo)] + (repo.scanAt === 0 ? ' · 待扫描' : ''),
+              branch: repo.branch ?? '—',
+              wiki: repo.wiki.pageCount,
+              cards: repo.cardCount,
+              updated: recentTime(repo.updatedAt ?? 0)
+            }
+          }))}
+          selectionMode="single"
+          selected={[repoScope]}
+          onSelectionChange={(selection) => {
+            const key = selection.keys[0]
+            if (key) onFocusRepo(key)
+          }}
+          onRowAction={(row) => onFocusRepo(row.key)}
+          emptyText="没有符合条件的仓库"
+        />
+      ) : null}
     </Stack>
   )
 }

@@ -234,6 +234,8 @@ function hostFor(
       'wiki.cards': cards,
       'wiki.card': card,
       'wiki.openFile': { opened: true },
+      'wiki.pin': home,
+      'wiki.rescan': home,
       'wiki.regeneratePage': { dispatched: true, reason: null },
       'wiki.generate': {
         terminalId: 'term-1',
@@ -634,6 +636,107 @@ test('the cards view shows a not-generated state instead of an error', async () 
 
   await view.press({ text: '生成 Repo Wiki（含知识卡片）' })
   assert.deepEqual(requestsOf(host, 'wiki.generate')[0]?.input, { kind: 'full' })
+
+  await view.unmount()
+})
+
+const HOME_WALL: HomeView = makeHome([
+  makeSummary(),
+  makeSummary({
+    path: '/tmp/other-one',
+    name: 'other-one',
+    wiki: { status: 'missing', baselineCommit: null, pageCount: 0, changedFiles: [], run: null, nonStandard: false },
+    cards: { status: 'missing', baselineCommit: null, pageCount: 0, changedFiles: [], run: null, nonStandard: false },
+    cardTypes: {},
+    cardCount: 0,
+    cardModuleCount: 0
+  }),
+  makeSummary({
+    path: '/tmp/broken',
+    name: 'broken',
+    scanError: 'zh/meta/repowiki-metadata.json 无法解析或不是 Qoder 形状',
+    scanAt: 0
+  })
+])
+
+test('the home wall labels each repo, marks pending scans and offers retry', async () => {
+  const host = hostFor(makeState(), HOME_WALL)
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ text: /仓库（3）/ }))
+  assert.ok(view.find({ text: /已是最新/ }))
+  assert.ok(view.find({ text: /未生成/ }))
+  assert.ok(view.find({ text: /待扫描/ }), '未详扫的仓标待扫描，而不是谎报未生成')
+  assert.ok(view.find({ text: /读取失败/ }), 'scanError 优先于状态标签')
+  assert.ok(view.find({ text: '重试 broken' }))
+  assert.equal(view.errors.length, 0)
+
+  await view.press({ text: '重试 broken' })
+  const retry = requestsOf(host, 'wiki.rescan')[0]
+  assert.deepEqual(retry?.input, { path: '/tmp/broken' })
+
+  await view.unmount()
+})
+
+test('the home wall pins a repo and shows the worse domain as the main badge', async () => {
+  const mixed = makeSummary({
+    cards: { status: 'missing', baselineCommit: null, pageCount: 0, changedFiles: [], run: null, nonStandard: false }
+  })
+  const host = hostFor(makeState(), makeHome([mixed]))
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ text: /未生成/ }), '两域不一致时主标签取更差的那个')
+  assert.ok(view.find({ text: /文档 已是最新 · 知识卡 未生成/ }))
+
+  await view.press({ label: '固定 sample' })
+  const pin = requestsOf(host, 'wiki.pin')[0]
+  assert.deepEqual(pin?.input, { path: '/tmp/sample', pinned: true })
+
+  await view.unmount()
+})
+
+test('the home wall filters by keyword and by status', async () => {
+  const view = await mount(panel, { host: hostFor(makeState(), HOME_WALL) })
+  assert.equal(view.findAll({ type: 'Card' }).length, 3)
+
+  await view.type({ type: 'Input' }, 'broken', { replace: true })
+  assert.ok(view.find({ text: /读取失败/ }))
+  assert.equal(view.find({ type: 'Card', label: 'other-one' }), null, '关键词过滤后不再列出未命中的仓')
+  assert.ok(view.find({ text: /筛选出 1\/3 个仓库/ }))
+
+  await view.type({ type: 'Input' }, '', { replace: true })
+  await view.select({ type: 'Select', label: '状态筛选' }, 'ready')
+  assert.equal(view.findAll({ type: 'Card' }).length, 1)
+  assert.equal(view.find({ type: 'Card', label: 'broken' }), null, '状态筛选只看主标签')
+  assert.ok(view.find({ text: /筛选出 1\/3 个仓库/ }))
+
+  await view.press({ text: '清除筛选' })
+  assert.equal(view.findAll({ type: 'Card' }).length, 3)
+  assert.equal(view.find({ text: /筛选出/ }), null)
+
+  await view.unmount()
+})
+
+test('the home wall switches repo scope and the list layout', async () => {
+  const view = await mount(panel, { host: hostFor(makeState(), HOME_WALL) })
+
+  await view.press({ text: '查看 other-one' })
+  assert.equal(view.valueOf({ type: 'Select', label: '仓库' }), '/tmp/other-one')
+
+  await view.select({ type: 'RadioGroup', label: '展示方式' }, 'list')
+  assert.equal(view.find({ type: 'Grid' }), null, '列表态不再画卡片')
+  const table = view.find({ type: 'Table' })
+  assert.ok(table)
+  assert.deepEqual((table?.props.rows as Array<{ key: string }>).map((row) => row.key), [
+    '/tmp/sample',
+    '/tmp/other-one',
+    '/tmp/broken'
+  ])
+  assert.ok((table?.props.rows as Array<{ cells: Record<string, string> }>).every((row) => row.cells.status))
+  assert.ok((table?.props.rows as Array<{ cells: Record<string, string> }>)[2].cells.status.includes('待扫描'))
+
+  await view.select({ type: 'RadioGroup', label: '展示方式' }, 'card')
+  assert.equal(view.findAll({ type: 'Card' }).length, 3)
 
   await view.unmount()
 })
