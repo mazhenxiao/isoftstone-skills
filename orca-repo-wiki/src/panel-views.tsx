@@ -131,6 +131,8 @@ export interface PanelViewProps {
   cardTabs: string[]
   cardQuery: string
   cardScope: string | null
+  /** 页面视角目录树的本地过滤条件 */
+  pageQuery: string
   /** 首页卡片墙的本地筛选态 */
   homeQuery: string
   repoScope: string
@@ -149,6 +151,7 @@ export interface PanelViewProps {
   onCloseCard: (id: string) => void
   onCardQuery: (value: string) => void
   onCardScope: (path: string | null) => void
+  onPageQuery: (value: string) => void
   onHomeQuery: (value: string) => void
   onHomeStatus: (value: string) => void
   onHomeLayout: (value: string) => void
@@ -647,14 +650,41 @@ function hasMermaid(content: string): boolean {
   return /```\s*mermaid/i.test(content)
 }
 
+/** 目录树本地过滤：命中节点连同祖先一起保留，未命中的分支整枝剪掉 */
+function filterNodes(
+  nodes: readonly WikiTreeNode[],
+  query: string
+): { visible: WikiTreeNode[]; hits: number } {
+  const needle = query.trim().toLowerCase()
+  if (!needle) return { visible: [...nodes], hits: nodes.length }
+  const byId = new Map(nodes.map((node) => [node.id, node]))
+  const keep = new Set<string>()
+  let hits = 0
+  for (const node of nodes) {
+    const haystack = `${node.title} ${node.relPath ?? ''}`.toLowerCase()
+    if (!haystack.includes(needle)) continue
+    hits += 1
+    const guard = new Set<string>()
+    let cursor: WikiTreeNode | undefined = node
+    while (cursor && !guard.has(cursor.id)) {
+      guard.add(cursor.id)
+      keep.add(cursor.id)
+      cursor = cursor.parentId ? byId.get(cursor.parentId) : undefined
+    }
+  }
+  return { visible: nodes.filter((node) => keep.has(node.id)), hits }
+}
+
 export function PagesView({
   state,
   tree,
   page,
   sourceMode,
   quote,
+  pageQuery,
   working,
   onGenerate,
+  onPageQuery,
   onSelectNode,
   onToggleSource,
   onOpenEditor,
@@ -687,6 +717,8 @@ export function PagesView({
     )
   }
   const nodes = tree?.nodes ?? []
+  const { visible, hits } = filterNodes(nodes, pageQuery)
+  const pageFiltering = pageQuery.trim() !== ''
   const selected = page?.nodeId ?? null
   const fitted = page && !page.emptyDir ? pageContentFits(page.content) : null
   const mermaid = fitted !== null && hasMermaid(fitted.body)
@@ -703,11 +735,33 @@ export function PagesView({
       ) : (
         <Grid columns={2} gap="sm">
           <Stack gap="xs">
+            <Row gap="sm" align="end" wrap>
+              <Input
+                label="搜索页面"
+                type="search"
+                value={pageQuery}
+                placeholder="按标题或路径过滤"
+                onChange={onPageQuery}
+              />
+              {pageFiltering ? (
+                <Button variant="ghost" size="xs" icon="delete" onPress={() => onPageQuery('')}>
+                  清空过滤
+                </Button>
+              ) : null}
+            </Row>
+            {pageFiltering ? (
+              <Text size="xs" muted>{`筛选出 ${hits} 个页面`}</Text>
+            ) : null}
+            {pageFiltering && hits === 0 ? (
+              <Text size="xs" muted>
+                没有符合条件的页面，换个关键词。
+              </Text>
+            ) : null}
             <Tree
               label="Repo Wiki 目录"
-              items={treeItems(nodes, selected)}
+              items={treeItems(visible, selected)}
               selected={selected ?? undefined}
-              defaultExpanded={nodes.filter((node) => node.hasChildren).map((node) => node.id)}
+              defaultExpanded={visible.filter((node) => node.hasChildren).map((node) => node.id)}
               onSelect={(item) => onSelectNode(item.key)}
               onAction={(item) => onSelectNode(item.key)}
               maxHeight="lg"

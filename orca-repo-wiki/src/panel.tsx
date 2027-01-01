@@ -62,6 +62,8 @@ const cardsAtom = atom<CardsViewResult | null>(null)
 const cardAtom = atom<CardContent | null>(null)
 const cardTabsAtom = atom<string[]>([])
 const cardQueryAtom = atom<string>('')
+const pageQueryAtom = atom<string>('')
+const changedExpandedAtom = atom<boolean>(false)
 const cardScopeAtom = atom<string | null>(null)
 const homeQueryAtom = atom<string>('')
 const homeStatusAtom = atom<string>('all')
@@ -89,6 +91,9 @@ const DOMAIN_TONE: Record<DomainStatus, Tone> = {
 }
 
 const OVERVIEW_TITLES = new Set(['概述', '概览', 'Overview'])
+
+/** 变更文件默认只列前若干条，其余靠"展开全部"展开，避免把面板顶长 */
+const CHANGED_PREVIEW = 6
 
 const NO_CLI: CliInfo = { available: false, command: 'qoder', version: null, checkedAt: 0 }
 
@@ -560,6 +565,7 @@ function controls(state: WikiState | null, home: HomeData | null) {
 function alerts(state: WikiState | null, working: 'generate' | null) {
   if (!state) return null
   const changed = state.changedFiles.length
+  const expanded = read(changedExpandedAtom)
   return (
     <Stack gap="sm">
       {state.status === 'missing' ? (
@@ -584,15 +590,24 @@ function alerts(state: WikiState | null, working: 'generate' | null) {
           icon="warning"
         >
           <Stack gap="xs">
-            {state.changedFiles.slice(0, 6).map((file) => (
-              <Text key={file} size="xs" muted truncate>
-                {file}
-              </Text>
-            ))}
-            {changed > 6 ? (
-              <Text size="xs" muted>
-                …还有 {changed - 6} 个
-              </Text>
+            {(expanded ? state.changedFiles : state.changedFiles.slice(0, CHANGED_PREVIEW)).map(
+              (file) => (
+                <Text key={file} size="xs" muted truncate>
+                  {file}
+                </Text>
+              )
+            )}
+            {changed > CHANGED_PREVIEW ? (
+              <Button
+                variant="ghost"
+                size="xs"
+                icon={expanded ? 'collapse' : 'expand'}
+                onPress={() => set(changedExpandedAtom, !expanded)}
+              >
+                {expanded
+                  ? `收起（仅看前 ${CHANGED_PREVIEW} 个）`
+                  : `展开全部 ${changed} 个变更文件`}
+              </Button>
             ) : null}
             <Row gap="xs">
               <Button
@@ -637,6 +652,7 @@ export default function Panel() {
     page: read(pageAtom),
     sourceMode: read(sourceModeAtom),
     quote: read(quoteAtom),
+    pageQuery: read(pageQueryAtom),
     working,
     onGenerate: (kind) => void generate(kind),
     onOpenPage: (path) => void openPage(path),
@@ -646,6 +662,7 @@ export default function Panel() {
     onOpenFile: (file) => void openFile(file),
     onCopyQuote: copyQuote,
     onDispatch: () => void dispatchPage(),
+    onPageQuery: (value) => set(pageQueryAtom, value),
     editing: read(editingAtom),
     draft: read(draftAtom),
     onEdit: startEdit,

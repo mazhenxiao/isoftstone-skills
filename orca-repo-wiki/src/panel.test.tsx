@@ -457,6 +457,29 @@ test('the pages tab draws the catalog tree and loads the selected page body', as
   await view.unmount()
 })
 
+test('the pages view filters the catalog tree and keeps the matched branch', async () => {
+  const host = hostFor(makeState())
+  const view = await openPages(host)
+
+  await view.type({ type: 'Input' }, 'Redis', { replace: true })
+
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    ['c_arch', 'c_common', 'c_redis'],
+    '命中节点连祖先一起留下，未命中的概述被剪掉'
+  )
+  assert.ok(view.find({ text: /筛选出 1 个页面/ }))
+
+  await view.press({ text: '清空过滤' })
+  assert.equal(flatten(treeItems(view)).length, 4, '清空过滤后目录树恢复完整')
+
+  await view.type({ type: 'Input' }, '不存在的页面', { replace: true })
+  assert.ok(view.find({ text: /没有符合条件的页面/ }))
+  assert.equal(flatten(treeItems(view)).length, 0)
+
+  await view.unmount()
+})
+
 // Task 22：面板内的"编辑此页"——行内改正文并回写，编辑器打开仍是首选路径。
 // Task 23：概览页的"作用分布"必须写明口径，且没数据时不摆空表。
 test('the overview shows local effect counts with an honest caption', async () => {
@@ -606,6 +629,26 @@ test('shows stale changes and regenerates stale pages', async () => {
 
   const generateCall = requestsOf(host, 'wiki.generate')[0]
   assert.deepEqual(generateCall?.input, { kind: 'stale' })
+
+  await view.unmount()
+})
+
+test('the stale callout reveals the whole changed-file list only on demand', async () => {
+  const files = Array.from({ length: 8 }, (_, index) => `src/module-${index + 1}/index.ts`)
+  const host = hostFor(
+    makeState({ status: 'stale', changedFiles: files, domains: { wiki: 'stale', cards: 'ready' } })
+  )
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ text: /8 个文件在上次生成后变更/ }))
+  assert.equal(view.find({ text: /src\/module-7\/index\.ts/ }), null, '默认只列前 6 条')
+  assert.ok(view.find({ text: /展开全部 8 个变更文件/ }))
+
+  await view.press({ text: '展开全部 8 个变更文件' })
+  assert.ok(view.find({ text: /src\/module-7\/index\.ts/ }), '展开后第 7、8 条也列出来')
+
+  await view.press({ text: '收起（仅看前 6 个）' })
+  assert.equal(view.find({ text: /src\/module-7\/index\.ts/ }), null)
 
   await view.unmount()
 })
