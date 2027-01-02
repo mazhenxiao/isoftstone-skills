@@ -146,7 +146,7 @@ export interface PanelViewProps {
   onHomeLayout: (value: string) => void
   /** 下发扫描范围；dir 档必须带上已确认的目录 */
   onHomeScope: (mode: HomeScopeMode, root?: string) => void
-  onHomeScopeDraft: (mode: string | null) => void
+  onHomeScopeDraft: (mode: string) => void
   onHomeRootDraft: (value: string) => void
   onFocusRepo: (path: string) => void
   onPin: (path: string, pinned: boolean) => void

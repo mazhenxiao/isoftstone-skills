@@ -1413,16 +1413,29 @@ test('switching scope while the queue drains keeps out-of-scope repos off the wa
 
 test('a scan directory that went away falls back to the focused directory with a note', async () => {
   const sandbox = await scopeFixtures('gone', ['proj/repo-a', 'bots/repo-x'])
-  const workerHandle = await mountWorker(worker, { host: scopeHost(sandbox, join(sandbox, 'proj', 'repo-a')) })
+  const proj = join(sandbox, 'proj')
+  const bots = join(sandbox, 'bots')
+  const workerHandle = await mountWorker(worker, { host: scopeHost(sandbox, join(proj, 'repo-a')) })
 
-  await workerHandle.request('wiki.homeScope', { mode: 'dir', root: join(sandbox, 'bots') })
-  await rm(join(sandbox, 'bots'), { recursive: true, force: true })
+  await workerHandle.request('wiki.homeScope', { mode: 'dir', root: bots })
+  await rm(bots, { recursive: true, force: true })
 
-  const home = await workerHandle.request('wiki.home')
-  assert.equal(home.scope.mode, 'cwd', '目录没了要退回当前目录，而不是留一个空墙')
-  assert.equal(home.scope.root, join(sandbox, 'proj'))
-  assert.match(home.scope.note ?? '', /不存在/, '降级要说得出原因')
-  assert.ok(home.repos.some((item: { name: string }) => item.name === 'repo-a'))
+  const gone = await workerHandle.request('wiki.home')
+  assert.equal(gone.scope.mode, 'cwd', '目录没了要退回当前目录，而不是留一个空墙')
+  assert.equal(gone.scope.root, proj)
+  assert.match(gone.scope.note ?? '', /不存在/, '降级要说得出原因')
+  assert.ok(gone.repos.some((item: { name: string }) => item.name === 'repo-a'))
+
+  await writeFile(bots, 'x', 'utf8')
+  const swapped = await workerHandle.request('wiki.home')
+  assert.equal(swapped.scope.mode, 'cwd', '同一路径变成文件也要退回，只判存在会漏')
+  await rm(bots, { force: true })
+
+  await mkdir(bots, { recursive: true })
+  const back = await workerHandle.request('wiki.home')
+  assert.equal(back.scope.mode, 'dir', '目录恢复后仍按存盘的指定目录扫，不用重设')
+  assert.equal(back.scope.root, bots)
+  assert.ok(!back.scope.note, '降级说明只在降级时出现')
 
   await workerHandle.deactivate()
   await rm(sandbox, { recursive: true, force: true })
@@ -1438,6 +1451,12 @@ test('a pinned repo outside the scan root is backfilled and a non-directory root
   assert.ok(
     pinned.repos.some((item: { name: string; pinned: boolean }) => item.name === 'repo-x' && item.pinned),
     '固定的仓既不在范围内也不是聚焦仓，仍要留在墙上'
+  )
+
+  const all = await workerHandle.request('wiki.homeScope', { mode: 'all' })
+  assert.ok(
+    all.repos.some((item: { name: string; pinned: boolean }) => item.name === 'repo-x' && item.pinned),
+    '固定仓在「Orca 全部工作区」档也要保留'
   )
 
   await assert.rejects(

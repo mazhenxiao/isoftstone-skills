@@ -2,6 +2,7 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import type {
   CardsViewResult,
   CliInfo,
+  HomeScope,
   HomeView,
   RepoSummary,
   RunView,

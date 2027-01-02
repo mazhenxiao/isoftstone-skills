@@ -262,3 +262,20 @@ fresh reviewer 判「需修后发布」，3 条必修 + 4 条建议，逐条核�
 - 复跑门禁：`orca plugin test` 186 pass / 0 fail（新增 7 条），`orca plugin check` ok，`orca plugin shot local.repo-wiki` → `/tmp/home-scope/home-fix.png` `errors: []`、`settled: true`；实测本 worktree 的 `cwd` 档显示 1 个仓（`spurdog`，分支 `mazhenxiao/spurdog`），范围行 `/Users/issuser/orca/workspaces/isoftstone-skills`。
 
 - 实测（`orca plugin shot local.repo-wiki` → `/tmp/home-scope/home.png`）：默认档下卡片墙从 6 个仓缩到 2 个（`smartpark`、`smartpark-web`），范围行显示 `/Users/issuser/work/中国远洋`；门禁 `orca plugin test` 179 pass / 0 fail，`orca plugin check` ok。
+## 验收步骤（人工）
+
+前置：`local.repo-wiki` 已 dev-load 指向本工作区；改过代码先 `orca plugin dev reload`。
+
+1. **默认档**：打开面板首页 → 「扫描范围」显 `当前目录`，范围行显 `扫描范围：当前目录 · <聚焦仓的父目录>`；墙上只有该目录本身（若它是仓）+ 一层子目录里的仓（有 `.git` 或 `.qoder/repowiki`），`bots`/别的项目不出现，`.hidden` 与两层以下也不出现。
+2. **聚焦仓常驻**：无论切到哪档，聚焦仓都在墙上并带「当前」徽标。
+3. **固定仓跨范围**：★ 一个不在当前范围内的仓 → 三档之间来回切，它始终在墙上（含「Orca 全部工作区」档）。
+4. **指定目录**：选「指定目录」只出现输入框、不发请求；填 `~/某目录/` 点「应用」→ 范围行显归一后的绝对路径且墙重出；填不存在的路径或指向文件 → 顶部报「扫描目录不存在/不是目录」，刷新面板确认范围仍是上一档。
+5. **逃生口**：切「Orca 全部工作区」→ 墙 = 注册表全量（改动前的行为），范围行不带路径。
+6. **降级**：把指定目录从磁盘删掉 → 点「刷新」→ 退回 `当前目录` 并显红字 `扫描目录不存在，已退回当前目录：<path>`；重建该目录再刷新 → 回到指定目录档、红字消失。
+7. **分支不串**：在一个未注册到 Orca 的仓里 `git checkout -b tmp/x` → 刷新首页 → 卡片「分支」显 `tmp/x`，不是缓存里的旧分支。
+8. **空墙可达**：把范围指到空目录（或没有聚焦仓）→ 显示 `仓库（0）` + 空态说明，但「扫描范围」下拉仍可用，能切回来。
+9. **持久化**：切到某档后重启 Orca（或 reload 插件）→ 打开面板仍是那档。
+10. **筛选与范围互不干扰**：搜索框按名称/路径过滤当前墙并显 `筛选出 N/M 个仓库`，「清除筛选」恢复；范围切换不受搜索影响。
+11. **切档不越界**：范围切窄的瞬间后台还在扫的仓不会回填进新墙（等 Spinner 结束后墙稳定）。
+
+自动化门禁：`cd orca-repo-wiki && orca plugin test`（186 pass / 0 fail）、`orca plugin check`（6 场景无 runtime error）、`orca plugin shot local.repo-wiki`（`errors: []`）。

@@ -643,28 +643,21 @@ async function resolveHomeEntries(
   lists: { workspaces?: Array<{ path: string; branch: string | null }> } | null
 ): Promise<HomeEntry[]> {
   const registered = lists?.workspaces ?? []
-  if (scope.mode === 'all') {
-    return discoverRepos([
-      focused ? [{ path: focused.path, branch: focused.branch ?? null }] : [],
-      registered.map((item) => ({ path: item.path, branch: item.branch ?? null }))
-    ])
-  }
   const branchByPath = new Map(registered.map((item) => [normalizePath(item.path), item.branch ?? null]))
-  const found = await findReposUnder(scope.root ?? '')
-  const paths = [
-    ...new Set([
-      ...(focused ? [normalizePath(focused.path)] : []),
-      ...found,
-      ...store.pinned().map((item) => normalizePath(item))
-    ])
-  ]
+  const focus = focused ? [{ path: focused.path, branch: focused.branch ?? null }] : []
+  const found =
+    scope.mode === 'all'
+      ? focus.concat(registered.map((item) => ({ path: item.path, branch: item.branch ?? null })))
+      : focus.concat((await findReposUnder(scope.root ?? '')).map((path) => ({ path })))
+  // 固定仓跨范围保留：三档都补在最后，否则钉住但不在本范围/注册表里的仓会在切档时消失
   return Promise.all(
-    paths.map(async (path): Promise<HomeEntry> => ({
-      path,
+    discoverRepos([found, store.pinned().map((path) => ({ path }))]).map(async (entry): Promise<HomeEntry> => {
+      const path = normalizePath(entry.path)
       // 注册表不知道的候选要现读 HEAD：branch 给 null 在 scanRepo 里是「吃缓存」的通配，
       // 缓存里的旧分支会被当成现状，卡片与 run 键都会对到别的分支上
-      branch: branchByPath.get(path) || (await readHeadBranch(path)) || null
-    }))
+      const known = entry.branch || branchByPath.get(path) || null
+      return { path, branch: known || (await readHeadBranch(path)) || null }
+    })
   )
 }
 
@@ -732,10 +725,13 @@ async function homeNow(orca: OrcaWorkerApi, opts: HomeOptions = {}): Promise<Hom
   const scope = await storedScope(store, focused)
   homeScopeShown = scope
   const found = await resolveHomeEntries(store, scope, focused, lists)
-  // 范围变窄后，旧范围排队还没扫的仓不能再回填卡片墙
-  const keep = new Set(found.map((entry) => entry.path))
-  homeScopeKeep = keep
-  homePending = homePending.filter((entry) => keep.has(entry.path))
+  // 范围变窄后，旧范围排队还没扫的仓不能再回填卡片墙；留下的条目要换成新算出的分支
+  const fresh = new Map(found.map((entry) => [entry.path, entry]))
+  homeScopeKeep = new Set(fresh.keys())
+  homePending = homePending.flatMap((entry) => {
+    const next = fresh.get(entry.path)
+    return next ? [next] : []
+  })
   const pinnedSet = new Set(store.pinned())
   const cache = store.repos()
   const previous = new Map(homeRepos.map((item) => [item.path, item]))
@@ -769,7 +765,7 @@ async function homeNow(orca: OrcaWorkerApi, opts: HomeOptions = {}): Promise<Hom
   for (const entry of queue) {
     if (!queued.has(entry.path)) homePending.push(entry)
   }
-  if (homeDrain) await ensureHomeDrain(orca, store, settings.language)
+  if (homeDrain) await ensureHomeDrain(orca, store, settings.language).catch(() => null)
   else if (opts.wait) await drainHome(orca, store, settings.language, false)
   else ensureHomeDrain(orca, store, settings.language)
   const list = opts.wait ? postHome(orca, homePending.length > 0) : sortRepos(homeRepos)
@@ -2156,6 +2152,13 @@ export function deactivate(): void {
   if (managerHandle) managerHandle.dispose()
   managerHandle = null
   storeHandle = null
+  // 首页的模块级状态属于上一次激活，留着会让重启后的第一屏拿到旧范围/旧队列
+  homeRepos = []
+  homePending = []
+  homeDrain = null
+  homeScopeKeep = null
+  homeScopeShown = { mode: 'cwd', root: null }
+  homeSig = ''
   cliCache = null
   cliRef.available = false
   api = null

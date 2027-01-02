@@ -235,6 +235,9 @@ async function pickScope(mode: HomeScopeMode, root?: string): Promise<void> {
 /** 「指定目录」只先露出输入框，避免把空路径下发给 worker */
 function draftScope(mode: string): void {
   if (mode === 'dir') {
+    // 已经在指定目录档时把生效目录填回去，用户改一下就能用，不用重打整条路径
+    const shown = read(homeScopeAtom)
+    if (!read(homeRootDraftAtom) && shown?.mode === 'dir') set(homeRootDraftAtom, shown.root ?? '')
     set(homeScopeDraftAtom, 'dir')
     return
   }
