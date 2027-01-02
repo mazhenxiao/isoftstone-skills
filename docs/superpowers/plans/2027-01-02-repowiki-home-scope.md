@@ -248,4 +248,17 @@ git commit -m "docs(repo-wiki): 记录首页扫描范围口径"
 - 既有的「30 仓首屏只详扫聚焦仓」用例给兄弟目录补了 `.git` 文件：默认档换成目录发现后，纯空目录不再算仓；补完这条用例顺带覆盖了新发现路径。
 - 选「指定目录」只露出输入框，点「应用」才下发请求（空路径会被 worker 拒），草稿态走面板层 `homeScopeDraftAtom`；`~` 归一做成 `scan.ts` 的纯函数 `expandHomePath(raw, home)`，worker 侧只校验存在与是否目录，便于单测。
 - 范围变窄时在 `homeNow` 里裁 `homePending`，避免旧范围排队未扫的仓继续回填卡片墙；`postHome` 的签名并入 scope，换范围一定会推送。
+## 复查修正（2027-01-02，`4b60cdb`）
+
+fresh reviewer 判「需修后发布」，3 条必修 + 4 条建议，逐条核过源码后按下面处理：
+
+- **必修 1 成立**：`scan.ts:197` 的 `opts.branch === null` 是缓存通配而不是"未知待解析"，目录发现的仓不在 `workspace.list` 里，缓存旧分支会冒充现状。修法选在**候选阶段**解析而不是改 `scanRepo`：新增 `scan.ts readHeadBranch(path)`（读 `.git/HEAD`，worktree 跟 `gitdir:` 指针，游离 HEAD 给 null），`resolveHomeEntries` 按「注册表 → HEAD → null」取分支。`scanRepo` 的"stamp 不变就不跑 git"契约（`scan.test.ts:145` 钉着）保持不变，且 HEAD 是文件读，比 spawn git 便宜。
+- **必修 2 成立**：`homePending.filter` 挡不住已 `shift()` 出去在 `await scanRepo` 的那条，而 `homeNow` 又要 `await` 这个 drain，回包后 `upsertHomeRepo` 把旧范围仓 push 回新墙。修法：候选集存成模块级 `homeScopeKeep`，`upsertHomeRepo` 按其过滤（一处收口，`postHome` 不用再判）。
+- **必修 3 成立**：`repos.length === 0` 的提前 return 不含范围控件，无聚焦仓或 dir 目录为空时换不回「Orca 全部工作区」，且"打开本地项目后 Orca 会自动列出"与新语义相反。修法：删掉提前 return，工具栏常驻，空态改成范围内没有产物的说明；筛选空态另判 `home.repos.length > 0`，不出现两个空态。
+- **建议 4 已修**：`storedScope` 改异步校验 dir 的 root，目录已删/不是目录 → 退回 `cwd` 并回传 `HomeScope.note`，`postHome` 签名并入 note，面板用 danger 文本显示降级原因（不静默）。
+- **建议 5 已修**：pinned 补录改用「既不在 root 下也非聚焦仓」的仓（原来 pin 的是聚焦仓，删掉补录循环也照样过 —— 确认假绿）；补上 plan 点名的两条：root 指向文件要 throw、无聚焦仓时 `repos` 为空且不退回全量。
+- **建议 7 已修**：`pickScope` 请求前清 `homeScopeDraftAtom`，失败时下拉回到真正生效那档，不再与范围行矛盾。切档 await drain 期间的 pending 态没做（`scanning` 的 Spinner 已覆盖大部分场景）。
+- **建议 6 未改，记为已知限制**：`findReposUnder` 的 `max` 只截结果不截工作量（上万个非仓子目录仍会逐个 stat），且每次 `homeNow` 重跑。范围是给"项目集合目录"用的，不是给 `~` 用的；真要扫大目录该走 `all` 档的注册表。
+- 复跑门禁：`orca plugin test` 186 pass / 0 fail（新增 7 条），`orca plugin check` ok，`orca plugin shot local.repo-wiki` → `/tmp/home-scope/home-fix.png` `errors: []`、`settled: true`；实测本 worktree 的 `cwd` 档显示 1 个仓（`spurdog`，分支 `mazhenxiao/spurdog`），范围行 `/Users/issuser/orca/workspaces/isoftstone-skills`。
+
 - 实测（`orca plugin shot local.repo-wiki` → `/tmp/home-scope/home.png`）：默认档下卡片墙从 6 个仓缩到 2 个（`smartpark`、`smartpark-web`），范围行显示 `/Users/issuser/work/中国远洋`；门禁 `orca plugin test` 179 pass / 0 fail，`orca plugin check` ok。
