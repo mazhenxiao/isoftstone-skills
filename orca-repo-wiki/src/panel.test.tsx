@@ -612,49 +612,49 @@ test('reacts to worker events pushed by the worker', async () => {
   await view.unmount()
 })
 
-test('the cards tab groups cards by module and opens a card body in the center editor', async () => {
+test('the cards tab draws one tree with cards as leaves and opens a card in the center editor', async () => {
   const host = hostFor(makeState())
   const view = await openCards(host)
 
   assert.equal(requestsOf(host, 'wiki.cards').length, 1)
   assert.deepEqual(requestsOf(host, 'wiki.cards')[0]?.input, { path: '/tmp/sample', lang: 'zh' })
   assert.ok(view.find({ text: /知识卡片（7）/ }))
-  assert.equal(requestsOf(host, 'wiki.card').length, 0, '只出列表，不再拉卡片正文')
-  assert.equal(view.find({ text: /公共能力封装一览/ }), null, '正文不在面板里渲染')
-  assert.equal(view.findAll({ type: 'Tree' }).length, 1, '知识卡片视角只画模块树')
-  assert.ok(view.find({ text: /公共模块（3 张）/ }), '模块名只出现在分组标题')
-  assert.ok(view.find({ text: /仓库级（2 张）/ }), '仓库级卡片单独成组')
-  assert.equal(view.findAll({ type: 'List' }).length, 4, '每个模块一个列表')
-  assert.equal(view.find({ text: /公共模块概览/ }), null, '行标题不再重复模块名与类别')
+  assert.equal(requestsOf(host, 'wiki.card').length, 0, '只出树，不拉卡片正文')
+  assert.equal(view.find({ text: /公共模块概览/ }), null, '卡片标题不进树，正文更不在面板里渲染')
+  assert.equal(view.findAll({ type: 'Tree' }).length, 1, '只剩一棵树')
+  assert.equal(view.findAll({ type: 'List' }).length, 0, '末层平铺区已删')
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    [
+      'common', 'card:card-overview', 'card:card-arch', 'card:card-tech',
+      'common/redis', 'card:redis-overview',
+      'system', 'card:sys-conventions',
+      '~repo-level', 'card:repo/overview', 'card:repo/tech_stack'
+    ],
+    '模块在前、该模块的卡片紧随其后，仓库级卡片挂在虚拟节点下'
+  )
 
-  await view.press({ label: '架构设计' })
+  await view.activateItem({ type: 'Tree' }, 'card:card-arch')
   assert.deepEqual(requestsOf(host, 'wiki.openFile')[0]?.input, {
     file: '.qoder/repowiki/knowledge/zh/smartpark-common/架构设计.md',
     repo: '/tmp/sample'
-  }, '点击卡片按 repowiki 根拼路径交中间编辑区')
+  }, '点叶子按 repowiki 根拼路径交中间编辑区')
 
   await view.unmount()
 })
 
-test('the cards view filters cards locally and scopes the list to a module', async () => {
-  const host = hostFor(makeState())
-  const view = await openCards(host)
+test('the cards view prunes the tree to cards matching the query', async () => {
+  const view = await openCards(hostFor(makeState()))
 
   await view.type({ type: 'Input' }, 'Redis', { replace: true })
-  assert.ok(view.find({ text: /Redis 封装（1 张）/ }), '命中卡片仍带模块分组')
-  assert.equal(view.find({ label: '架构设计' }), null, '过滤后未命中的卡片不再列出')
-  assert.ok(view.find({ text: /筛选出 1\/5 张卡片/ }))
 
-  await view.type({ type: 'Input' }, '', { replace: true })
-  await view.selectItem({ type: 'Tree' }, 'common')
-  assert.ok(view.find({ text: /取消模块筛选/ }))
-  assert.ok(view.find({ text: /筛选出 3\/5 张卡片/ }))
-  assert.equal(view.findAll({ type: 'List' }).length, 1, '按模块筛选后合成一个列表')
-  assert.equal(view.find({ text: /公共模块（3 张）/ }), null, '筛选后模块名已在树上，不再重复组标题')
-  assert.equal(view.find({ text: /仓库级（/ }), null, '按模块筛选时不列仓库级卡片')
-
-  await view.press({ text: '取消模块筛选' })
-  assert.ok(view.find({ text: /仓库级（2 张）/ }), '取消筛选后仓库级卡片回来')
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    ['common', 'common/redis', 'card:redis-overview'],
+    '命中卡片连祖先模块保留，未命中的卡片剪掉'
+  )
+  assert.ok(view.find({ text: /筛选出 1\/7 张卡片/ }))
+  assert.equal(view.find({ text: /取消模块筛选/ }), null, '点击模块不再兼职筛选')
 
   await view.unmount()
 })
@@ -673,7 +673,7 @@ test('switching the focused repo reloads the tree and cards instead of keeping t
   assert.ok(requestsOf(host, 'wiki.cards').length > cardsBefore, '换仓后重拉知识卡片')
   assert.ok(requestsOf(host, 'wiki.tree').length > treeBefore, '换仓后重拉目录')
 
-  await view.press({ label: '架构设计' })
+  await view.activateItem({ type: 'Tree' }, 'card:card-arch')
   const opened = requestsOf(host, 'wiki.openFile').at(-1)?.input as { repo?: string } | undefined
   assert.equal(opened?.repo, '/tmp/other-one', '打开的是新仓，不会把旧仓的相对路径带过去')
 

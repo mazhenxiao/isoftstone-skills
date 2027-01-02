@@ -57,7 +57,6 @@ const cardsAtom = atom<CardsViewResult | null>(null)
 const cardQueryAtom = atom<string>('')
 const pageQueryAtom = atom<string>('')
 const changedExpandedAtom = atom<boolean>(false)
-const cardScopeAtom = atom<string | null>(null)
 const homeQueryAtom = atom<string>('')
 const homeStatusAtom = atom<string>('all')
 const homeLayoutAtom = atom<string>('card')
@@ -183,12 +182,11 @@ function reloadArtifactViews(): void {
   set(selectedNodeAtom, null)
   set(pageQueryAtom, '')
   set(cardsAtom, null)
-  set(cardScopeAtom, null)
   set(cardQueryAtom, '')
   void Promise.all([loadTree(), loadCards()])
 }
 
-/** 卡片视角只拉文件层快照：模块树/列表本地过滤，正文交中间编辑区 */
+/** 卡片视角只拉文件层快照：单棵模块树本地过滤，正文交中间编辑区 */
 async function loadCards(): Promise<void> {
   const state = read(stateAtom)
   const repo = currentRepo(state)
@@ -199,10 +197,6 @@ async function loadCards(): Promise<void> {
       ...(lang ? { lang } : {})
     })
     set(cardsAtom, cards)
-    const scope = read(cardScopeAtom)
-    if (scope !== null && !cards.modules.some((item) => item.path === scope)) {
-      set(cardScopeAtom, null)
-    }
   } catch (error) {
     set(cardsAtom, null)
     set(errorMessageAtom, errorText(error))
@@ -211,10 +205,6 @@ async function loadCards(): Promise<void> {
 
 function filterCards(value: string): void {
   set(cardQueryAtom, value)
-}
-
-function scopeCards(path: string | null): void {
-  set(cardScopeAtom, path)
 }
 
 async function load(): Promise<void> {
@@ -529,10 +519,8 @@ export default function Panel() {
     onPageQuery: (value) => set(pageQueryAtom, value),
     cards: read(cardsAtom),
     cardQuery: read(cardQueryAtom),
-    cardScope: read(cardScopeAtom),
     onOpenCard: (relPath) => void openCard(relPath),
     onCardQuery: filterCards,
-    onCardScope: scopeCards,
     homeQuery: read(homeQueryAtom),
     homeStatus: read(homeStatusAtom),
     homeLayout: read(homeLayoutAtom),
