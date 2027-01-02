@@ -349,3 +349,4 @@ git commit -m "test(repo-wiki): 补齐知识卡片树的边界断言并同步文
 - Task 2 Step 1 的「过滤时命中分支强制展开」最初断言 `expandedOf` 失败：Orca 的 Tree 只在挂载时用 `expanded` 建立展开记录，之后 `expandedOf` 报的是「当前可见且展开」的项，prop 变更不会覆盖手工折叠。实现上给 Tree 加了 `key={\`cards:${query}\`}`，换过滤词即重挂、命中分支按新 `expanded` 展开；断言因此仍走 `expandedOf`。
 - 同一步的「换仓后展开态归零」改为断言 `props.expanded`：`view.post('wiki.state')` 之后 Tree 实例未卸载，宿主的展开记录保留旧折叠，只有面板侧的 `cardExpandedAtom` 重置是可观察、也是本条要钉的东西。
 - Task 3 Step 2 的置灰叶子：`view.activateItem` 对 `disabled` 项直接抛 `cannot be activated`，故用 `.catch(() => undefined)` 后断言「没有发起 `wiki.openFile`」，不去钉宿主的报错文案。
+- Code review 后修掉三处（`fix(repo-wiki)` 一笔带过）：卡片 key 改复合 `card:${modulePath}:${id}`（`id` 取自仓库 YAML 且不去重，同 id 会撞 key 并让 `leafOf` 后写覆盖，点 A 打开 B）；`parentPath` 成环的模块从根走不到，其卡片按原始 path 补到顶层（原来靠平铺分组兜底，收敛成单树后会静默丢卡）；过滤期的折叠不再写回 `cardExpandedAtom`（否则清空过滤词后其余分支被折叠）。顺带：模块图标改按 children 判定，`tree.length === 0` 且无过滤词时提示「知识卡索引里还没有卡片」。

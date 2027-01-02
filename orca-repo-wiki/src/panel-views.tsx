@@ -757,9 +757,14 @@ function matches(card: CardItem, query: string): boolean {
 /** 仓库级卡片（modulePath 为 null）挂在树根的虚拟节点下 */
 export const REPO_LEVEL_KEY = '~repo-level'
 
+// 卡片 id 直接取自仓库 YAML 且不去重，key 带上模块段才不会跨模块撞车（Tree 要求 key 跨层唯一）
+function cardKey(card: CardItem): string {
+  return `card:${card.modulePath ?? REPO_LEVEL_KEY}:${card.id}`
+}
+
 function cardLeaf(card: CardItem, language: string): TreeItem {
   return {
-    key: `card:${card.id}`,
+    key: cardKey(card),
     label: categoryOf(card, language),
     description: card.summary || undefined,
     icon: 'file-text',
@@ -809,8 +814,10 @@ function buildModuleTree(cards: CardsViewResult, query: string): { items: TreeIt
       (card) => matches(card, query) || chainOf(path).some((item) => titleHit.has(item))
     )
   let hits = 0
+  const rendered = new Set<string>()
   const walk = (parent: string | null): TreeItem[] =>
     (byParent.get(parent) ?? []).flatMap((module) => {
+      rendered.add(module.path)
       const branches = walk(module.path)
       const own = keptCards(module.path)
       if (query !== '' && own.length === 0 && branches.length === 0) return []
@@ -821,13 +828,29 @@ function buildModuleTree(cards: CardsViewResult, query: string): { items: TreeIt
           key: module.path,
           label: module.title || module.path,
           description: `${own.length} 张${module.scope.length > 0 ? ` · ${module.scope[0]}` : ''}`,
-          icon: branches.length > 0 ? 'folder' : 'package',
+          icon: children.length > 0 ? 'folder' : 'package',
           hasChildren: children.length > 0,
           children: children.length > 0 ? children : undefined
         }
       ]
     })
   const items = walk(null)
+  // parentPath 成环的模块从根走不到，卡片不能因此静默消失：按原始 path 补到顶层
+  for (const path of byModule.keys()) {
+    if (rendered.has(path)) continue
+    const own = keptCards(path)
+    if (own.length === 0) continue
+    hits += own.length
+    const module = byPath.get(path)
+    items.push({
+      key: path,
+      label: module?.title || path,
+      description: `${own.length} 张${module && module.scope.length > 0 ? ` · ${module.scope[0]}` : ''}`,
+      icon: 'folder',
+      hasChildren: true,
+      children: own.map((card) => cardLeaf(card, cards.language))
+    })
+  }
   const repoLeaves = cards.repoCards.filter((card) => matches(card, query))
   if (repoLeaves.length > 0) {
     hits += repoLeaves.length
@@ -880,19 +903,18 @@ export function CardsView({ state, cards, cardQuery, cardExpanded, working, onGe
       </Stack>
     )
   }
+  const filtering = query !== ''
   const { items: tree, hits } = buildModuleTree(cards, query)
-  // 过滤时命中分支一律展开（无视手风式的折叠），折叠态只在无过滤词时生效
+  // 过滤词非空时命中分支一律展开，折叠态只在无过滤词时生效，不把过滤期的展开写回面板
   const branches = branchKeys(tree)
-  const expanded = query === '' ? (cardExpanded ?? branches) : [...new Set([...branches, ...(cardExpanded ?? [])])]
+  const expanded = filtering ? branches : (cardExpanded ?? branches)
   const leafOf = new Map<string, CardItem>()
-  for (const card of [...cards.cards, ...cards.repoCards]) leafOf.set(`card:${card.id}`, card)
-  // 卡片叶子按 key 前缀分流到中间编辑区，模块节点只交给 Tree 展开
+  for (const card of [...cards.cards, ...cards.repoCards]) leafOf.set(cardKey(card), card)
+  // 命中的是卡片叶子才交中间编辑区，模块节点只交给 Tree 展开
   const pick = (key: string): void => {
-    if (!key.startsWith('card:')) return
     const card = leafOf.get(key)
     if (card && card.relPath !== '') onOpenCard(card.relPath)
   }
-  const filtering = query !== ''
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
@@ -933,15 +955,18 @@ export function CardsView({ state, cards, cardQuery, cardExpanded, working, onGe
             label="知识卡模块"
             items={tree}
             expanded={expanded}
-            onToggle={(item) => onCardExpanded(item.expanded ? [...expanded, item.key] : expanded.filter((key) => key !== item.key))}
+            onToggle={(item) => {
+              if (filtering) return
+              onCardExpanded(item.expanded ? [...expanded, item.key] : expanded.filter((key) => key !== item.key))
+            }}
             onSelect={(item) => pick(item.key)}
             onAction={(item) => pick(item.key)}
             maxHeight="lg"
           />
         ) : null}
-        {filtering && hits === 0 ? (
+        {tree.length === 0 ? (
           <Text size="xs" muted>
-            没有匹配的卡片。
+            {filtering ? '没有匹配的卡片。' : '知识卡索引里还没有卡片。'}
           </Text>
         ) : null}
         <Text size="xs" muted>点击卡片即在 Orca 中间编辑区打开正文。</Text>

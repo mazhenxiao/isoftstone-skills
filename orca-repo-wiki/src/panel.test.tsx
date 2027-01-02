@@ -628,15 +628,15 @@ test('the cards tab draws one tree with cards as leaves and opens a card in the 
   assert.deepEqual(
     flatten(treeItems(view)).map((item) => item.key),
     [
-      'common', 'card:card-overview', 'card:card-arch', 'card:card-tech',
-      'common/redis', 'card:redis-overview',
-      'system', 'card:sys-conventions',
-      '~repo-level', 'card:repo/overview', 'card:repo/tech_stack'
+      'common', 'card:common:card-overview', 'card:common:card-arch', 'card:common:card-tech',
+      'common/redis', 'card:common/redis:redis-overview',
+      'system', 'card:system:sys-conventions',
+      '~repo-level', 'card:~repo-level:repo/overview', 'card:~repo-level:repo/tech_stack'
     ],
     '模块在前、该模块的卡片紧随其后，仓库级卡片挂在虚拟节点下'
   )
 
-  await view.activateItem({ type: 'Tree' }, 'card:card-arch')
+  await view.activateItem({ type: 'Tree' }, 'card:common:card-arch')
   assert.deepEqual(requestsOf(host, 'wiki.openFile')[0]?.input, {
     file: '.qoder/repowiki/knowledge/zh/smartpark-common/架构设计.md',
     repo: '/tmp/sample'
@@ -652,11 +652,19 @@ test('the cards view prunes the tree to cards matching the query', async () => {
 
   assert.deepEqual(
     flatten(treeItems(view)).map((item) => item.key),
-    ['common', 'common/redis', 'card:redis-overview'],
+    ['common', 'common/redis', 'card:common/redis:redis-overview'],
     '命中卡片连祖先模块保留，未命中的卡片剪掉'
   )
   assert.ok(view.find({ text: /筛选出 1\/7 张卡片/ }))
   assert.equal(view.find({ text: /取消模块筛选/ }), null, '点击模块不再兼职筛选')
+
+  await view.type({ type: 'Input' }, '配置约定', { replace: true })
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    ['system', 'card:system:sys-conventions'],
+    '只命中卡片标题时按卡片剪枝，不靠模块名命中'
+  )
+  assert.ok(view.find({ text: /筛选出 1\/7 张卡片/ }), '命中数按卡片计，模块链不计数')
 
   await view.unmount()
 })
@@ -690,10 +698,10 @@ test('the cards tree degrades on edge inputs instead of breaking', async () => {
   const view = await openCards(host)
   const tree = { type: 'Tree' }
 
-  const dead = flatten(treeItems(view)).find((item) => item.key === 'card:sys-conventions')
+  const dead = flatten(treeItems(view)).find((item) => item.key === 'card:system:sys-conventions')
   assert.equal(dead?.disabled, true, '正文缺失的卡片置灰')
   // 宿主拒绝激活置灰项，面板侧 pick 也拦了一道：这里只钉"不会发起打开"
-  await view.activateItem(tree, 'card:sys-conventions').catch(() => undefined)
+  await view.activateItem(tree, 'card:system:sys-conventions').catch(() => undefined)
   assert.equal(requestsOf(host, 'wiki.openFile').length, 0, '置灰叶子不发起打开')
 
   await view.type({ type: 'Input' }, 'zzz-no-match', { replace: true })
@@ -717,24 +725,93 @@ test('the cards tree skips the repo-level node when there are no repo cards', as
   await view.unmount()
 })
 
-test('the cards tree keeps module and card keys apart when a module is named like a card id', async () => {
+test('the cards tree keeps leaves apart when two modules reuse the same card id', async () => {
   const host = hostFor(makeState(), makeHome([makeSummary()]), makeTree(), pageFixture(), {
     ...CARDS,
-    modules: [{ path: 'card:x', dirName: 'card:x', title: '撞名前缀', scope: [], parentPath: null, ordinal: 0 }],
-    cards: [{ id: 'card-x', modulePath: 'card:x', cardType: 'overview', title: '撞名卡片', relPath: 'knowledge/zh/card:x/概述.md', summary: '' }],
-    repoCards: []
+    modules: [
+      { path: 'card:one', dirName: 'one', title: '模块一', scope: [], parentPath: null, ordinal: 0 },
+      { path: 'two', dirName: 'two', title: '模块二', scope: [], parentPath: null, ordinal: 1 }
+    ],
+    cards: [
+      { id: 'overview', modulePath: 'card:one', cardType: 'overview', title: '一的概述', relPath: 'knowledge/zh/one/概述.md', summary: '' },
+      { id: 'overview', modulePath: 'two', cardType: 'overview', title: '二的概述', relPath: 'knowledge/zh/two/概述.md', summary: '' }
+    ],
+    repoCards: [],
+    relations: []
   })
   const view = await openCards(host)
 
-  const keys = flatten(treeItems(view)).map((item) => item.key)
-  assert.ok(keys.includes('card:x'), '模块节点用原始 path 作 key')
-  assert.ok(keys.includes('card:card-x'), '卡片叶子带 card: 前缀，不与模块撞车')
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    ['card:one', 'card:card:one:overview', 'two', 'card:two:overview'],
+    '同 id 卡片靠模块段分开，模块 path 带 card: 前缀也不与叶子撞 key'
+  )
 
-  await view.activateItem({ type: 'Tree' }, 'card:card-x')
+  await view.activateItem({ type: 'Tree' }, 'card:two:overview')
   assert.deepEqual(requestsOf(host, 'wiki.openFile')[0]?.input, {
-    file: '.qoder/repowiki/knowledge/zh/card:x/概述.md',
+    file: '.qoder/repowiki/knowledge/zh/two/概述.md',
     repo: '/tmp/sample'
-  }, '撞名场景下点击仍打开卡片而不是模块')
+  }, '点第二个叶子打开的是它自己的正文，不是同 id 的第一张')
+
+  await view.unmount()
+})
+
+test('the cards tree keeps cards of modules whose parent chain cycles', async () => {
+  const host = hostFor(makeState(), makeHome([makeSummary()]), makeTree(), pageFixture(), {
+    ...CARDS,
+    modules: [
+      { path: 'a', dirName: 'a', title: '环A', scope: [], parentPath: 'b', ordinal: 0 },
+      { path: 'b', dirName: 'b', title: '环B', scope: [], parentPath: 'a', ordinal: 1 }
+    ],
+    cards: [
+      { id: 'a1', modulePath: 'a', cardType: 'overview', title: 'A 概览', relPath: 'knowledge/zh/a/概述.md', summary: '' },
+      { id: 'b1', modulePath: 'b', cardType: 'overview', title: 'B 概览', relPath: 'knowledge/zh/b/概述.md', summary: '' }
+    ],
+    repoCards: [],
+    relations: []
+  })
+  const view = await openCards(host)
+
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    ['a', 'card:a:a1', 'b', 'card:b:b1'],
+    '成环模块从根走不到，卡片按原始 path 补到顶层而不是消失'
+  )
+  assert.ok(view.find({ text: /知识卡片（2）/ }))
+
+  await view.unmount()
+})
+
+test('collapsing while filtering does not leak the filtered tree into the plain one', async () => {
+  const view = await openCards(hostFor(makeState()))
+  const tree = { type: 'Tree' }
+
+  await view.type({ type: 'Input' }, 'Redis', { replace: true })
+  await view.collapse(tree, 'common/redis')
+  await view.type({ type: 'Input' }, '', { replace: true })
+
+  assert.deepEqual(
+    [...view.expandedOf(tree)].sort(),
+    ['~repo-level', 'common', 'common/redis', 'system'].sort(),
+    '过滤期的折叠不写回面板，清空过滤词后仍是全展开'
+  )
+
+  await view.unmount()
+})
+
+test('the cards view says the index has no cards instead of rendering an empty tree', async () => {
+  const host = hostFor(makeState(), makeHome([makeSummary()]), makeTree(), pageFixture(), {
+    ...CARDS,
+    modules: [],
+    cards: [],
+    repoCards: [],
+    relations: []
+  })
+  const view = await openCards(host)
+
+  assert.equal(view.find({ type: 'Tree' }), null)
+  assert.ok(view.find({ text: /知识卡索引里还没有卡片/ }))
+  assert.equal(view.errors.length, 0)
 
   await view.unmount()
 })
@@ -755,7 +832,7 @@ test('switching the focused repo reloads the tree and cards instead of keeping t
   assert.ok(requestsOf(host, 'wiki.cards').length > cardsBefore, '换仓后重拉知识卡片')
   assert.ok(requestsOf(host, 'wiki.tree').length > treeBefore, '换仓后重拉目录')
 
-  await view.activateItem({ type: 'Tree' }, 'card:card-arch')
+  await view.activateItem({ type: 'Tree' }, 'card:common:card-arch')
   const opened = requestsOf(host, 'wiki.openFile').at(-1)?.input as { repo?: string } | undefined
   assert.equal(opened?.repo, '/tmp/other-one', '打开的是新仓，不会把旧仓的相对路径带过去')
 
