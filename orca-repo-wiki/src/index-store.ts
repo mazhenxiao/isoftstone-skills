@@ -5,7 +5,7 @@
 import { statSync } from 'node:fs'
 import type { CardsDomain } from './repowiki-cards'
 import type { WikiNode } from './paths'
-import type { RepoSummary } from './scan'
+import type { HomeScope, RepoSummary } from './scan'
 import type { Domain, RunView } from './status'
 
 export interface Stamp {
@@ -194,6 +194,14 @@ export class IndexStore {
 
   setPinned(ids: string[]): void {
     writeBlob(this.kv, 'pinned', JSON.stringify(ids))
+  }
+
+  scope(): HomeScope | null {
+    return parse<HomeScope | null>(this.kv, 'homeScope', null)
+  }
+
+  setScope(scope: HomeScope): void {
+    writeBlob(this.kv, 'homeScope', JSON.stringify(scope))
   }
 }
 

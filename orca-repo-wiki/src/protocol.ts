@@ -5,12 +5,12 @@ export {}
 import type { CliInfo } from './cli'
 import type { EffectCount } from './index-store'
 import type { CardItem, CardModule, CardsDomain, CardRelation } from './repowiki-cards'
-import type { RepoSummary } from './scan'
+import type { HomeScope, HomeScopeMode, RepoSummary } from './scan'
 import type { Domain, DomainStatus, Operation, RunView } from './status'
 
 export type { CliInfo } from './cli'
 export type { CardItem, CardModule, CardRelation } from './repowiki-cards'
-export type { DomainSummary, RepoSummary } from './scan'
+export type { DomainSummary, HomeScope, HomeScopeMode, RepoSummary } from './scan'
 export type {
   Domain,
   DomainStatus,
@@ -157,6 +157,8 @@ export interface HomeView {
   repos: RepoSummary[]
   scanning: boolean
   cli: CliInfo
+  /** 本次首页实际用的扫描范围；root 是生效后的绝对路径 */
+  scope: HomeScope
 }
 
 declare module 'orca' {
@@ -167,6 +169,8 @@ declare module 'orca' {
     'wiki.state': { input: { path?: string; lang?: string } | undefined; output: WikiState }
     'wiki.refresh': { input: { path?: string; lang?: string } | undefined; output: WikiState }
     'wiki.rescan': { input: { path?: string } | undefined; output: HomeView }
+    /** 切首页扫描范围：all = Orca 注册表，cwd = 聚焦仓所在目录，dir = 指定目录 */
+    'wiki.homeScope': { input: { mode: HomeScopeMode; root?: string }; output: HomeView }
     'wiki.pin': { input: { path: string; pinned: boolean }; output: HomeView }
     'wiki.page': {
       /** path 是页面相对路径；给 nodeId 时可省略 path，由元数据解析；repo 省略时用聚焦工作区 */

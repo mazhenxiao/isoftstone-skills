@@ -2,6 +2,7 @@ import { assert, mockHost, mount, test } from 'orca/testing'
 import type {
   CardsViewResult,
   CliInfo,
+  HomeScope,
   HomeView,
   RepoSummary,
   RunView,
@@ -98,8 +99,12 @@ function makeState(overrides: Partial<WikiState> = {}): WikiState {
   }
 }
 
-function makeHome(repos: RepoSummary[], cliInfo: CliInfo = cli): HomeView {
-  return { repos, scanning: false, cli: cliInfo }
+function makeHome(
+  repos: RepoSummary[],
+  cliInfo: CliInfo = cli,
+  scope: HomeScope = { mode: 'cwd', root: '/tmp/proj' }
+): HomeView {
+  return { repos, scanning: false, cli: cliInfo, scope }
 }
 
 const TREE_NODES: WikiTreeNode[] = [
@@ -220,6 +225,13 @@ function hostFor(
       'wiki.page': page,
       'wiki.cards': cards,
       'wiki.pin': home,
+      'wiki.homeScope': (input) => ({
+        ...home,
+        scope: {
+          mode: input?.mode ?? 'cwd',
+          root: input?.mode === 'dir' ? input?.root ?? null : input?.mode === 'all' ? null : '/tmp/proj'
+        }
+      }),
       'wiki.rescan': home,
       'wiki.generate': {
         terminalId: 'term-1',
@@ -268,7 +280,9 @@ async function openCards(host: ReturnType<typeof mockHost>) {
 /** 测试面没有 TreeItem 查询：目录结构从 Tree 的 props.items 读 */
 interface DrawnItem {
   key: string
+  label?: string
   description?: string
+  disabled?: boolean
   children?: DrawnItem[]
 }
 
@@ -304,10 +318,11 @@ test('renders the four views as tabs and starts on the home tab', async () => {
   await view.unmount()
 })
 
-test('home tells the person to open a project when nothing was found', async () => {
+test('home says which range came up empty when nothing was found', async () => {
   const view = await mount(panel, { host: hostFor(makeState(), makeHome([])) })
 
-  assert.ok(view.find({ text: /打开本地项目后/ }))
+  // 文案改了：范围可选之后，空墙要先说清按哪档扫的、下一步能换范围
+  assert.ok(view.find({ text: /当前扫描范围（当前目录）里没有/ }))
   assert.equal(view.find({ text: /仓库（1）/ }), null)
 
   await view.unmount()
@@ -612,49 +627,204 @@ test('reacts to worker events pushed by the worker', async () => {
   await view.unmount()
 })
 
-test('the cards tab groups cards by module and opens a card body in the center editor', async () => {
+test('the cards tab draws one tree with cards as leaves and opens a card in the center editor', async () => {
   const host = hostFor(makeState())
   const view = await openCards(host)
 
   assert.equal(requestsOf(host, 'wiki.cards').length, 1)
   assert.deepEqual(requestsOf(host, 'wiki.cards')[0]?.input, { path: '/tmp/sample', lang: 'zh' })
   assert.ok(view.find({ text: /知识卡片（7）/ }))
-  assert.equal(requestsOf(host, 'wiki.card').length, 0, '只出列表，不再拉卡片正文')
-  assert.equal(view.find({ text: /公共能力封装一览/ }), null, '正文不在面板里渲染')
-  assert.equal(view.findAll({ type: 'Tree' }).length, 1, '知识卡片视角只画模块树')
-  assert.ok(view.find({ text: /公共模块（3 张）/ }), '模块名只出现在分组标题')
-  assert.ok(view.find({ text: /仓库级（2 张）/ }), '仓库级卡片单独成组')
-  assert.equal(view.findAll({ type: 'List' }).length, 4, '每个模块一个列表')
-  assert.equal(view.find({ text: /公共模块概览/ }), null, '行标题不再重复模块名与类别')
+  assert.equal(requestsOf(host, 'wiki.card').length, 0, '只出树，不拉卡片正文')
+  assert.equal(view.find({ text: /公共模块概览/ }), null, '卡片标题不进树，正文更不在面板里渲染')
+  assert.equal(view.findAll({ type: 'Tree' }).length, 1, '只剩一棵树')
+  assert.equal(view.findAll({ type: 'List' }).length, 0, '末层平铺区已删')
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    [
+      'common', 'card:common:card-overview', 'card:common:card-arch', 'card:common:card-tech',
+      'common/redis', 'card:common/redis:redis-overview',
+      'system', 'card:system:sys-conventions',
+      '~repo-level', 'card:~repo-level:repo/overview', 'card:~repo-level:repo/tech_stack'
+    ],
+    '模块在前、该模块的卡片紧随其后，仓库级卡片挂在虚拟节点下'
+  )
 
-  await view.press({ label: '架构设计' })
+  await view.activateItem({ type: 'Tree' }, 'card:common:card-arch')
   assert.deepEqual(requestsOf(host, 'wiki.openFile')[0]?.input, {
     file: '.qoder/repowiki/knowledge/zh/smartpark-common/架构设计.md',
     repo: '/tmp/sample'
-  }, '点击卡片按 repowiki 根拼路径交中间编辑区')
+  }, '点叶子按 repowiki 根拼路径交中间编辑区')
 
   await view.unmount()
 })
 
-test('the cards view filters cards locally and scopes the list to a module', async () => {
-  const host = hostFor(makeState())
-  const view = await openCards(host)
+test('the cards view prunes the tree to cards matching the query', async () => {
+  const view = await openCards(hostFor(makeState()))
 
   await view.type({ type: 'Input' }, 'Redis', { replace: true })
-  assert.ok(view.find({ text: /Redis 封装（1 张）/ }), '命中卡片仍带模块分组')
-  assert.equal(view.find({ label: '架构设计' }), null, '过滤后未命中的卡片不再列出')
-  assert.ok(view.find({ text: /筛选出 1\/5 张卡片/ }))
 
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    ['common', 'common/redis', 'card:common/redis:redis-overview'],
+    '命中卡片连祖先模块保留，未命中的卡片剪掉'
+  )
+  assert.ok(view.find({ text: /筛选出 1\/7 张卡片/ }))
+  assert.equal(view.find({ text: /取消模块筛选/ }), null, '点击模块不再兼职筛选')
+
+  await view.type({ type: 'Input' }, '配置约定', { replace: true })
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    ['system', 'card:system:sys-conventions'],
+    '只命中卡片标题时按卡片剪枝，不靠模块名命中'
+  )
+  assert.ok(view.find({ text: /筛选出 1\/7 张卡片/ }), '命中数按卡片计，模块链不计数')
+
+  await view.unmount()
+})
+
+test('the cards tree starts fully expanded and keeps manual collapse across filtering', async () => {
+  const view = await openCards(hostFor(makeState()))
+  const tree = { type: 'Tree' }
+
+  assert.deepEqual(
+    [...view.expandedOf(tree)].sort(),
+    ['~repo-level', 'common', 'common/redis', 'system'].sort(),
+    '默认展开全部带卡片的模块分支'
+  )
+  assert.equal(view.find(tree)?.props.maxHeight, 'lg', '卡片进树后放宽高度')
+
+  await view.collapse(tree, 'common')
+  assert.deepEqual(
+    [...view.expandedOf(tree)].sort(),
+    ['~repo-level', 'common/redis', 'system'].sort(),
+    '折叠只影响该分支'
+  )
+
+  await view.type({ type: 'Input' }, 'Redis', { replace: true })
+  assert.ok(view.expandedOf(tree).includes('common'), '过滤时命中分支无视折叠强制展开')
+
+  await view.unmount()
+})
+
+test('the cards tree degrades on edge inputs instead of breaking', async () => {
+  const host = hostFor(makeState())
+  const view = await openCards(host)
+  const tree = { type: 'Tree' }
+
+  const dead = flatten(treeItems(view)).find((item) => item.key === 'card:system:sys-conventions')
+  assert.equal(dead?.disabled, true, '正文缺失的卡片置灰')
+  // 宿主拒绝激活置灰项，面板侧 pick 也拦了一道：这里只钉"不会发起打开"
+  await view.activateItem(tree, 'card:system:sys-conventions').catch(() => undefined)
+  assert.equal(requestsOf(host, 'wiki.openFile').length, 0, '置灰叶子不发起打开')
+
+  await view.type({ type: 'Input' }, 'zzz-no-match', { replace: true })
+  assert.ok(view.find({ text: /没有匹配的卡片/ }))
+  assert.ok(view.find({ text: /筛选出 0\/7 张卡片/ }))
+  assert.equal(view.errors.length, 0)
+
+  await view.unmount()
+})
+
+test('the cards tree skips the repo-level node when there are no repo cards', async () => {
+  const host = hostFor(makeState(), makeHome([makeSummary()]), makeTree(), pageFixture(), {
+    ...CARDS,
+    repoCards: []
+  })
+  const view = await openCards(host)
+
+  assert.equal(flatten(treeItems(view)).some((item) => item.key === '~repo-level'), false)
+  assert.ok(view.find({ text: /知识卡片（5）/ }))
+
+  await view.unmount()
+})
+
+test('the cards tree keeps leaves apart when two modules reuse the same card id', async () => {
+  const host = hostFor(makeState(), makeHome([makeSummary()]), makeTree(), pageFixture(), {
+    ...CARDS,
+    modules: [
+      { path: 'card:one', dirName: 'one', title: '模块一', scope: [], parentPath: null, ordinal: 0 },
+      { path: 'two', dirName: 'two', title: '模块二', scope: [], parentPath: null, ordinal: 1 }
+    ],
+    cards: [
+      { id: 'overview', modulePath: 'card:one', cardType: 'overview', title: '一的概述', relPath: 'knowledge/zh/one/概述.md', summary: '' },
+      { id: 'overview', modulePath: 'two', cardType: 'overview', title: '二的概述', relPath: 'knowledge/zh/two/概述.md', summary: '' }
+    ],
+    repoCards: [],
+    relations: []
+  })
+  const view = await openCards(host)
+
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    ['card:one', 'card:card:one:overview', 'two', 'card:two:overview'],
+    '同 id 卡片靠模块段分开，模块 path 带 card: 前缀也不与叶子撞 key'
+  )
+
+  await view.activateItem({ type: 'Tree' }, 'card:two:overview')
+  assert.deepEqual(requestsOf(host, 'wiki.openFile')[0]?.input, {
+    file: '.qoder/repowiki/knowledge/zh/two/概述.md',
+    repo: '/tmp/sample'
+  }, '点第二个叶子打开的是它自己的正文，不是同 id 的第一张')
+
+  await view.unmount()
+})
+
+test('the cards tree keeps cards of modules whose parent chain cycles', async () => {
+  const host = hostFor(makeState(), makeHome([makeSummary()]), makeTree(), pageFixture(), {
+    ...CARDS,
+    modules: [
+      { path: 'a', dirName: 'a', title: '环A', scope: [], parentPath: 'b', ordinal: 0 },
+      { path: 'b', dirName: 'b', title: '环B', scope: [], parentPath: 'a', ordinal: 1 }
+    ],
+    cards: [
+      { id: 'a1', modulePath: 'a', cardType: 'overview', title: 'A 概览', relPath: 'knowledge/zh/a/概述.md', summary: '' },
+      { id: 'b1', modulePath: 'b', cardType: 'overview', title: 'B 概览', relPath: 'knowledge/zh/b/概述.md', summary: '' }
+    ],
+    repoCards: [],
+    relations: []
+  })
+  const view = await openCards(host)
+
+  assert.deepEqual(
+    flatten(treeItems(view)).map((item) => item.key),
+    ['a', 'card:a:a1', 'b', 'card:b:b1'],
+    '成环模块从根走不到，卡片按原始 path 补到顶层而不是消失'
+  )
+  assert.ok(view.find({ text: /知识卡片（2）/ }))
+
+  await view.unmount()
+})
+
+test('collapsing while filtering does not leak the filtered tree into the plain one', async () => {
+  const view = await openCards(hostFor(makeState()))
+  const tree = { type: 'Tree' }
+
+  await view.type({ type: 'Input' }, 'Redis', { replace: true })
+  await view.collapse(tree, 'common/redis')
   await view.type({ type: 'Input' }, '', { replace: true })
-  await view.selectItem({ type: 'Tree' }, 'common')
-  assert.ok(view.find({ text: /取消模块筛选/ }))
-  assert.ok(view.find({ text: /筛选出 3\/5 张卡片/ }))
-  assert.equal(view.findAll({ type: 'List' }).length, 1, '按模块筛选后合成一个列表')
-  assert.equal(view.find({ text: /公共模块（3 张）/ }), null, '筛选后模块名已在树上，不再重复组标题')
-  assert.equal(view.find({ text: /仓库级（/ }), null, '按模块筛选时不列仓库级卡片')
 
-  await view.press({ text: '取消模块筛选' })
-  assert.ok(view.find({ text: /仓库级（2 张）/ }), '取消筛选后仓库级卡片回来')
+  assert.deepEqual(
+    [...view.expandedOf(tree)].sort(),
+    ['~repo-level', 'common', 'common/redis', 'system'].sort(),
+    '过滤期的折叠不写回面板，清空过滤词后仍是全展开'
+  )
+
+  await view.unmount()
+})
+
+test('the cards view says the index has no cards instead of rendering an empty tree', async () => {
+  const host = hostFor(makeState(), makeHome([makeSummary()]), makeTree(), pageFixture(), {
+    ...CARDS,
+    modules: [],
+    cards: [],
+    repoCards: [],
+    relations: []
+  })
+  const view = await openCards(host)
+
+  assert.equal(view.find({ type: 'Tree' }), null)
+  assert.ok(view.find({ text: /知识卡索引里还没有卡片/ }))
+  assert.equal(view.errors.length, 0)
 
   await view.unmount()
 })
@@ -665,15 +835,17 @@ test('switching the focused repo reloads the tree and cards instead of keeping t
   const cardsBefore = requestsOf(host, 'wiki.cards').length
   const treeBefore = requestsOf(host, 'wiki.tree').length
 
+  await view.collapse({ type: 'Tree' }, 'common')
   await view.post(
     'wiki.state',
     makeState({ workspace: { id: 'ws-2', name: 'other-one', branch: 'main', path: '/tmp/other-one' } })
   )
 
+  assert.ok((view.find({ type: 'Tree' })?.props.expanded as string[]).includes('common'), '换仓后展开态归零，不把旧仓的折叠带过来')
   assert.ok(requestsOf(host, 'wiki.cards').length > cardsBefore, '换仓后重拉知识卡片')
   assert.ok(requestsOf(host, 'wiki.tree').length > treeBefore, '换仓后重拉目录')
 
-  await view.press({ label: '架构设计' })
+  await view.activateItem({ type: 'Tree' }, 'card:common:card-arch')
   const opened = requestsOf(host, 'wiki.openFile').at(-1)?.input as { repo?: string } | undefined
   assert.equal(opened?.repo, '/tmp/other-one', '打开的是新仓，不会把旧仓的相对路径带过去')
 
@@ -814,6 +986,52 @@ test('the home wall switches repo scope and the list layout', async () => {
 
   await view.select({ type: 'RadioGroup', label: '展示方式' }, 'card')
   assert.equal(view.findAll({ type: 'Card' }).length, 3)
+
+  await view.unmount()
+})
+
+test('the home toolbar picks a scan scope and asks the worker to apply a typed directory', async () => {
+  const host = hostFor(makeState(), HOME_WALL)
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ type: 'Select', label: '扫描范围' }), '首页要有扫描范围控件')
+  assert.ok(view.find({ text: /扫描范围：当前目录/ }), '要说清现在按哪档扫')
+  assert.ok(view.find({ text: /\/tmp\/proj/ }), '当前目录档要显示生效的目录')
+  assert.equal(view.find({ type: 'Input', label: '扫描目录' }), null, '非指定目录档不出现输入框')
+
+  await view.select({ type: 'Select', label: '扫描范围' }, 'all')
+  assert.deepEqual(requestsOf(host, 'wiki.homeScope').at(-1)?.input, { mode: 'all' })
+  assert.ok(view.find({ text: /扫描范围：Orca 全部工作区/ }))
+
+  await view.select({ type: 'Select', label: '扫描范围' }, 'dir')
+  assert.equal(requestsOf(host, 'wiki.homeScope').length, 1, '选「指定目录」只是露出输入框，不带空路径下发')
+  assert.ok(view.find({ type: 'Input', label: '扫描目录' }), '指定目录档出现路径输入框')
+
+  await view.type({ type: 'Input', label: '扫描目录' }, '/tmp/other')
+  await view.press({ text: '应用' })
+  assert.deepEqual(requestsOf(host, 'wiki.homeScope').at(-1)?.input, { mode: 'dir', root: '/tmp/other' })
+  assert.ok(view.find({ text: /扫描范围：指定目录/ }))
+  assert.equal(view.errors.length, 0)
+
+  await view.unmount()
+})
+
+test('the empty wall keeps the scope picker reachable and explains a degraded range', async () => {
+  const empty = makeHome([], HOME_WALL.cli, {
+    mode: 'dir',
+    root: '/tmp/gone',
+    note: '扫描目录不存在，已退回当前目录：/tmp/gone'
+  })
+  const host = hostFor(makeState(), empty)
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ type: 'Select', label: '扫描范围' }), '墙空了也要能换范围')
+  assert.ok(view.find({ text: /扫描目录不存在/ }), '降级原因要显示出来')
+  assert.ok(view.find({ text: /还没有 Repo Wiki 产物/ }))
+
+  await view.select({ type: 'Select', label: '扫描范围' }, 'all')
+  assert.deepEqual(requestsOf(host, 'wiki.homeScope').at(-1)?.input, { mode: 'all' })
+  assert.equal(view.errors.length, 0)
 
   await view.unmount()
 })

@@ -41,6 +41,8 @@ import {
   type CardsViewResult,
   type Domain,
   type DomainStatus,
+  type HomeScope,
+  type HomeScopeMode,
   type HomeView as HomeData,
   type RecentChange,
   type RepoSummary,
@@ -118,12 +120,17 @@ export interface PanelViewProps {
   /** 知识卡片视角：文件层快照与本地过滤条件（卡片正文同样不在面板里渲染） */
   cards: CardsViewResult | null
   cardQuery: string
-  cardScope: string | null
+  /** 知识卡片树的展开态；null 表示用默认的全展开 */
+  cardExpanded: readonly string[] | null
   /** 首页卡片墙的本地筛选态 */
   homeQuery: string
   repoScope: string
   homeStatus: string
   homeLayout: string
+  /** 首页扫描范围：worker 回传的生效范围 + 面板里尚未下发的草稿 */
+  homeScope: HomeScope | null
+  homeScopeDraft: string | null
+  homeRootDraft: string
   working: 'generate' | null
   onGenerate: (kind: 'full' | 'stale') => void
   /** 在 Orca 中间编辑区打开页面正文 */
@@ -132,11 +139,15 @@ export interface PanelViewProps {
   /** 在 Orca 中间编辑区打开卡片正文文件 */
   onOpenCard: (relPath: string) => void
   onCardQuery: (value: string) => void
-  onCardScope: (path: string | null) => void
+  onCardExpanded: (keys: readonly string[]) => void
   onPageQuery: (value: string) => void
   onHomeQuery: (value: string) => void
   onHomeStatus: (value: string) => void
   onHomeLayout: (value: string) => void
+  /** 下发扫描范围；dir 档必须带上已确认的目录 */
+  onHomeScope: (mode: HomeScopeMode, root?: string) => void
+  onHomeScopeDraft: (mode: string) => void
+  onHomeRootDraft: (value: string) => void
   onFocusRepo: (path: string) => void
   onPin: (path: string, pinned: boolean) => void
   onRetry: (path: string) => void
@@ -180,6 +191,18 @@ const HOME_STATUS_OPTIONS = [
   { value: 'unreadable', label: '读取失败' }
 ]
 
+const HOME_SCOPE_OPTIONS = [
+  { value: 'cwd', label: '当前目录' },
+  { value: 'all', label: 'Orca 全部工作区' },
+  { value: 'dir', label: '指定目录' }
+]
+
+const HOME_SCOPE_LABEL: Record<string, string> = {
+  cwd: '当前目录',
+  all: 'Orca 全部工作区',
+  dir: '指定目录'
+}
+
 const HOME_LAYOUT_OPTIONS = [
   { value: 'card', label: '卡片' },
   { value: 'list', label: '列表' }
@@ -215,11 +238,17 @@ export function HomeView({
   homeQuery,
   homeStatus,
   homeLayout,
+  homeScope,
+  homeScopeDraft,
+  homeRootDraft,
   onGenerate,
   repoScope,
   onHomeQuery,
   onHomeStatus,
   onHomeLayout,
+  onHomeScope,
+  onHomeScopeDraft,
+  onHomeRootDraft,
   onFocusRepo,
   onPin,
   onRetry
@@ -234,23 +263,8 @@ export function HomeView({
       </Stack>
     )
   }
-  if (home.repos.length === 0) {
-    return (
-      <EmptyState
-        title="还没有 Repo Wiki 产物"
-        description="打开本地项目后，Orca 会自动列出带 .qoder/repowiki 的仓库；没生成过的仓库可以先点下面的按钮。"
-        icon="book"
-      >
-        <Button
-          icon="play"
-          disabled={when(working) || !state?.workspace}
-          onPress={() => onGenerate('full')}
-        >
-          生成 Wiki
-        </Button>
-      </EmptyState>
-    )
-  }
+  // 墙空了也要留工具栏：否则「扫描范围」选错档或目录失效时，用户没有换回来的入口
+  const pickingDir = (homeScopeDraft ?? homeScope?.mode) === 'dir'
   const query = homeQuery.trim().toLowerCase()
   const visible = home.repos.filter(
     (repo) =>
@@ -286,7 +300,39 @@ export function HomeView({
           options={HOME_LAYOUT_OPTIONS}
           onChange={onHomeLayout}
         />
+        <Select
+          label="扫描范围"
+          value={homeScopeDraft ?? homeScope?.mode ?? 'cwd'}
+          options={HOME_SCOPE_OPTIONS}
+          onChange={onHomeScopeDraft}
+        />
+        {pickingDir ? (
+          <Row gap="xs" align="end">
+            <Input
+              label="扫描目录"
+              value={homeRootDraft}
+              placeholder="绝对路径，支持 ~"
+              onChange={onHomeRootDraft}
+            />
+            <Button
+              size="sm"
+              disabled={homeRootDraft.trim() === ''}
+              onPress={() => onHomeScope('dir', homeRootDraft.trim())}
+            >
+              应用
+            </Button>
+          </Row>
+        ) : null}
       </Row>
+
+      <Text size="xs" muted truncate>
+        {`扫描范围：${HOME_SCOPE_LABEL[homeScope?.mode ?? 'cwd']}${homeScope?.root ? ` · ${homeScope.root}` : ''}`}
+      </Text>
+      {homeScope?.note ? (
+        <Text size="xs" tone="danger" truncate>
+          {homeScope.note}
+        </Text>
+      ) : null}
 
       {home.scanning ? <Spinner label="正在扫描剩余仓库" /> : null}
       {filtering ? (
@@ -298,7 +344,23 @@ export function HomeView({
         </Row>
       ) : null}
 
-      {visible.length === 0 ? (
+      {home.repos.length === 0 ? (
+        <EmptyState
+          title="还没有 Repo Wiki 产物"
+          description={`当前扫描范围（${HOME_SCOPE_LABEL[homeScope?.mode ?? 'cwd']}）里没有带 .qoder/repowiki 或 .git 的仓库；可以在上面换范围，或先生成 Wiki。`}
+          icon="book"
+        >
+          <Button
+            icon="play"
+            disabled={when(working) || !state?.workspace}
+            onPress={() => onGenerate('full')}
+          >
+            生成 Wiki
+          </Button>
+        </EmptyState>
+      ) : null}
+
+      {home.repos.length > 0 && visible.length === 0 ? (
         <EmptyState title="没有符合条件的仓库" description="换个关键词或把状态筛选改回全部状态。" icon="search" />
       ) : null}
 
@@ -753,54 +815,127 @@ function matches(card: CardItem, query: string): boolean {
   return haystack.includes(query)
 }
 
-function buildModuleTree(cards: CardsViewResult): TreeItem[] {
+/** 仓库级卡片（modulePath 为 null）挂在树根的虚拟节点下 */
+export const REPO_LEVEL_KEY = '~repo-level'
+
+// 卡片 id 直接取自仓库 YAML 且不去重，key 带上模块段才不会跨模块撞车（Tree 要求 key 跨层唯一）
+function cardKey(card: CardItem): string {
+  return `card:${card.modulePath ?? REPO_LEVEL_KEY}:${card.id}`
+}
+
+function cardLeaf(card: CardItem, language: string): TreeItem {
+  return {
+    key: cardKey(card),
+    label: categoryOf(card, language),
+    description: card.summary || undefined,
+    icon: 'file-text',
+    disabled: card.relPath === ''
+  }
+}
+
+/** 一棵树讲完全部知识：模块是分支、卡片是叶子；query 非空时命中卡片连祖先模块一起保留 */
+function buildModuleTree(cards: CardsViewResult, query: string): { items: TreeItem[]; hits: number } {
   const known = new Set(cards.modules.map((item) => item.path))
   const byParent = new Map<string | null, typeof cards.modules>()
+  const byPath = new Map(cards.modules.map((item) => [item.path, item]))
+  const byModule = new Map<string, CardItem[]>()
   for (const module of cards.modules) {
     const parent = module.parentPath && known.has(module.parentPath) ? module.parentPath : null
     const list = byParent.get(parent)
     if (list) list.push(module)
     else byParent.set(parent, [module])
   }
-  const countOf = (path: string): number => cards.cards.filter((item) => item.modulePath === path).length
-  const walk = (parent: string | null): TreeItem[] =>
-    (byParent.get(parent) ?? []).map((module) => {
-      const children = walk(module.path)
-      return {
-        key: module.path,
-        label: module.title || module.path,
-        description: `${countOf(module.path)} 张${module.scope.length > 0 ? ` · ${module.scope[0]}` : ''}`,
-        icon: children.length > 0 ? 'folder' : 'package',
-        hasChildren: children.length > 0,
-        children: children.length > 0 ? children : undefined
-      }
-    })
-  return walk(null)
-}
-
-function moduleLabelOf(cards: CardsViewResult, path: string | null): string {
-  if (path === null) return '仓库级'
-  return cards.modules.find((item) => item.path === path)?.title || path
-}
-
-/** 卡片标题自带「模块·类别」前缀，所以列表按模块分组、行内只留类别，同一文案不重复出现 */
-function groupCards(cards: CardItem[], labelOf: (path: string | null) => string) {
-  const groups: { key: string; title: string; items: CardItem[] }[] = []
-  const index = new Map<string, number>()
-  for (const card of cards) {
-    const key = card.modulePath ?? ''
-    const at = index.get(key)
-    if (at === undefined) {
-      index.set(key, groups.length)
-      groups.push({ key, title: labelOf(card.modulePath), items: [card] })
-    } else {
-      groups[at].items.push(card)
-    }
+  for (const card of cards.cards) {
+    if (card.modulePath === null) continue
+    const list = byModule.get(card.modulePath)
+    if (list) list.push(card)
+    else byModule.set(card.modulePath, [card])
   }
-  return groups
+  // 命中模块名等于命中整枝：该模块及其下所有子模块的卡片都不剪
+  const titleHit = new Set(
+    query === ''
+      ? []
+      : cards.modules
+          .filter((module) => `${module.title} ${module.dirName} ${module.path}`.toLowerCase().includes(query))
+          .map((module) => module.path)
+  )
+  const chainOf = (path: string): string[] => {
+    const chain: string[] = []
+    const guard = new Set<string>()
+    let cursor = byPath.get(path)
+    while (cursor && !guard.has(cursor.path)) {
+      guard.add(cursor.path)
+      chain.push(cursor.path)
+      cursor = cursor.parentPath ? byPath.get(cursor.parentPath) : undefined
+    }
+    return chain
+  }
+  const keptCards = (path: string): CardItem[] =>
+    (byModule.get(path) ?? []).filter(
+      (card) => matches(card, query) || chainOf(path).some((item) => titleHit.has(item))
+    )
+  let hits = 0
+  const rendered = new Set<string>()
+  const walk = (parent: string | null): TreeItem[] =>
+    (byParent.get(parent) ?? []).flatMap((module) => {
+      rendered.add(module.path)
+      const branches = walk(module.path)
+      const own = keptCards(module.path)
+      if (query !== '' && own.length === 0 && branches.length === 0) return []
+      hits += own.length
+      const children = [...own.map((card) => cardLeaf(card, cards.language)), ...branches]
+      return [
+        {
+          key: module.path,
+          label: module.title || module.path,
+          description: `${own.length} 张${module.scope.length > 0 ? ` · ${module.scope[0]}` : ''}`,
+          icon: children.length > 0 ? 'folder' : 'package',
+          hasChildren: children.length > 0,
+          children: children.length > 0 ? children : undefined
+        }
+      ]
+    })
+  const items = walk(null)
+  // parentPath 成环的模块从根走不到，卡片不能因此静默消失：按原始 path 补到顶层
+  for (const path of byModule.keys()) {
+    if (rendered.has(path)) continue
+    const own = keptCards(path)
+    if (own.length === 0) continue
+    hits += own.length
+    const module = byPath.get(path)
+    items.push({
+      key: path,
+      label: module?.title || path,
+      description: `${own.length} 张${module && module.scope.length > 0 ? ` · ${module.scope[0]}` : ''}`,
+      icon: 'folder',
+      hasChildren: true,
+      children: own.map((card) => cardLeaf(card, cards.language))
+    })
+  }
+  const repoLeaves = cards.repoCards.filter((card) => matches(card, query))
+  if (repoLeaves.length > 0) {
+    hits += repoLeaves.length
+    items.push({
+      key: REPO_LEVEL_KEY,
+      label: '仓库级',
+      description: `${repoLeaves.length} 张`,
+      icon: 'package',
+      hasChildren: true,
+      children: repoLeaves.map((card) => cardLeaf(card, cards.language))
+    })
+  }
+  return { items, hits }
 }
 
-export function CardsView({ state, cards, cardQuery, cardScope, working, onGenerate, onOpenCard, onCardQuery, onCardScope }: PanelViewProps) {
+/** 收集所有带子节点的 key，用作树的展开态 */
+export function branchKeys(items: readonly TreeItem[]): string[] {
+  return items.flatMap((item) => {
+    const children = item.children ?? []
+    return children.length > 0 ? [item.key, ...branchKeys(children)] : []
+  })
+}
+
+export function CardsView({ state, cards, cardQuery, cardExpanded, working, onGenerate, onOpenCard, onCardQuery, onCardExpanded }: PanelViewProps) {
   if (!state) return <Spinner label="正在读取知识卡片" />
   if (cards === null) return <Skeleton shape="block" lines={4} label="正在读取知识卡片" />
   const total = cards.cards.length + cards.repoCards.length
@@ -829,22 +964,18 @@ export function CardsView({ state, cards, cardQuery, cardScope, working, onGener
       </Stack>
     )
   }
-  const scoped = cardScope ? cards.cards.filter((item) => item.modulePath === cardScope) : cards.cards
-  const visibleModule = scoped.filter((item) => matches(item, query))
-  const visibleRepo = cardScope ? [] : cards.repoCards.filter((item) => matches(item, query))
-  const visible = [...visibleModule, ...visibleRepo]
-  const filtering = query !== '' || cardScope !== null
-  const tree = buildModuleTree(cards)
-  const row = (item: CardItem) => (
-    <ListItem
-      key={item.id}
-      title={categoryOf(item, cards.language)}
-      description={item.summary || undefined}
-      icon="file-text"
-      disabled={item.relPath === ''}
-      onPress={() => onOpenCard(item.relPath)}
-    />
-  )
+  const filtering = query !== ''
+  const { items: tree, hits } = buildModuleTree(cards, query)
+  // 过滤词非空时命中分支一律展开，折叠态只在无过滤词时生效，不把过滤期的展开写回面板
+  const branches = branchKeys(tree)
+  const expanded = filtering ? branches : (cardExpanded ?? branches)
+  const leafOf = new Map<string, CardItem>()
+  for (const card of [...cards.cards, ...cards.repoCards]) leafOf.set(cardKey(card), card)
+  // 命中的是卡片叶子才交中间编辑区，模块节点只交给 Tree 展开
+  const pick = (key: string): void => {
+    const card = leafOf.get(key)
+    if (card && card.relPath !== '') onOpenCard(card.relPath)
+  }
   return (
     <Stack gap="sm">
       <Row justify="between" align="center">
@@ -854,23 +985,16 @@ export function CardsView({ state, cards, cardQuery, cardScope, working, onGener
           {cards.commit ? ` · ${cards.commit.slice(0, 8)}` : ''}
         </Text>
       </Row>
-      <Row gap="sm" align="end" wrap>
-        <Input
-          label="搜索知识卡片"
-          type="search"
-          value={cardQuery}
-          placeholder="按标题、摘要或类别过滤"
-          onChange={onCardQuery}
-        />
-        {cardScope ? (
-          <Button variant="ghost" size="xs" icon="delete" onPress={() => onCardScope(null)}>
-            取消模块筛选
-          </Button>
-        ) : null}
-      </Row>
+      <Input
+        label="搜索知识卡片"
+        type="search"
+        value={cardQuery}
+        placeholder="按标题、摘要或类别过滤"
+        onChange={onCardQuery}
+      />
       {filtering ? (
         <Text size="xs" muted>
-          {`筛选出 ${visible.length}/${cards.cards.length} 张卡片`}
+          {`筛选出 ${hits}/${total} 张卡片`}
         </Text>
       ) : null}
       {cards.scanErrors.length > 0 ? (
@@ -887,32 +1011,26 @@ export function CardsView({ state, cards, cardQuery, cardScope, working, onGener
       <Stack gap="xs">
         {tree.length > 0 ? (
           <Tree
+            // key 带过滤词：Orca 只在 Tree 重挂时用 expanded 重建展开记录，换过滤条件才能把命中分支强制展开
+            key={`cards:${query}`}
             label="知识卡模块"
             items={tree}
-            selected={cardScope ?? undefined}
-            defaultExpanded={cards.modules.filter((item) => item.parentPath !== null).map((item) => item.parentPath as string)}
-            onSelect={(item) => onCardScope(item.key === cardScope ? null : item.key)}
-            onAction={(item) => onCardScope(item.key === cardScope ? null : item.key)}
-            maxHeight="md"
+            expanded={expanded}
+            onToggle={(item) => {
+              if (filtering) return
+              onCardExpanded(item.expanded ? [...expanded, item.key] : expanded.filter((key) => key !== item.key))
+            }}
+            onSelect={(item) => pick(item.key)}
+            onAction={(item) => pick(item.key)}
+            maxHeight="lg"
           />
         ) : null}
-        {visible.length === 0 ? (
-          <Text size="sm" muted>
-            没有匹配的卡片。
+        {tree.length === 0 ? (
+          <Text size="xs" muted>
+            {filtering ? '没有匹配的卡片。' : '知识卡索引里还没有卡片。'}
           </Text>
-        ) : cardScope !== null ? (
-          <List label="知识卡片列表">{visible.map(row)}</List>
-        ) : (
-          groupCards(visible, (path) => moduleLabelOf(cards, path)).map((group) => (
-            <Stack key={group.key || 'repo-level'} gap="xs">
-              <Text size="xs" weight="semibold" muted>
-                {`${group.title}（${group.items.length} 张）`}
-              </Text>
-              <List label={`知识卡片 · ${group.title}`}>{group.items.map(row)}</List>
-            </Stack>
-          ))
-        )}
-        <Text size="xs" muted>点击卡片即在 Orca 中间编辑区打开正文；模块名只在分组标题出现一次。</Text>
+        ) : null}
+        <Text size="xs" muted>点击卡片即在 Orca 中间编辑区打开正文。</Text>
       </Stack>
     </Stack>
   )

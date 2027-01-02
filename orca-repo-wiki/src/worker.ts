@@ -1,12 +1,15 @@
 import { execFile } from 'node:child_process'
 import { cp, mkdir, readFile, readdir, realpath, stat, writeFile } from 'node:fs/promises'
-import { basename, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
+import { homedir } from 'node:os'
 import type { JsonValue, OrcaWorkerApi } from 'orca/worker'
 import { pageContentFits } from './protocol'
 import type { RecentChange } from './protocol'
 import type {
   CardContent,
   CardsViewResult,
+  HomeScope,
+  HomeScopeMode,
   HomeView,
   WikiGenerating,
   WikiPageContent,
@@ -15,7 +18,7 @@ import type {
   WikiTreeResult
 } from './protocol'
 import { buildWikiTree as _buildWikiTree } from './paths'
-import { discoverRepos, scanRepo } from './scan'
+import { discoverRepos, expandHomePath, findReposUnder, readHeadBranch, scanRepo } from './scan'
 import type { RepoSummary } from './scan'
 import type { Domain, DomainStatus, Operation } from './status'
 import type { GitRunner } from './scan'
@@ -558,6 +561,9 @@ function sortRepos(repos: RepoSummary[]): RepoSummary[] {
 }
 
 let homeRepos: RepoSummary[] = []
+let homeScopeShown: HomeScope = { mode: 'cwd', root: null }
+/** 本次范围的候选集；后台队列里在飞的仓扫完也要按它挡，否则旧范围的仓会回填进新墙 */
+let homeScopeKeep: Set<string> | null = null
 let homePending: HomeEntry[] = []
 let homeDrain: Promise<void> | null = null
 let homeSig = ''
@@ -569,16 +575,23 @@ function postHome(orca: OrcaWorkerApi, scanning: boolean): RepoSummary[] {
     `${scanning}|` +
     list
       .map((item) => `${item.path}#${item.scanAt}#${item.wiki.status}#${item.cards.status}#${item.pinned ? 1 : 0}#${item.scanError ?? ''}`)
-      .join(';')
+      .join(';') +
+    `|${homeScopeShown.mode}#${homeScopeShown.root ?? ''}#${homeScopeShown.note ?? ''}`
   if (sig !== homeSig) {
     homeSig = sig
     // 推送体也要满足 HomeView：漏掉 cli 会把面板里的 home.cli 变成 undefined，整页渲染直接崩
-    orca.panels.post('wiki.home', { repos: list, scanning, cli: cliCache?.info ?? UNKNOWN_CLI })
+    orca.panels.post('wiki.home', {
+      repos: list,
+      scanning,
+      cli: cliCache?.info ?? UNKNOWN_CLI,
+      scope: homeScopeShown
+    })
   }
   return list
 }
 
 function upsertHomeRepo(summary: RepoSummary): void {
+  if (homeScopeKeep && !homeScopeKeep.has(summary.path)) return
   const at = homeRepos.findIndex((item) => item.path === summary.path)
   if (at >= 0) homeRepos[at] = summary
   else homeRepos.push(summary)
@@ -622,6 +635,73 @@ function ensureHomeDrain(orca: OrcaWorkerApi, store: IndexStore, lang: string): 
   return run
 }
 
+/** 首页候选由范围决定：all 用 Orca 注册表，cwd/dir 扫目录；固定仓跨范围保留 */
+async function resolveHomeEntries(
+  store: IndexStore,
+  scope: HomeScope,
+  focused: WorkspaceInfo | null,
+  lists: { workspaces?: Array<{ path: string; branch: string | null }> } | null
+): Promise<HomeEntry[]> {
+  const registered = lists?.workspaces ?? []
+  const branchByPath = new Map(registered.map((item) => [normalizePath(item.path), item.branch ?? null]))
+  const focus = focused ? [{ path: focused.path, branch: focused.branch ?? null }] : []
+  const found =
+    scope.mode === 'all'
+      ? focus.concat(registered.map((item) => ({ path: item.path, branch: item.branch ?? null })))
+      : focus.concat((await findReposUnder(scope.root ?? '')).map((path) => ({ path })))
+  // 固定仓跨范围保留：三档都补在最后，否则钉住但不在本范围/注册表里的仓会在切档时消失
+  return Promise.all(
+    discoverRepos([found, store.pinned().map((path) => ({ path }))]).map(async (entry): Promise<HomeEntry> => {
+      const path = normalizePath(entry.path)
+      // 注册表不知道的候选要现读 HEAD：branch 给 null 在 scanRepo 里是「吃缓存」的通配，
+      // 缓存里的旧分支会被当成现状，卡片与 run 键都会对到别的分支上
+      const known = entry.branch || branchByPath.get(path) || null
+      return { path, branch: known || (await readHeadBranch(path)) || null }
+    })
+  )
+}
+
+/** 生效范围：没存过就按聚焦仓所在目录；dir 档存的 root 若已失效则退回当前目录并说明原因 */
+async function storedScope(store: IndexStore, focused: WorkspaceInfo | null): Promise<HomeScope> {
+  const cwd = (): HomeScope => ({ mode: 'cwd', root: focused ? normalizePath(dirname(focused.path)) : null })
+  const saved = store.scope()
+  if (saved?.mode === 'all') return { mode: 'all', root: null }
+  if (saved?.mode === 'dir' && saved.root) {
+    const info = await stat(saved.root).catch(() => null)
+    if (info?.isDirectory()) return { mode: 'dir', root: saved.root }
+    return { ...cwd(), note: `扫描目录不存在，已退回当前目录：${saved.root}` }
+  }
+  return cwd()
+}
+
+/** 扫描目录必须存在且是目录；无效时抛错，旧范围保持不变 */
+async function normalizeScopeRoot(raw: string): Promise<string> {
+  const path = expandHomePath(raw, homedir())
+  if (!path) throw pluginError('invalid_params', '扫描目录不能为空')
+  const info = await stat(path).catch(() => null)
+  if (!info) throw pluginError('invalid_params', `扫描目录不存在：${path}`)
+  if (!info.isDirectory()) throw pluginError('invalid_params', `扫描目录不是目录：${path}`)
+  return path
+}
+
+/** 面板切范围：校验并落盘后立刻按新范围重出首页 */
+async function switchHomeScope(
+  orca: OrcaWorkerApi,
+  input: { mode?: string; root?: string } | undefined
+): Promise<HomeView> {
+  const store = await runStore(orca)
+  const focused = await resolveWorkspace(orca)
+  const mode: HomeScopeMode = input?.mode === 'all' || input?.mode === 'dir' ? input.mode : 'cwd'
+  const scope: HomeScope =
+    mode === 'all'
+      ? { mode, root: null }
+      : mode === 'dir'
+        ? { mode, root: await normalizeScopeRoot(input?.root ?? '') }
+        : { mode, root: focused ? normalizePath(dirname(focused.path)) : null }
+  store.setScope(scope)
+  return homeNow(orca)
+}
+
 interface HomeOptions {
   /** 等队列扫完再返回（重新扫描 / 单仓重试） */
   wait?: boolean
@@ -642,10 +722,16 @@ async function homeNow(orca: OrcaWorkerApi, opts: HomeOptions = {}): Promise<Hom
   const cli = await ensureCli(orca, settings)
   const focused = await resolveWorkspace(orca)
   const lists = await orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
-  const found = discoverRepos([
-    focused ? [{ path: focused.path, branch: focused.branch ?? null }] : [],
-    (lists?.workspaces ?? []).map((item) => ({ path: item.path, branch: item.branch ?? null }))
-  ])
+  const scope = await storedScope(store, focused)
+  homeScopeShown = scope
+  const found = await resolveHomeEntries(store, scope, focused, lists)
+  // 范围变窄后，旧范围排队还没扫的仓不能再回填卡片墙；留下的条目要换成新算出的分支
+  const fresh = new Map(found.map((entry) => [entry.path, entry]))
+  homeScopeKeep = new Set(fresh.keys())
+  homePending = homePending.flatMap((entry) => {
+    const next = fresh.get(entry.path)
+    return next ? [next] : []
+  })
   const pinnedSet = new Set(store.pinned())
   const cache = store.repos()
   const previous = new Map(homeRepos.map((item) => [item.path, item]))
@@ -679,11 +765,11 @@ async function homeNow(orca: OrcaWorkerApi, opts: HomeOptions = {}): Promise<Hom
   for (const entry of queue) {
     if (!queued.has(entry.path)) homePending.push(entry)
   }
-  if (homeDrain) await ensureHomeDrain(orca, store, settings.language)
+  if (homeDrain) await ensureHomeDrain(orca, store, settings.language).catch(() => null)
   else if (opts.wait) await drainHome(orca, store, settings.language, false)
   else ensureHomeDrain(orca, store, settings.language)
   const list = opts.wait ? postHome(orca, homePending.length > 0) : sortRepos(homeRepos)
-  return { repos: list, scanning: homePending.length > 0, cli }
+  return { repos: list, scanning: homePending.length > 0, cli, scope }
 }
 async function pinRepo(orca: OrcaWorkerApi, path: string, pinned: boolean): Promise<HomeView> {
   const store = await runStore(orca)
@@ -1941,6 +2027,7 @@ export default function activate(orca: OrcaWorkerApi): void {
   orca.panels.handle('wiki.state', async (input) => refresh(orca, undefined, input?.path, input?.lang))
   orca.panels.handle('wiki.refresh', async (input) => refresh(orca, undefined, input?.path, input?.lang))
   orca.panels.handle('wiki.home', async () => homeNow(orca))
+  orca.panels.handle('wiki.homeScope', async (input) => switchHomeScope(orca, input))
   orca.panels.handle('wiki.rescan', async (input) =>
     homeNow(orca, input?.path ? { wait: true, only: input.path } : { wait: true, force: true })
   )
@@ -2065,6 +2152,13 @@ export function deactivate(): void {
   if (managerHandle) managerHandle.dispose()
   managerHandle = null
   storeHandle = null
+  // 首页的模块级状态属于上一次激活，留着会让重启后的第一屏拿到旧范围/旧队列
+  homeRepos = []
+  homePending = []
+  homeDrain = null
+  homeScopeKeep = null
+  homeScopeShown = { mode: 'cwd', root: null }
+  homeSig = ''
   cliCache = null
   cliRef.available = false
   api = null
