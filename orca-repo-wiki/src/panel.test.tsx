@@ -268,7 +268,9 @@ async function openCards(host: ReturnType<typeof mockHost>) {
 /** 测试面没有 TreeItem 查询：目录结构从 Tree 的 props.items 读 */
 interface DrawnItem {
   key: string
+  label?: string
   description?: string
+  disabled?: boolean
   children?: DrawnItem[]
 }
 
@@ -679,6 +681,60 @@ test('the cards tree starts fully expanded and keeps manual collapse across filt
 
   await view.type({ type: 'Input' }, 'Redis', { replace: true })
   assert.ok(view.expandedOf(tree).includes('common'), '过滤时命中分支无视折叠强制展开')
+
+  await view.unmount()
+})
+
+test('the cards tree degrades on edge inputs instead of breaking', async () => {
+  const host = hostFor(makeState())
+  const view = await openCards(host)
+  const tree = { type: 'Tree' }
+
+  const dead = flatten(treeItems(view)).find((item) => item.key === 'card:sys-conventions')
+  assert.equal(dead?.disabled, true, '正文缺失的卡片置灰')
+  // 宿主拒绝激活置灰项，面板侧 pick 也拦了一道：这里只钉"不会发起打开"
+  await view.activateItem(tree, 'card:sys-conventions').catch(() => undefined)
+  assert.equal(requestsOf(host, 'wiki.openFile').length, 0, '置灰叶子不发起打开')
+
+  await view.type({ type: 'Input' }, 'zzz-no-match', { replace: true })
+  assert.ok(view.find({ text: /没有匹配的卡片/ }))
+  assert.ok(view.find({ text: /筛选出 0\/7 张卡片/ }))
+  assert.equal(view.errors.length, 0)
+
+  await view.unmount()
+})
+
+test('the cards tree skips the repo-level node when there are no repo cards', async () => {
+  const host = hostFor(makeState(), makeHome([makeSummary()]), makeTree(), pageFixture(), {
+    ...CARDS,
+    repoCards: []
+  })
+  const view = await openCards(host)
+
+  assert.equal(flatten(treeItems(view)).some((item) => item.key === '~repo-level'), false)
+  assert.ok(view.find({ text: /知识卡片（5）/ }))
+
+  await view.unmount()
+})
+
+test('the cards tree keeps module and card keys apart when a module is named like a card id', async () => {
+  const host = hostFor(makeState(), makeHome([makeSummary()]), makeTree(), pageFixture(), {
+    ...CARDS,
+    modules: [{ path: 'card:x', dirName: 'card:x', title: '撞名前缀', scope: [], parentPath: null, ordinal: 0 }],
+    cards: [{ id: 'card-x', modulePath: 'card:x', cardType: 'overview', title: '撞名卡片', relPath: 'knowledge/zh/card:x/概述.md', summary: '' }],
+    repoCards: []
+  })
+  const view = await openCards(host)
+
+  const keys = flatten(treeItems(view)).map((item) => item.key)
+  assert.ok(keys.includes('card:x'), '模块节点用原始 path 作 key')
+  assert.ok(keys.includes('card:card-x'), '卡片叶子带 card: 前缀，不与模块撞车')
+
+  await view.activateItem({ type: 'Tree' }, 'card:card-x')
+  assert.deepEqual(requestsOf(host, 'wiki.openFile')[0]?.input, {
+    file: '.qoder/repowiki/knowledge/zh/card:x/概述.md',
+    repo: '/tmp/sample'
+  }, '撞名场景下点击仍打开卡片而不是模块')
 
   await view.unmount()
 })
