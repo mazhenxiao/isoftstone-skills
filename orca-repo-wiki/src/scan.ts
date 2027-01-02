@@ -64,6 +64,43 @@ export function discoverRepos(
   return [...seen].map(([path, branch]) => ({ path, branch }))
 }
 
+export type HomeScopeMode = 'cwd' | 'all' | 'dir'
+
+export interface HomeScope {
+  mode: HomeScopeMode
+  /** 实际生效的绝对路径；cwd 档由 worker 填聚焦仓所在目录，没有聚焦仓时为 null */
+  root: string | null
+}
+
+async function exists(path: string): Promise<boolean> {
+  try {
+    await stat(path)
+    return true
+  } catch {
+    return false
+  }
+}
+
+// worktree 的 .git 是 gitdir 文件而不是目录，只能判存在
+async function isRepoDir(path: string): Promise<boolean> {
+  return (await exists(join(path, '.git'))) || (await exists(join(path, '.qoder', 'repowiki')))
+}
+
+/** 目录本身 + 一层子目录里的仓库，按名排序；max 兜住用户把范围填成 ~ 这类大目录 */
+export async function findReposUnder(root: string, opts: { max?: number } = {}): Promise<string[]> {
+  const base = normalizePath(root)
+  if (!base || !(await isDirectory(base))) return []
+  const max = opts.max ?? 200
+  const found = (await isRepoDir(base)) ? [base] : []
+  for (const name of (await listDir(base)).filter((entry) => !entry.startsWith('.')).sort()) {
+    if (found.length >= max) break
+    const child = join(base, name)
+    if (!(await isDirectory(child))) continue
+    if (await isRepoDir(child)) found.push(child)
+  }
+  return found
+}
+
 function lines(raw: string | null): string[] {
   if (!raw) return []
   return raw
