@@ -2,7 +2,7 @@
   "manifestVersion": 2,
   "id": "repo-wiki",
   "name": "Repo Wiki",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Browse Qoder Repo Wiki pages and knowledge cards across workspaces in Orca, detect stale artifacts and regenerate them via the qoder wiki CLI or a workspace agent.",
   "author": {
     "name": "isoftstone"

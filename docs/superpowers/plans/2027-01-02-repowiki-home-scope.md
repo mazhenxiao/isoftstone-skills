@@ -259,9 +259,9 @@ fresh reviewer 判「需修后发布」，3 条必修 + 4 条建议，逐条核�
 - **建议 5 已修**：pinned 补录改用「既不在 root 下也非聚焦仓」的仓（原来 pin 的是聚焦仓，删掉补录循环也照样过 —— 确认假绿）；补上 plan 点名的两条：root 指向文件要 throw、无聚焦仓时 `repos` 为空且不退回全量。
 - **建议 7 已修**：`pickScope` 请求前清 `homeScopeDraftAtom`，失败时下拉回到真正生效那档，不再与范围行矛盾。切档 await drain 期间的 pending 态没做（`scanning` 的 Spinner 已覆盖大部分场景）。
 - **建议 6 未改，记为已知限制**：`findReposUnder` 的 `max` 只截结果不截工作量（上万个非仓子目录仍会逐个 stat），且每次 `homeNow` 重跑。范围是给"项目集合目录"用的，不是给 `~` 用的；真要扫大目录该走 `all` 档的注册表。
-- 复跑门禁：`orca plugin test` 186 pass / 0 fail（新增 7 条），`orca plugin check` ok，`orca plugin shot local.repo-wiki` → `/tmp/home-scope/home-fix.png` `errors: []`、`settled: true`；实测本 worktree 的 `cwd` 档显示 1 个仓（`spurdog`，分支 `mazhenxiao/spurdog`），范围行 `/Users/issuser/orca/workspaces/isoftstone-skills`。
+- 复跑门禁：`orca plugin test` 186 pass / 0 fail（新增 7 条），`orca plugin check` ok，`orca plugin shot local.repo-wiki` → `/tmp/home-scope/home-fix.png` `errors: []`、`settled: true`；实测本 worktree 的 `cwd` 档显示 1 个仓（`spurdog`，分支 `mazhenxiao/spurdog`），范围行 `<workspaces 目录>`。
 
-- 实测（`orca plugin shot local.repo-wiki` → `/tmp/home-scope/home.png`）：默认档下卡片墙从 6 个仓缩到 2 个（`smartpark`、`smartpark-web`），范围行显示 `/Users/issuser/work/中国远洋`；门禁 `orca plugin test` 179 pass / 0 fail，`orca plugin check` ok。
+- 实测（`orca plugin shot local.repo-wiki` → `/tmp/home-scope/home.png`）：默认档下卡片墙从 6 个仓缩到 2 个（`smartpark`、`smartpark-web`），范围行显示 `<项目集合目录>`；门禁 `orca plugin test` 179 pass / 0 fail，`orca plugin check` ok。
 ## 验收步骤（人工）
 
 前置：`local.repo-wiki` 已 dev-load 指向本工作区；改过代码先 `orca plugin dev reload`。
