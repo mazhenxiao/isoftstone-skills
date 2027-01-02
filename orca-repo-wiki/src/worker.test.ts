@@ -568,6 +568,60 @@ test('clears generating state and reports an actionable error when submit fails'
   }
 })
 
+test('closes the terminal and reports agent state when the agent never becomes ready', async () => {
+  const calls: { method: string; args?: Record<string, unknown> }[] = []
+  const orca = {
+    host: {
+      has: (method: string) => method === 'terminal.close',
+      call: async (method: string, args: Record<string, unknown> = {}) => {
+        calls.push({ method, args })
+        if (method === 'agents.list') {
+          return { agents: [{ terminalId: 'term-other', agent: 'claude', state: 'working' }] }
+        }
+        if (method === 'terminal.close') return { closed: true }
+        throw new Error(`unexpected host call: ${method}`)
+      }
+    },
+    log: () => {}
+  } as unknown as Parameters<typeof worker.submitPromptWhenReady>[0]
+
+  await assert.rejects(
+    worker.submitPromptWhenReady(orca, WORKSPACE_ID, 'term-1', 'qoder', {
+      readyTimeoutMs: 100,
+      pollMs: 10
+    }),
+    (error: unknown) =>
+      (error as { code?: string }).code === 'action_failed' &&
+      /qoder/.test((error as Error).message) &&
+      /did not become ready/.test((error as Error).message) &&
+      /not registered/.test((error as Error).message) &&
+      /claude\[term-other\]=working/.test((error as Error).message)
+  )
+
+  const closes = calls.filter((item) => item.method === 'terminal.close')
+  assert.equal(closes.length, 1)
+  assert.equal(closes[0].args?.terminalId, 'term-1')
+})
+
+test('reports empty agent state when timing out without any registered agent session', async () => {
+  const orca = {
+    host: {
+      has: (method: string) => method === 'terminal.close',
+      call: async (method: string) => (method === 'agents.list' ? { agents: [] } : {})
+    },
+    log: () => {}
+  } as unknown as Parameters<typeof worker.submitPromptWhenReady>[0]
+
+  await assert.rejects(
+    worker.submitPromptWhenReady(orca, WORKSPACE_ID, 'term-2', 'qoder', {
+      readyTimeoutMs: 50,
+      pollMs: 10
+    }),
+    (error: unknown) =>
+      /no agent sessions/.test((error as Error).message) && /term-2/.test((error as Error).message)
+  )
+})
+
 test('reports no workspace when none is focused', async () => {
   const host = mockHost({
     results: {
