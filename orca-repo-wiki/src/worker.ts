@@ -104,7 +104,7 @@ const MAX_PAGE_BODY = 400_000
 const STATUS_BAR_ID = 'repo-wiki-status'
 const GENERATION_GRACE_MS = 15000
 const AGENT_POLL_MS = 300
-const AGENT_READY_TIMEOUT_MS = 12000
+const AGENT_READY_TIMEOUT_MS = 60000
 const PROMPT_START_TIMEOUT_MS = 8000
 
 function pluginError(code: string, message: string): Error & { code: string } {
@@ -432,14 +432,51 @@ function emptyState(language: string): WikiState {
 
 type AgentState = 'working' | 'blocked' | 'waiting' | 'done'
 
+interface AgentRecord {
+  terminalId?: string
+  agent?: string
+  state?: AgentState
+}
+
+async function listWorkspaceAgents(orca: OrcaWorkerApi, workspaceId: string): Promise<AgentRecord[]> {
+  const result = await orca.host.call('agents.list', { workspaceId })
+  return (result.agents ?? []) as AgentRecord[]
+}
+
+function findAgentIn(agents: readonly AgentRecord[], terminalId: string): { state: AgentState } | null {
+  const agent = agents.find((item) => item.terminalId === terminalId)
+  return agent?.state ? { state: agent.state } : null
+}
+
 async function findTerminalAgent(
   orca: OrcaWorkerApi,
   workspaceId: string,
   terminalId: string
 ): Promise<{ state: AgentState } | null> {
-  const result = await orca.host.call('agents.list', { workspaceId })
-  const agent = result.agents.find((item) => item.terminalId === terminalId)
-  return agent ? { state: agent.state } : null
+  return findAgentIn(await listWorkspaceAgents(orca, workspaceId), terminalId)
+}
+
+function formatSeconds(ms: number): string {
+  return `${Number((ms / 1000).toFixed(1))}s`
+}
+
+function describeAgentState(agents: readonly AgentRecord[], terminalId: string): string {
+  if (agents.length === 0) return `terminal ${terminalId} is not registered (no agent sessions in this workspace)`
+  const parts = agents.map(
+    (item) => `${item.agent ?? 'agent'}[${item.terminalId ?? 'unknown'}]=${item.state ?? 'unknown'}`
+  )
+  return `terminal ${terminalId} is not registered; workspace agents: ${parts.join(', ')}`
+}
+
+async function closeAgentTerminal(orca: OrcaWorkerApi, terminalId: string): Promise<boolean> {
+  if (!orca.host.has('terminal.close')) return false
+  try {
+    await orca.host.call('terminal.close', { terminalId })
+    return true
+  } catch (error) {
+    logError(orca, 'terminal.close', error)
+    return false
+  }
 }
 
 async function sendSubmitKey(orca: OrcaWorkerApi, terminalId: string): Promise<number> {
@@ -466,19 +503,32 @@ async function sendSubmitKey(orca: OrcaWorkerApi, terminalId: string): Promise<n
   return Date.now()
 }
 
-async function submitPromptWhenReady(
+export async function submitPromptWhenReady(
   orca: OrcaWorkerApi,
   workspaceId: string,
-  terminalId: string
+  terminalId: string,
+  agentName: string,
+  timing: { readyTimeoutMs?: number; pollMs?: number } = {}
 ): Promise<{ submittedAt: number; workingAt: number }> {
-  const readyDeadline = Date.now() + AGENT_READY_TIMEOUT_MS
-  let agent = await findTerminalAgent(orca, workspaceId, terminalId)
+  const readyTimeoutMs = timing.readyTimeoutMs ?? AGENT_READY_TIMEOUT_MS
+  const pollMs = timing.pollMs ?? AGENT_POLL_MS
+  const readyDeadline = Date.now() + readyTimeoutMs
+  let agents = await listWorkspaceAgents(orca, workspaceId)
+  let agent = findAgentIn(agents, terminalId)
   while (!agent && Date.now() < readyDeadline) {
-    await sleep(AGENT_POLL_MS)
-    agent = await findTerminalAgent(orca, workspaceId, terminalId)
+    await sleep(pollMs)
+    agents = await listWorkspaceAgents(orca, workspaceId)
+    agent = findAgentIn(agents, terminalId)
   }
   if (!agent) {
-    throw pluginError('action_failed', 'The agent terminal did not become ready in time')
+    const closed = await closeAgentTerminal(orca, terminalId)
+    const closeNote = closed
+      ? `terminal ${terminalId} was closed`
+      : `terminal ${terminalId} could not be closed`
+    throw pluginError(
+      'action_failed',
+      `The ${agentName} agent terminal did not become ready within ${formatSeconds(readyTimeoutMs)} (${closeNote}). Agent state: ${describeAgentState(agents, terminalId)}`
+    )
   }
 
   if (agent.state === 'working' || agent.state === 'blocked' || agent.state === 'waiting') {
@@ -489,7 +539,7 @@ async function submitPromptWhenReady(
   const submittedAt = await sendSubmitKey(orca, terminalId)
   const startDeadline = submittedAt + PROMPT_START_TIMEOUT_MS
   while (Date.now() < startDeadline) {
-    await sleep(AGENT_POLL_MS)
+    await sleep(pollMs)
     const current = await findTerminalAgent(orca, workspaceId, terminalId)
     if (current && current.state !== 'done') {
       return { submittedAt, workingAt: Date.now() }
@@ -1383,7 +1433,12 @@ export async function dispatchAgent(args: {
   }
   await saveSnapshot(orca, workspace.id, snapshot)
   try {
-    const delivery = await submitPromptWhenReady(orca, workspace.id, launched.terminalId)
+    const delivery = await submitPromptWhenReady(
+      orca,
+      workspace.id,
+      launched.terminalId,
+      settings.agent
+    )
     snapshot.generating = { ...snapshot.generating, ...delivery }
   } catch (error) {
     snapshot.generating = null
