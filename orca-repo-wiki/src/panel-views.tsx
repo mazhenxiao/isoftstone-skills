@@ -263,23 +263,7 @@ export function HomeView({
       </Stack>
     )
   }
-  if (home.repos.length === 0) {
-    return (
-      <EmptyState
-        title="还没有 Repo Wiki 产物"
-        description="打开本地项目后，Orca 会自动列出带 .qoder/repowiki 的仓库；没生成过的仓库可以先点下面的按钮。"
-        icon="book"
-      >
-        <Button
-          icon="play"
-          disabled={when(working) || !state?.workspace}
-          onPress={() => onGenerate('full')}
-        >
-          生成 Wiki
-        </Button>
-      </EmptyState>
-    )
-  }
+  // 墙空了也要留工具栏：否则「扫描范围」选错档或目录失效时，用户没有换回来的入口
   const pickingDir = (homeScopeDraft ?? homeScope?.mode) === 'dir'
   const query = homeQuery.trim().toLowerCase()
   const visible = home.repos.filter(
@@ -344,6 +328,11 @@ export function HomeView({
       <Text size="xs" muted truncate>
         {`扫描范围：${HOME_SCOPE_LABEL[homeScope?.mode ?? 'cwd']}${homeScope?.root ? ` · ${homeScope.root}` : ''}`}
       </Text>
+      {homeScope?.note ? (
+        <Text size="xs" tone="danger" truncate>
+          {homeScope.note}
+        </Text>
+      ) : null}
 
       {home.scanning ? <Spinner label="正在扫描剩余仓库" /> : null}
       {filtering ? (
@@ -355,7 +344,23 @@ export function HomeView({
         </Row>
       ) : null}
 
-      {visible.length === 0 ? (
+      {home.repos.length === 0 ? (
+        <EmptyState
+          title="还没有 Repo Wiki 产物"
+          description={`当前扫描范围（${HOME_SCOPE_LABEL[homeScope?.mode ?? 'cwd']}）里没有带 .qoder/repowiki 或 .git 的仓库；可以在上面换范围，或先生成 Wiki。`}
+          icon="book"
+        >
+          <Button
+            icon="play"
+            disabled={when(working) || !state?.workspace}
+            onPress={() => onGenerate('full')}
+          >
+            生成 Wiki
+          </Button>
+        </EmptyState>
+      ) : null}
+
+      {home.repos.length > 0 && visible.length === 0 ? (
         <EmptyState title="没有符合条件的仓库" description="换个关键词或把状态筛选改回全部状态。" icon="search" />
       ) : null}
 

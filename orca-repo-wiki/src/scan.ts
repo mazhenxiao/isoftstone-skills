@@ -2,7 +2,7 @@
 // 缓存判定只看产物 stamp（metadata.json 与 knowledge/<lang>/_index.yaml 的 mtime+size）：
 // stamp 不变就不跑 git —— git 是这里最慢的一步，且首页要一次扫多个仓。
 
-import { readdir, stat } from 'node:fs/promises'
+import { readdir, readFile, stat } from 'node:fs/promises'
 import { basename, join, resolve } from 'node:path'
 import { buildWikiTree } from './paths'
 import { fileStamp, keyOf, isFresh } from './index-store'
@@ -70,6 +70,23 @@ export interface HomeScope {
   mode: HomeScopeMode
   /** 实际生效的绝对路径；cwd 档由 worker 填聚焦仓所在目录，没有聚焦仓时为 null */
   root: string | null
+  /** 存的目录失效被降级时的说明，面板原样显示；正常情况不带 */
+  note?: string | null
+}
+
+/** 读当前分支名（worktree 的 .git 是 gitdir 指针文件）；游离 HEAD、没有 git 目录或读不到都给 null */
+export async function readHeadBranch(path: string): Promise<string | null> {
+  const dot = join(path, '.git')
+  const info = await stat(dot).catch(() => null)
+  if (!info) return null
+  let gitdir = dot
+  if (info.isFile()) {
+    const pointer = (await readFile(dot, 'utf8').catch(() => '')).match(/^gitdir:\s*(.+)$/m)?.[1]?.trim()
+    if (!pointer) return null
+    gitdir = resolve(path, pointer)
+  }
+  const head = (await readFile(join(gitdir, 'HEAD'), 'utf8').catch(() => '')).trim()
+  return head.match(/^ref:\s*refs\/heads\/(.+)$/)?.[1]?.trim() || null
 }
 
 async function exists(path: string): Promise<boolean> {

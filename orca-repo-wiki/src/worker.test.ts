@@ -1343,3 +1343,125 @@ test('home scans the focused directory by default and switches scope on request'
   await workerHandle.deactivate()
   await rm(sandbox, { recursive: true, force: true })
 })
+
+/** 造一片范围测试的沙箱目录：每个路径都是 official-repo 的副本（带 .qoder/repowiki） */
+async function scopeFixtures(tag: string, dirs: string[]): Promise<string> {
+  const sandbox = await mkdtemp(join(tmpdir(), `repo-wiki-${tag}-`))
+  const fixture = new URL('../test/fixtures/official-repo', import.meta.url).pathname
+  for (const dir of dirs) await cp(fixture, join(sandbox, dir), { recursive: true })
+  return sandbox
+}
+
+function scopeHost(sandbox: string, focused: string | null, extraBranch: string | null = null) {
+  return mockHost({
+    results: {
+      'workspace.readContext': focused
+        ? { workspaceId: WORKSPACE_ID, branch: 'main', displayName: focused.split('/').pop(), terminals: [] }
+        : null,
+      'workspace.list': {
+        workspaces: [
+          ...(focused
+            ? [{ id: WORKSPACE_ID, kind: 'worktree', name: focused.split('/').pop(), path: focused, branch: 'main', hostId: 'local' }]
+            : []),
+          ...(extraBranch
+            ? [{ id: 'ws-x', kind: 'folder', name: extraBranch.split('/').pop(), path: extraBranch, branch: null, hostId: 'local' }]
+            : [])
+        ],
+        truncated: false
+      }
+    }
+  })
+}
+
+test('a discovered repo reports the branch read from its HEAD file', async () => {
+  // 目录发现的候选不在 workspace.list 里；scanRepo 见 branch 为 null 会直接吃缓存，
+  // 所以分支必须在候选阶段就算出来，否则缓存里的旧分支会被当成现状
+  const sandbox = await scopeFixtures('branch', ['proj/repo-a', 'proj/repo-b'])
+  const gitdir = join(sandbox, 'gitdirs', 'repo-b')
+  await mkdir(gitdir, { recursive: true })
+  await writeFile(join(sandbox, 'proj', 'repo-b', '.git'), `gitdir: ${gitdir}\n`, 'utf8')
+  await writeFile(join(gitdir, 'HEAD'), 'ref: refs/heads/feature/b\n', 'utf8')
+  const workerHandle = await mountWorker(worker, { host: scopeHost(sandbox, join(sandbox, 'proj', 'repo-a')) })
+
+  const home = await workerHandle.request('wiki.home')
+  const repoB = home.repos.find((item: { name: string }) => item.name === 'repo-b')
+  assert.ok(repoB, '同目录的仓要进墙')
+  assert.equal(repoB.branch, 'feature/b', 'git 跑不动时按 .git/HEAD 认分支，不能留给缓存')
+
+  await workerHandle.deactivate()
+  await rm(sandbox, { recursive: true, force: true })
+})
+
+test('switching scope while the queue drains keeps out-of-scope repos off the wall', async () => {
+  const sandbox = await scopeFixtures('drain', ['proj/repo-a', 'proj/repo-b', 'proj/repo-c', 'bots/repo-x'])
+  const workerHandle = await mountWorker(worker, { host: scopeHost(sandbox, join(sandbox, 'proj', 'repo-a')) })
+
+  const first = await workerHandle.request('wiki.home')
+  assert.equal(first.scanning, true, '首屏之后还有仓排在后台队列')
+
+  const dir = await workerHandle.request('wiki.homeScope', { mode: 'dir', root: join(sandbox, 'bots') })
+  assert.ok(
+    !dir.repos.some((item: { name: string }) => item.name === 'repo-b' || item.name === 'repo-c'),
+    '等旧队列扫完时回填进来的仓要挡住'
+  )
+  const settled = await workerHandle.request('wiki.home')
+  assert.deepEqual(settled.repos.map((item: { name: string }) => item.name).sort(), ['repo-a', 'repo-x'])
+
+  await workerHandle.deactivate()
+  await rm(sandbox, { recursive: true, force: true })
+})
+
+test('a scan directory that went away falls back to the focused directory with a note', async () => {
+  const sandbox = await scopeFixtures('gone', ['proj/repo-a', 'bots/repo-x'])
+  const workerHandle = await mountWorker(worker, { host: scopeHost(sandbox, join(sandbox, 'proj', 'repo-a')) })
+
+  await workerHandle.request('wiki.homeScope', { mode: 'dir', root: join(sandbox, 'bots') })
+  await rm(join(sandbox, 'bots'), { recursive: true, force: true })
+
+  const home = await workerHandle.request('wiki.home')
+  assert.equal(home.scope.mode, 'cwd', '目录没了要退回当前目录，而不是留一个空墙')
+  assert.equal(home.scope.root, join(sandbox, 'proj'))
+  assert.match(home.scope.note ?? '', /不存在/, '降级要说得出原因')
+  assert.ok(home.repos.some((item: { name: string }) => item.name === 'repo-a'))
+
+  await workerHandle.deactivate()
+  await rm(sandbox, { recursive: true, force: true })
+})
+
+test('a pinned repo outside the scan root is backfilled and a non-directory root is rejected', async () => {
+  const sandbox = await scopeFixtures('pin', ['proj/repo-a', 'bots/repo-x'])
+  const note = join(sandbox, 'note.txt')
+  await writeFile(note, 'x', 'utf8')
+  const workerHandle = await mountWorker(worker, { host: scopeHost(sandbox, join(sandbox, 'proj', 'repo-a')) })
+
+  const pinned = await workerHandle.request('wiki.pin', { path: join(sandbox, 'bots', 'repo-x'), pinned: true })
+  assert.ok(
+    pinned.repos.some((item: { name: string; pinned: boolean }) => item.name === 'repo-x' && item.pinned),
+    '固定的仓既不在范围内也不是聚焦仓，仍要留在墙上'
+  )
+
+  await assert.rejects(
+    workerHandle.request('wiki.homeScope', { mode: 'dir', root: note }),
+    (error: unknown) => (error as { code?: string }).code === 'invalid_params',
+    '扫描目录指向文件要报错'
+  )
+
+  await workerHandle.deactivate()
+  await rm(sandbox, { recursive: true, force: true })
+})
+
+test('home with no focused workspace shows an empty wall instead of the whole registry', async () => {
+  const sandbox = await scopeFixtures('nofocus', ['bots/repo-x'])
+  const workerHandle = await mountWorker(worker, { host: scopeHost(sandbox, null, join(sandbox, 'bots', 'repo-x')) })
+
+  const home = await workerHandle.request('wiki.home')
+  assert.equal(home.scope.mode, 'cwd')
+  assert.equal(home.scope.root, null)
+  assert.deepEqual(home.repos, [], '没有聚焦仓就不猜目录，退回全量会把老问题带回来')
+
+  const all = await workerHandle.request('wiki.homeScope', { mode: 'all' })
+  assert.ok(all.repos.some((item: { name: string }) => item.name === 'repo-x'), '逃生口仍可用')
+
+  await workerHandle.deactivate()
+  await rm(sandbox, { recursive: true, force: true })
+})

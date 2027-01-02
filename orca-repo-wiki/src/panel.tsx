@@ -221,11 +221,12 @@ function setCardExpanded(keys: readonly string[]): void {
 /** 切扫描范围：worker 校验并落盘后回整份首页视图，面板不自己猜范围 */
 async function pickScope(mode: HomeScopeMode, root?: string): Promise<void> {
   set(errorMessageAtom, null)
+  // 草稿先收掉：请求失败时下拉回到真正生效的那档，不会和下面的范围行自相矛盾
+  set(homeScopeDraftAtom, null)
   try {
     const home = await plugin.request('wiki.homeScope', { mode, ...(root ? { root } : {}) })
     set(homeAtom, home)
     set(homeScopeAtom, home.scope ?? null)
-    set(homeScopeDraftAtom, null)
   } catch (error) {
     set(errorMessageAtom, errorText(error))
   }

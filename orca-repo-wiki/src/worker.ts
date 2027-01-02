@@ -18,7 +18,7 @@ import type {
   WikiTreeResult
 } from './protocol'
 import { buildWikiTree as _buildWikiTree } from './paths'
-import { discoverRepos, expandHomePath, findReposUnder, scanRepo } from './scan'
+import { discoverRepos, expandHomePath, findReposUnder, readHeadBranch, scanRepo } from './scan'
 import type { RepoSummary } from './scan'
 import type { Domain, DomainStatus, Operation } from './status'
 import type { GitRunner } from './scan'
@@ -562,6 +562,8 @@ function sortRepos(repos: RepoSummary[]): RepoSummary[] {
 
 let homeRepos: RepoSummary[] = []
 let homeScopeShown: HomeScope = { mode: 'cwd', root: null }
+/** 本次范围的候选集；后台队列里在飞的仓扫完也要按它挡，否则旧范围的仓会回填进新墙 */
+let homeScopeKeep: Set<string> | null = null
 let homePending: HomeEntry[] = []
 let homeDrain: Promise<void> | null = null
 let homeSig = ''
@@ -574,7 +576,7 @@ function postHome(orca: OrcaWorkerApi, scanning: boolean): RepoSummary[] {
     list
       .map((item) => `${item.path}#${item.scanAt}#${item.wiki.status}#${item.cards.status}#${item.pinned ? 1 : 0}#${item.scanError ?? ''}`)
       .join(';') +
-    `|${homeScopeShown.mode}#${homeScopeShown.root ?? ''}`
+    `|${homeScopeShown.mode}#${homeScopeShown.root ?? ''}#${homeScopeShown.note ?? ''}`
   if (sig !== homeSig) {
     homeSig = sig
     // 推送体也要满足 HomeView：漏掉 cli 会把面板里的 home.cli 变成 undefined，整页渲染直接崩
@@ -589,6 +591,7 @@ function postHome(orca: OrcaWorkerApi, scanning: boolean): RepoSummary[] {
 }
 
 function upsertHomeRepo(summary: RepoSummary): void {
+  if (homeScopeKeep && !homeScopeKeep.has(summary.path)) return
   const at = homeRepos.findIndex((item) => item.path === summary.path)
   if (at >= 0) homeRepos[at] = summary
   else homeRepos.push(summary)
@@ -648,23 +651,34 @@ async function resolveHomeEntries(
   }
   const branchByPath = new Map(registered.map((item) => [normalizePath(item.path), item.branch ?? null]))
   const found = await findReposUnder(scope.root ?? '')
-  const paths = [...new Set(focused ? [normalizePath(focused.path), ...found] : found)]
-  const entries = paths.map((path) => ({ path, branch: branchByPath.get(path) ?? null }))
-  for (const item of store.pinned()) {
-    const path = normalizePath(item)
-    if (!entries.some((entry) => entry.path === path)) {
-      entries.push({ path, branch: branchByPath.get(path) ?? null })
-    }
-  }
-  return entries
+  const paths = [
+    ...new Set([
+      ...(focused ? [normalizePath(focused.path)] : []),
+      ...found,
+      ...store.pinned().map((item) => normalizePath(item))
+    ])
+  ]
+  return Promise.all(
+    paths.map(async (path): Promise<HomeEntry> => ({
+      path,
+      // 注册表不知道的候选要现读 HEAD：branch 给 null 在 scanRepo 里是「吃缓存」的通配，
+      // 缓存里的旧分支会被当成现状，卡片与 run 键都会对到别的分支上
+      branch: branchByPath.get(path) || (await readHeadBranch(path)) || null
+    }))
+  )
 }
 
-/** 生效范围：没存过就按聚焦仓所在目录；dir 档的 root 已由 wiki.homeScope 校验落盘 */
-function storedScope(store: IndexStore, focused: WorkspaceInfo | null): HomeScope {
+/** 生效范围：没存过就按聚焦仓所在目录；dir 档存的 root 若已失效则退回当前目录并说明原因 */
+async function storedScope(store: IndexStore, focused: WorkspaceInfo | null): Promise<HomeScope> {
+  const cwd = (): HomeScope => ({ mode: 'cwd', root: focused ? normalizePath(dirname(focused.path)) : null })
   const saved = store.scope()
   if (saved?.mode === 'all') return { mode: 'all', root: null }
-  if (saved?.mode === 'dir' && saved.root) return { mode: 'dir', root: saved.root }
-  return { mode: 'cwd', root: focused ? normalizePath(dirname(focused.path)) : null }
+  if (saved?.mode === 'dir' && saved.root) {
+    const info = await stat(saved.root).catch(() => null)
+    if (info?.isDirectory()) return { mode: 'dir', root: saved.root }
+    return { ...cwd(), note: `扫描目录不存在，已退回当前目录：${saved.root}` }
+  }
+  return cwd()
 }
 
 /** 扫描目录必须存在且是目录；无效时抛错，旧范围保持不变 */
@@ -715,11 +729,12 @@ async function homeNow(orca: OrcaWorkerApi, opts: HomeOptions = {}): Promise<Hom
   const cli = await ensureCli(orca, settings)
   const focused = await resolveWorkspace(orca)
   const lists = await orca.host.call('workspace.list', { includeStatus: false }).catch(() => null)
-  const scope = storedScope(store, focused)
+  const scope = await storedScope(store, focused)
   homeScopeShown = scope
   const found = await resolveHomeEntries(store, scope, focused, lists)
   // 范围变窄后，旧范围排队还没扫的仓不能再回填卡片墙
   const keep = new Set(found.map((entry) => entry.path))
+  homeScopeKeep = keep
   homePending = homePending.filter((entry) => keep.has(entry.path))
   const pinnedSet = new Set(store.pinned())
   const cache = store.repos()

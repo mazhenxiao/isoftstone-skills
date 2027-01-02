@@ -317,10 +317,11 @@ test('renders the four views as tabs and starts on the home tab', async () => {
   await view.unmount()
 })
 
-test('home tells the person to open a project when nothing was found', async () => {
+test('home says which range came up empty when nothing was found', async () => {
   const view = await mount(panel, { host: hostFor(makeState(), makeHome([])) })
 
-  assert.ok(view.find({ text: /打开本地项目后/ }))
+  // 文案改了：范围可选之后，空墙要先说清按哪档扫的、下一步能换范围
+  assert.ok(view.find({ text: /当前扫描范围（当前目录）里没有/ }))
   assert.equal(view.find({ text: /仓库（1）/ }), null)
 
   await view.unmount()
@@ -1009,6 +1010,26 @@ test('the home toolbar picks a scan scope and asks the worker to apply a typed d
   await view.press({ text: '应用' })
   assert.deepEqual(requestsOf(host, 'wiki.homeScope').at(-1)?.input, { mode: 'dir', root: '/tmp/other' })
   assert.ok(view.find({ text: /扫描范围：指定目录/ }))
+  assert.equal(view.errors.length, 0)
+
+  await view.unmount()
+})
+
+test('the empty wall keeps the scope picker reachable and explains a degraded range', async () => {
+  const empty = makeHome([], HOME_WALL.cli, {
+    mode: 'dir',
+    root: '/tmp/gone',
+    note: '扫描目录不存在，已退回当前目录：/tmp/gone'
+  })
+  const host = hostFor(makeState(), empty)
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ type: 'Select', label: '扫描范围' }), '墙空了也要能换范围')
+  assert.ok(view.find({ text: /扫描目录不存在/ }), '降级原因要显示出来')
+  assert.ok(view.find({ text: /还没有 Repo Wiki 产物/ }))
+
+  await view.select({ type: 'Select', label: '扫描范围' }, 'all')
+  assert.deepEqual(requestsOf(host, 'wiki.homeScope').at(-1)?.input, { mode: 'all' })
   assert.equal(view.errors.length, 0)
 
   await view.unmount()

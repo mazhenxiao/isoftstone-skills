@@ -1,9 +1,9 @@
 import { assert, test } from 'orca/testing'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { IndexStore, keyOf } from './index-store'
-import { discoverRepos, expandHomePath, findReposUnder, scanRepo } from './scan'
+import { discoverRepos, expandHomePath, findReposUnder, readHeadBranch, scanRepo } from './scan'
 import type { GitRunner } from './scan'
 
 const officialRepo = new URL('../test/fixtures/official-repo', import.meta.url).pathname
@@ -194,4 +194,26 @@ test('expandHomePath handles ~ and trailing slashes for typed roots', () => {
   assert.equal(expandHomePath('  /tmp/x/  ', '/Users/u'), '/tmp/x')
   assert.equal(expandHomePath('', '/Users/u'), '')
   assert.match(expandHomePath('~u/x', '/Users/u'), /~u[/]x$/)
+})
+
+test('readHeadBranch follows the worktree gitdir and drops a detached HEAD', async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), 'repo-wiki-head-'))
+  const gitdir = join(sandbox, 'gitdirs', 'wt-a')
+  const wt = join(sandbox, 'wt-a')
+  await mkdir(gitdir, { recursive: true })
+  await mkdir(wt, { recursive: true })
+  await writeFile(join(wt, '.git'), `gitdir: ${gitdir}\n`, 'utf8')
+  await writeFile(join(gitdir, 'HEAD'), 'ref: refs/heads/feature/old\n', 'utf8')
+  assert.equal(await readHeadBranch(wt), 'feature/old', 'worktree 的 .git 是 gitdir 指针文件')
+
+  await writeFile(join(gitdir, 'HEAD'), 'ref: refs/heads/main\n', 'utf8')
+  assert.equal(await readHeadBranch(wt), 'main', '切分支后要立刻读到新分支')
+
+  const plain = join(sandbox, 'plain')
+  await mkdir(join(plain, '.git'), { recursive: true })
+  await writeFile(join(plain, '.git', 'HEAD'), '0123456789abcdef0123456789abcdef01234567\n', 'utf8')
+  assert.equal(await readHeadBranch(plain), null, '游离 HEAD 上没有分支名')
+  assert.equal(await readHeadBranch(join(sandbox, 'nope')), null, '目录不存在给 null，不抛')
+
+  await rm(sandbox, { recursive: true, force: true })
 })
