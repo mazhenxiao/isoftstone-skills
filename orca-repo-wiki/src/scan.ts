@@ -3,7 +3,7 @@
 // stamp 不变就不跑 git —— git 是这里最慢的一步，且首页要一次扫多个仓。
 
 import { readdir, stat } from 'node:fs/promises'
-import { basename, join } from 'node:path'
+import { basename, join, resolve } from 'node:path'
 import { buildWikiTree } from './paths'
 import { fileStamp, keyOf, isFresh } from './index-store'
 import type { IndexStore, Stamp } from './index-store'
@@ -99,6 +99,14 @@ export async function findReposUnder(root: string, opts: { max?: number } = {}):
     if (await isRepoDir(child)) found.push(child)
   }
   return found
+}
+
+/** 用户手打的扫描目录：展 ~（不猜 ~user）、按当前目录补成绝对路径、去尾斜杠 */
+export function expandHomePath(raw: string, home: string): string {
+  const text = String(raw ?? '').trim()
+  if (!text) return ''
+  const expanded = text === '~' ? home : text.startsWith('~/') ? join(home, text.slice(2)) : text
+  return normalizePath(resolve(expanded))
 }
 
 function lines(raw: string | null): string[] {

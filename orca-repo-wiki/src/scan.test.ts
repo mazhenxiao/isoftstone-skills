@@ -3,7 +3,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { mkdir, mkdtemp, writeFile } from 'node:fs/promises'
 import { IndexStore, keyOf } from './index-store'
-import { discoverRepos, findReposUnder, scanRepo } from './scan'
+import { discoverRepos, expandHomePath, findReposUnder, scanRepo } from './scan'
 import type { GitRunner } from './scan'
 
 const officialRepo = new URL('../test/fixtures/official-repo', import.meta.url).pathname
@@ -186,4 +186,12 @@ test('findReposUnder caps candidates and shrinks on bad roots', async () => {
   assert.deepEqual(await findReposUnder(join(sandbox, 'missing')), [])
   assert.deepEqual(await findReposUnder(join(sandbox, 'a', '.git')), [])
   assert.deepEqual(await findReposUnder(''), [])
+})
+
+test('expandHomePath handles ~ and trailing slashes for typed roots', () => {
+  assert.equal(expandHomePath('~/code/proj', '/Users/u'), '/Users/u/code/proj')
+  assert.equal(expandHomePath('~', '/Users/u'), '/Users/u')
+  assert.equal(expandHomePath('  /tmp/x/  ', '/Users/u'), '/tmp/x')
+  assert.equal(expandHomePath('', '/Users/u'), '')
+  assert.match(expandHomePath('~u/x', '/Users/u'), /~u[/]x$/)
 })

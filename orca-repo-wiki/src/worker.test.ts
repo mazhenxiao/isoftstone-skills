@@ -1007,6 +1007,7 @@ test('the home view details the focused repo first and batches the rest', async 
   for (let index = 0; index < 29; index += 1) {
     const path = join(sandbox, `repo-${index}`)
     await mkdir(path, { recursive: true })
+    await writeFile(join(path, '.git'), 'gitdir: /elsewhere\n', 'utf8')
     others.push(path)
   }
   const host = mockHost({
@@ -1273,4 +1274,72 @@ test('wiki.exchange exports a package and imports one back', async () => {
     await rm(pkg, { recursive: true, force: true })
     await rm(repo, { recursive: true, force: true })
   }
+})
+
+test('home scans the focused directory by default and switches scope on request', async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), 'repo-wiki-scope-'))
+  const fixture = new URL('../test/fixtures/official-repo', import.meta.url).pathname
+  const proj = join(sandbox, 'proj')
+  const outside = join(sandbox, 'bots')
+  const focused = join(proj, 'repo-a')
+  await cp(fixture, focused, { recursive: true })
+  await cp(fixture, join(proj, 'repo-b'), { recursive: true })
+  await cp(fixture, join(outside, 'repo-x'), { recursive: true })
+  const host = mockHost({
+    results: {
+      'workspace.readContext': {
+        workspaceId: WORKSPACE_ID,
+        branch: 'main',
+        displayName: 'repo-a',
+        terminals: []
+      },
+      'workspace.list': {
+        workspaces: [
+          { id: WORKSPACE_ID, kind: 'worktree', name: 'repo-a', path: focused, branch: 'main', hostId: 'local' },
+          { id: 'ws-x', kind: 'folder', name: 'repo-x', path: join(outside, 'repo-x'), branch: null, hostId: 'local' }
+        ],
+        truncated: false
+      }
+    }
+  })
+  const workerHandle = await mountWorker(worker, { host })
+
+  const home = await workerHandle.request('wiki.home')
+  assert.equal(home.scope.mode, 'cwd')
+  assert.equal(home.scope.root, proj, '默认范围 = 聚焦仓所在目录')
+  assert.deepEqual(home.repos.map((repo) => repo.name).sort(), ['repo-a', 'repo-b'])
+
+  const all = await workerHandle.request('wiki.homeScope', { mode: 'all' })
+  assert.equal(all.scope.mode, 'all')
+  assert.ok(all.repos.some((repo) => repo.name === 'repo-x'), '全部工作区档保留原行为')
+
+  const dir = await workerHandle.request('wiki.homeScope', { mode: 'dir', root: `${outside}/` })
+  assert.equal(dir.scope.root, outside, '尾斜杠要归一')
+  // 聚焦仓始终在候选里：范围切窄也不能把"当前仓"从墙上摘掉
+  assert.deepEqual(dir.repos.map((repo) => repo.name).sort(), ['repo-a', 'repo-x'])
+
+  const pinned = await workerHandle.request('wiki.pin', { path: focused, pinned: true })
+  assert.equal(pinned.scope.mode, 'dir')
+  assert.ok(pinned.repos.some((repo) => repo.path === focused), '固定仓跨范围保留')
+
+  await assert.rejects(
+    workerHandle.request('wiki.homeScope', { mode: 'dir', root: join(sandbox, 'nope') }),
+    (error: unknown) => (error as { code?: string }).code === 'invalid_params',
+    '目录不存在要报错'
+  )
+  const kept = await workerHandle.request('wiki.home')
+  assert.deepEqual(kept.scope, { mode: 'dir', root: outside }, '报错不覆写上一个有效范围')
+
+  const back = await workerHandle.request('wiki.homeScope', { mode: 'cwd' })
+  assert.equal(back.scope.root, proj)
+  assert.ok(back.repos.every((repo) => repo.path.startsWith(proj)))
+  assert.ok(back.repos.some((repo) => repo.path === focused && repo.pinned), '切回当前目录仍看得到固定仓')
+
+  const reloaded = await workerHandle.request('wiki.homeScope', { mode: 'all' })
+  assert.equal(reloaded.scope.mode, 'all')
+  const again = await workerHandle.request('wiki.home')
+  assert.equal(again.scope.mode, 'all', '范围存进索引，重开面板不会退回默认档')
+
+  await workerHandle.deactivate()
+  await rm(sandbox, { recursive: true, force: true })
 })
