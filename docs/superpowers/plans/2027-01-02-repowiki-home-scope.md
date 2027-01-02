@@ -1,0 +1,242 @@
+# 首页仓库扫描范围可选 实施计划
+
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+
+**Goal:** 首页卡片墙默认只显示聚焦仓所在目录下的仓库，并允许用户切到「Orca 全部工作区」或指定任意目录。
+
+**Architecture:** 发现层新增 `findReposUnder()`（按文件系统探仓），范围状态由 worker 侧 `IndexStore` 持有并随 `HomeView` 回传给面板；面板只做控件与显示，不持有第二份真相。详扫/缓存/首页队列（`scanRepo`、`drainHome`、`postHome`）全部不动。
+
+**Tech Stack:** Orca 声明式插件（无构建步骤）、TypeScript、`node:fs/promises`、内置测试套件 `orca plugin test`。
+
+**Spec:** `docs/superpowers/specs/2027-01-02-repowiki-home-scope-design.md`
+
+## Global Constraints
+
+- 面板代码（`src/panel.tsx`、`src/panel-views.tsx`）只能 import `orca` 与相对模块，不能碰 `node:*`。
+- 类型依赖方向固定为 `protocol.ts → {scan.ts, index-store.ts}`：`HomeScope` 定义在 `scan.ts`，由 `protocol.ts` re-export，不得反向 import。
+- 一次回复只改一个可交付切片，每片收尾跑 `cd orca-repo-wiki && orca plugin test`，全绿才提交。
+- 提交用 Conventional Commits 中文 message，只 `git add <具体文件>`。
+- 不新增插件设置项（范围是运行时状态，不是配置）。
+
+## Review Focus
+
+- 范围目录不存在、指向文件、或无权限读取：报错并保留上一个有效范围，不能把墙清空或让 worker 抛。
+- worktree 的 `.git` 是文件而不是目录：只按 `isDirectory` 判会整批漏掉 Orca worktree。
+- 用户把目录填成 `~`、相对路径或带尾斜杠：归一到绝对路径；候选数超上限时如实截断，不假装扫全。
+- 没有聚焦工作区时的「当前目录」档：显示空墙加明确文案，不能崩、不能退回全量。
+- 换范围的瞬间后台队列里还有旧范围的仓在扫：新墙不能再被旧仓回填。
+- 老快照里没有 `homeScope` 键（已装插件升级）：默认走「当前目录」，不是「全部工作区」。
+
+---
+
+### Task 1: 文件系统发现仓库
+
+**Files:**
+- Modify: `orca-repo-wiki/src/scan.ts`
+- Test: `orca-repo-wiki/src/scan.test.ts`
+
+**Interfaces:**
+- Consumes: `scan.ts` 内部已有的 `listDir(path)`、`isDirectory(path)`、`normalizePath(path)`
+- Produces:
+  - `export type HomeScopeMode = 'cwd' | 'all' | 'dir'`
+  - `export interface HomeScope { mode: HomeScopeMode; root: string | null }`
+  - `export async function findReposUnder(root: string, opts?: { max?: number }): Promise<string[]>`（默认 `max = 200`，返回归一化绝对路径，目录本身排第一）
+
+- [ ] **Step 1: 写失败测试**
+
+在 `scan.test.ts` 追加（用文件已有的 `mkdtemp`/`mkdir`/`writeFile` 导入，缺则补）：
+
+```ts
+test('findReposUnder takes the dir itself plus one level, by .git or .qoder/repowiki', async () => {
+  const sandbox = await mkdtemp(join(tmpdir(), 'repo-wiki-scope-'))
+  const root = join(sandbox, 'proj')
+  await mkdir(join(root, 'wt-a', '.git'), { recursive: true })
+  await mkdir(join(root, 'wt-b'), { recursive: true })
+  await writeFile(join(root, 'wt-b', '.git'), 'gitdir: /elsewhere\n', 'utf8') // worktree：.git 是文件
+  await mkdir(join(root, 'wiki-only', '.qoder', 'repowiki'), { recursive: true })
+  await mkdir(join(root, '.hidden', '.git'), { recursive: true })
+  await writeFile(join(root, 'note.txt'), 'x', 'utf8')
+  await mkdir(join(root, 'deep', 'inner', '.git'), { recursive: true }) // 两层，不收
+
+  assert.deepEqual(await findReposUnder(root), [root, join(root, 'wt-a'), join(root, 'wt-b'), join(root, 'wiki-only')])
+})
+```
+
+另写三条：root 本身是普通目录且子层无仓 → `[]`；`max` 截断 → 返回条数等于 `max`；root 不存在 → `[]` 且不抛。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `cd orca-repo-wiki && orca plugin test`
+Expected: FAIL，`findReposUnder` 未定义（当前基线 173 pass）
+
+- [ ] **Step 3: 实现**
+
+在 `scan.ts` 加 `exists(path)`（`stat` try/catch，不能用 `isDirectory`）、`isRepoDir(path)`（`exists(<p>/.git) || exists(<p>/.qoder/repowiki)`）、`findReposUnder`（`normalizePath` → root 自身 → `listDir` 一层、跳过 `.` 开头、跳过非目录 → 去重 → `max` 截断，顺序稳定）。同文件加 `HomeScopeMode`/`HomeScope`。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `cd orca-repo-wiki && orca plugin test`
+Expected: PASS，全部用例绿
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add orca-repo-wiki/src/scan.ts orca-repo-wiki/src/scan.test.ts
+git commit -m "feat(repo-wiki): 新增按目录发现仓库的 findReposUnder"
+```
+
+---
+
+### Task 2: 范围落盘并接管首页发现
+
+**Files:**
+- Modify: `orca-repo-wiki/src/index-store.ts`
+- Modify: `orca-repo-wiki/src/worker.ts`
+- Modify: `orca-repo-wiki/src/protocol.ts`
+- Test: `orca-repo-wiki/src/worker.test.ts`
+
+**Interfaces:**
+- Consumes: Task 1 的 `findReposUnder`、`HomeScope`；`IndexStore.pinned()` 的 kv 写法（`:191-197`）；`discoverRepos(lists)`（`all` 档原样复用）
+- Produces:
+  - `IndexStore.scope(): HomeScope | null` / `IndexStore.setScope(scope: HomeScope): void`
+  - `HomeView` 多一个 `scope: HomeScope`（`root` 为**实际生效**的绝对路径，`cwd` 档由 worker 填 `dirname(聚焦仓)`）
+  - 新请求 `'wiki.homeScope': { input: { mode: HomeScopeMode; root?: string }; output: HomeView }`
+
+- [ ] **Step 1: 写失败测试**
+
+`worker.test.ts` 复用现有夹具模式（`mkdtemp` + `cp test/fixtures/official-repo` + `mockHost({ results: { 'workspace.list': … } })`，见 `:749` 起的 home 用例）：
+
+```ts
+test('home defaults to the focused workspace directory and switches scope on request', async () => {
+  // sandbox/proj/{repo-a,repo-b} 各放一份 official-repo 复制；workspace.list 额外列一个 sandbox/elsewhere/repo-x
+  const home = await workerHandle.request('wiki.home')
+  assert.equal(home.scope.mode, 'cwd')
+  assert.deepEqual(home.repos.map((r) => r.name).sort(), ['repo-a', 'repo-b'])
+  assert.ok(!home.repos.some((r) => r.path.endsWith('repo-x')))
+
+  const all = await workerHandle.request('wiki.homeScope', { mode: 'all' })
+  assert.ok(all.repos.some((r) => r.path.endsWith('repo-x')))
+
+  const dir = await workerHandle.request('wiki.homeScope', { mode: 'dir', root: join(sandbox, 'other') })
+  assert.equal(dir.scope.root, join(sandbox, 'other'))
+})
+```
+
+另写六条：不存在的 `root` → 请求 throw 可读错误（面板侧已有 `errorMessageAtom` 兜住），且 `store.scope()` 仍是旧值；`root` 指向一个文件 → 同样 throw；`~` 与尾斜杠归一；pinned 的范围外仓仍出现；同一 worker 实例重跑 `wiki.home` 时范围仍在（store 持久）；`workspace.readContext` 返回 `null`（无聚焦仓）且范围为默认的 `cwd` → `repos` 为空、`scope.root` 为 `null`、不抛。
+
+默认档本身即"老快照里没有 `homeScope` 键"的路径：Step 1 第一条测试在一份全新 store 上断 `home.scope.mode === 'cwd'`，就是这条的显式回归。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `cd orca-repo-wiki && orca plugin test`
+Expected: FAIL，`home.scope` 为 undefined
+
+- [ ] **Step 3: 实现 store 与协议**
+
+`index-store.ts` 照 `pinned()` 加 `scope()`/`setScope()`（键 `homeScope`）。`protocol.ts`：`HomeView` 加 `scope: HomeScope`、`PluginRequests` 加 `'wiki.homeScope'`、`:13` 那行 re-export 补 `HomeScope, HomeScopeMode`。
+
+- [ ] **Step 4: 实现 worker 侧**
+
+`worker.ts`：
+- 抽 `resolveHomeEntries(orca, store, focused, lists)` 返回 `HomeEntry[]` —— `all` 走 `discoverRepos([...])`（现 `:645-648` 原逻辑），`cwd`/`dir` 走 `findReposUnder(root)`；branch 从 `lists?.workspaces` 按 path 查，查不到给 `null`；最后把 `store.pinned()` 里缺的补上（`branch: null`）。
+- `homeNow()` 把 `:645` 那段换成 `resolveHomeEntries`；`postHome`/`homeRepos` 是整体赋值，范围外仓自然掉出；额外把 `homePending` 按新范围过滤一次。
+- 加 `applyHomeScope(orca, input)`（校验 + 归一 root：`~` 用 `homedir()`、`resolve`、`stat` 必须是目录）→ `store.setScope` → `homeNow(orca)`；`:1941` 一片里注册 `orca.panels.handle('wiki.homeScope', …)`。
+- 检查现有 home 用例：默认档变成 `cwd` 后，凡假设「`workspace.list` 全量都进墙」的断言要按新范围复核（`mkdtemp` 夹具里聚焦仓与候选同在一个 sandbox，多数应仍为 1 个仓；若断言确实依赖旧行为，改成显式 `wiki.homeScope {mode:'all'}` 再断，不要放宽断言）。
+
+- [ ] **Step 5: 跑测试确认通过**
+
+Run: `cd orca-repo-wiki && orca plugin test`
+Expected: PASS
+
+- [ ] **Step 6: 提交**
+
+```bash
+git add orca-repo-wiki/src/index-store.ts orca-repo-wiki/src/worker.ts orca-repo-wiki/src/protocol.ts orca-repo-wiki/src/worker.test.ts
+git commit -m "feat(repo-wiki): 首页按可选范围发现仓库，范围落插件私有索引"
+```
+
+---
+
+### Task 3: 首页「扫描范围」控件
+
+**Files:**
+- Modify: `orca-repo-wiki/src/panel-views.tsx`
+- Modify: `orca-repo-wiki/src/panel.tsx`
+- Test: `orca-repo-wiki/src/panel.test.tsx`
+
+**Interfaces:**
+- Consumes: Task 2 的 `HomeView.scope`、`'wiki.homeScope'` 请求
+- Produces: `PanelViewProps` 新增 `homeScope: HomeScope | null`、`homeRootDraft: string`、`onHomeScope: (mode: HomeScopeMode, root?: string) => void`、`onHomeRootDraft: (value: string) => void`
+
+- [ ] **Step 1: 写失败测试**
+
+`panel.test.tsx` 首页用例（沿用现有 `mount(Panel)` + `mockHost` + `requestsOf`）：
+
+```ts
+test('the home toolbar offers a scan scope picker and asks the worker to switch it', async () => {
+  // home 事件带 scope: { mode: 'cwd', root: '/tmp/proj' }
+  assert.ok(view.find({ component: 'Select', props: { label: '扫描范围' } }))
+  view.select({ component: 'Select', props: { label: '扫描范围' } }, 'dir')
+  const box = view.find({ component: 'Input', props: { label: '扫描目录' } })
+  assert.ok(box)
+  view.type({ component: 'Input', props: { label: '扫描目录' } }, '/tmp/other')
+  view.press({ label: '应用' })
+  assert.deepEqual(requestsOf(host, 'wiki.homeScope').slice(-1), [{ mode: 'dir', root: '/tmp/other' }])
+})
+```
+
+另断：`cwd` 档下计数行显示 `范围：/tmp/proj`；切回「当前目录」时请求体只有 `{ mode: 'cwd' }`（不带 root）；`home.repos` 为空时不渲染控件之外的碎文案（沿用现有 `EmptyState`）。
+
+- [ ] **Step 2: 跑测试确认失败**
+
+Run: `cd orca-repo-wiki && orca plugin test`
+Expected: FAIL，找不到 `label: '扫描范围'`
+
+- [ ] **Step 3: 实现面板**
+
+`panel-views.tsx`：加 `HOME_SCOPE_OPTIONS`（当前目录 / Orca 全部工作区 / 指定目录），工具栏 `Select label="扫描范围"`；`scope.mode === 'dir'` 时再渲染 `Input label="扫描目录"` + `Button label="应用"`。输入框的值走面板层 `homeRootDraftAtom`（本面板不用 hooks，草稿态与其余首页控件同构）。计数行按设计文档加范围后缀。`panel.tsx`：`homeScopeAtom` + `homeRootDraftAtom`，`onHomeScope` 发 `plugin.request('wiki.homeScope', …)` 并 `set(homeAtom, result)`、`set(homeScopeAtom, result.scope)`；`wiki.home` 事件里同步 `homeScopeAtom`（不新开 atom 源，真相只有 worker 一份）。
+
+- [ ] **Step 4: 跑测试确认通过**
+
+Run: `cd orca-repo-wiki && orca plugin test`
+Expected: PASS
+
+- [ ] **Step 5: 提交**
+
+```bash
+git add orca-repo-wiki/src/panel-views.tsx orca-repo-wiki/src/panel.tsx orca-repo-wiki/src/panel.test.tsx
+git commit -m "feat(repo-wiki): 首页加扫描范围选择器，支持指定目录"
+```
+
+---
+
+### Task 4: 门禁与文档
+
+**Files:**
+- Modify: `orca-repo-wiki/README.md`
+- Modify: `docs/superpowers/specs/2027-01-02-repowiki-home-scope-design.md`
+
+- [ ] **Step 1: 跑全量门禁**
+
+```bash
+cd orca-repo-wiki && orca plugin test && orca plugin check
+```
+Expected: 测试全绿（基线 173 + 新增）；`orca-plugin.json: ok`，六个场景无 runtime error
+
+- [ ] **Step 2: 真实渲染取影**
+
+```bash
+orca plugin shot local.repo-wiki --out /tmp/home-scope/home.png --json
+```
+Expected: `errors: []`、`settled: true`；肉眼确认默认只显示当前目录下的仓、三档切换后计数变化
+
+- [ ] **Step 3: 同步文档**
+
+`README.md:11` 首页行改为含范围口径；spec 的 `状态：待批准` 改为 `状态：已实施（docs/superpowers/plans/2027-01-02-repowiki-home-scope.md）`。
+
+- [ ] **Step 4: 提交**
+
+```bash
+git add orca-repo-wiki/README.md docs/superpowers/specs/2027-01-02-repowiki-home-scope-design.md
+git commit -m "docs(repo-wiki): 记录首页扫描范围口径"
+```
