@@ -36,6 +36,8 @@ import {
   type CardsViewResult,
   type CliInfo,
   type DomainStatus,
+  type HomeScope,
+  type HomeScopeMode,
   type HomeView as HomeData,
   type WikiPageContent,
   type WikiState,
@@ -61,6 +63,9 @@ const changedExpandedAtom = atom<boolean>(false)
 const homeQueryAtom = atom<string>('')
 const homeStatusAtom = atom<string>('all')
 const homeLayoutAtom = atom<string>('card')
+const homeScopeAtom = atom<HomeScope | null>(null)
+const homeScopeDraftAtom = atom<string | null>(null)
+const homeRootDraftAtom = atom<string>('')
 const pendingActionAtom = atom<string | null>(null)
 const confirmActionAtom = atom<string | null>(null)
 const noticeAtom = atom<string | null>(null)
@@ -213,6 +218,29 @@ function setCardExpanded(keys: readonly string[]): void {
   set(cardExpandedAtom, keys)
 }
 
+/** 切扫描范围：worker 校验并落盘后回整份首页视图，面板不自己猜范围 */
+async function pickScope(mode: HomeScopeMode, root?: string): Promise<void> {
+  set(errorMessageAtom, null)
+  try {
+    const home = await plugin.request('wiki.homeScope', { mode, ...(root ? { root } : {}) })
+    set(homeAtom, home)
+    set(homeScopeAtom, home.scope ?? null)
+    set(homeScopeDraftAtom, null)
+  } catch (error) {
+    set(errorMessageAtom, errorText(error))
+  }
+}
+
+/** 「指定目录」只先露出输入框，避免把空路径下发给 worker */
+function draftScope(mode: string): void {
+  if (mode === 'dir') {
+    set(homeScopeDraftAtom, 'dir')
+    return
+  }
+  set(homeScopeDraftAtom, null)
+  void pickScope(mode as HomeScopeMode)
+}
+
 async function load(): Promise<void> {
   const repo = read(repoAtom)
   const lang = read(langAtom)
@@ -223,6 +251,7 @@ async function load(): Promise<void> {
       Object.keys(input).length > 0 ? plugin.request('wiki.state', input) : plugin.request('wiki.state')
     ])
     set(homeAtom, home)
+    set(homeScopeAtom, home.scope ?? null)
     applyState(state)
     await Promise.all([loadOverview(state), loadTree(), loadCards()])
   } catch (error) {
@@ -391,7 +420,10 @@ export function setup(ctx: PanelContext): void {
       const after = `${currentRepo(state) ?? ''}#${read(langAtom) ?? state.language ?? ''}`
       if (before !== after) reloadArtifactViews()
     }),
-    plugin.on('wiki.home', (home) => set(homeAtom, home)),
+    plugin.on('wiki.home', (home) => {
+      set(homeAtom, home)
+      set(homeScopeAtom, home.scope ?? null)
+    }),
     plugin.on('wiki.run', () => {
       void load()
     })
@@ -532,10 +564,16 @@ export default function Panel() {
     homeQuery: read(homeQueryAtom),
     homeStatus: read(homeStatusAtom),
     homeLayout: read(homeLayoutAtom),
+    homeScope: read(homeScopeAtom),
+    homeScopeDraft: read(homeScopeDraftAtom),
+    homeRootDraft: read(homeRootDraftAtom),
     repoScope: currentRepo(state) ?? '',
     onHomeQuery: (value) => set(homeQueryAtom, value),
     onHomeStatus: (value) => set(homeStatusAtom, value),
     onHomeLayout: (value) => set(homeLayoutAtom, value),
+    onHomeScope: (mode, root) => void pickScope(mode, root),
+    onHomeScopeDraft: draftScope,
+    onHomeRootDraft: (value) => set(homeRootDraftAtom, value),
     onFocusRepo: (path) => selectRepo(path),
     onPin: (path, pinned) => void pinRepo(path, pinned),
     onRetry: (path) => void retryRepo(path)

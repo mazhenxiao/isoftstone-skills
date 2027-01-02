@@ -98,8 +98,12 @@ function makeState(overrides: Partial<WikiState> = {}): WikiState {
   }
 }
 
-function makeHome(repos: RepoSummary[], cliInfo: CliInfo = cli): HomeView {
-  return { repos, scanning: false, cli: cliInfo }
+function makeHome(
+  repos: RepoSummary[],
+  cliInfo: CliInfo = cli,
+  scope: HomeScope = { mode: 'cwd', root: '/tmp/proj' }
+): HomeView {
+  return { repos, scanning: false, cli: cliInfo, scope }
 }
 
 const TREE_NODES: WikiTreeNode[] = [
@@ -220,6 +224,13 @@ function hostFor(
       'wiki.page': page,
       'wiki.cards': cards,
       'wiki.pin': home,
+      'wiki.homeScope': (input) => ({
+        ...home,
+        scope: {
+          mode: input?.mode ?? 'cwd',
+          root: input?.mode === 'dir' ? input?.root ?? null : input?.mode === 'all' ? null : '/tmp/proj'
+        }
+      }),
       'wiki.rescan': home,
       'wiki.generate': {
         terminalId: 'term-1',
@@ -973,6 +984,32 @@ test('the home wall switches repo scope and the list layout', async () => {
 
   await view.select({ type: 'RadioGroup', label: '展示方式' }, 'card')
   assert.equal(view.findAll({ type: 'Card' }).length, 3)
+
+  await view.unmount()
+})
+
+test('the home toolbar picks a scan scope and asks the worker to apply a typed directory', async () => {
+  const host = hostFor(makeState(), HOME_WALL)
+  const view = await mount(panel, { host })
+
+  assert.ok(view.find({ type: 'Select', label: '扫描范围' }), '首页要有扫描范围控件')
+  assert.ok(view.find({ text: /扫描范围：当前目录/ }), '要说清现在按哪档扫')
+  assert.ok(view.find({ text: /\/tmp\/proj/ }), '当前目录档要显示生效的目录')
+  assert.equal(view.find({ type: 'Input', label: '扫描目录' }), null, '非指定目录档不出现输入框')
+
+  await view.select({ type: 'Select', label: '扫描范围' }, 'all')
+  assert.deepEqual(requestsOf(host, 'wiki.homeScope').at(-1)?.input, { mode: 'all' })
+  assert.ok(view.find({ text: /扫描范围：Orca 全部工作区/ }))
+
+  await view.select({ type: 'Select', label: '扫描范围' }, 'dir')
+  assert.equal(requestsOf(host, 'wiki.homeScope').length, 1, '选「指定目录」只是露出输入框，不带空路径下发')
+  assert.ok(view.find({ type: 'Input', label: '扫描目录' }), '指定目录档出现路径输入框')
+
+  await view.type({ type: 'Input', label: '扫描目录' }, '/tmp/other')
+  await view.press({ text: '应用' })
+  assert.deepEqual(requestsOf(host, 'wiki.homeScope').at(-1)?.input, { mode: 'dir', root: '/tmp/other' })
+  assert.ok(view.find({ text: /扫描范围：指定目录/ }))
+  assert.equal(view.errors.length, 0)
 
   await view.unmount()
 })

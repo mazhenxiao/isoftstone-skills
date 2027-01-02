@@ -41,6 +41,8 @@ import {
   type CardsViewResult,
   type Domain,
   type DomainStatus,
+  type HomeScope,
+  type HomeScopeMode,
   type HomeView as HomeData,
   type RecentChange,
   type RepoSummary,
@@ -125,6 +127,10 @@ export interface PanelViewProps {
   repoScope: string
   homeStatus: string
   homeLayout: string
+  /** 首页扫描范围：worker 回传的生效范围 + 面板里尚未下发的草稿 */
+  homeScope: HomeScope | null
+  homeScopeDraft: string | null
+  homeRootDraft: string
   working: 'generate' | null
   onGenerate: (kind: 'full' | 'stale') => void
   /** 在 Orca 中间编辑区打开页面正文 */
@@ -138,6 +144,10 @@ export interface PanelViewProps {
   onHomeQuery: (value: string) => void
   onHomeStatus: (value: string) => void
   onHomeLayout: (value: string) => void
+  /** 下发扫描范围；dir 档必须带上已确认的目录 */
+  onHomeScope: (mode: HomeScopeMode, root?: string) => void
+  onHomeScopeDraft: (mode: string | null) => void
+  onHomeRootDraft: (value: string) => void
   onFocusRepo: (path: string) => void
   onPin: (path: string, pinned: boolean) => void
   onRetry: (path: string) => void
@@ -181,6 +191,18 @@ const HOME_STATUS_OPTIONS = [
   { value: 'unreadable', label: '读取失败' }
 ]
 
+const HOME_SCOPE_OPTIONS = [
+  { value: 'cwd', label: '当前目录' },
+  { value: 'all', label: 'Orca 全部工作区' },
+  { value: 'dir', label: '指定目录' }
+]
+
+const HOME_SCOPE_LABEL: Record<string, string> = {
+  cwd: '当前目录',
+  all: 'Orca 全部工作区',
+  dir: '指定目录'
+}
+
 const HOME_LAYOUT_OPTIONS = [
   { value: 'card', label: '卡片' },
   { value: 'list', label: '列表' }
@@ -216,11 +238,17 @@ export function HomeView({
   homeQuery,
   homeStatus,
   homeLayout,
+  homeScope,
+  homeScopeDraft,
+  homeRootDraft,
   onGenerate,
   repoScope,
   onHomeQuery,
   onHomeStatus,
   onHomeLayout,
+  onHomeScope,
+  onHomeScopeDraft,
+  onHomeRootDraft,
   onFocusRepo,
   onPin,
   onRetry
@@ -252,6 +280,7 @@ export function HomeView({
       </EmptyState>
     )
   }
+  const pickingDir = (homeScopeDraft ?? homeScope?.mode) === 'dir'
   const query = homeQuery.trim().toLowerCase()
   const visible = home.repos.filter(
     (repo) =>
@@ -287,7 +316,34 @@ export function HomeView({
           options={HOME_LAYOUT_OPTIONS}
           onChange={onHomeLayout}
         />
+        <Select
+          label="扫描范围"
+          value={homeScopeDraft ?? homeScope?.mode ?? 'cwd'}
+          options={HOME_SCOPE_OPTIONS}
+          onChange={onHomeScopeDraft}
+        />
+        {pickingDir ? (
+          <Row gap="xs" align="end">
+            <Input
+              label="扫描目录"
+              value={homeRootDraft}
+              placeholder="绝对路径，支持 ~"
+              onChange={onHomeRootDraft}
+            />
+            <Button
+              size="sm"
+              disabled={homeRootDraft.trim() === ''}
+              onPress={() => onHomeScope('dir', homeRootDraft.trim())}
+            >
+              应用
+            </Button>
+          </Row>
+        ) : null}
       </Row>
+
+      <Text size="xs" muted truncate>
+        {`扫描范围：${HOME_SCOPE_LABEL[homeScope?.mode ?? 'cwd']}${homeScope?.root ? ` · ${homeScope.root}` : ''}`}
+      </Text>
 
       {home.scanning ? <Spinner label="正在扫描剩余仓库" /> : null}
       {filtering ? (
