@@ -659,17 +659,43 @@ test('the cards view prunes the tree to cards matching the query', async () => {
   await view.unmount()
 })
 
+test('the cards tree starts fully expanded and keeps manual collapse across filtering', async () => {
+  const view = await openCards(hostFor(makeState()))
+  const tree = { type: 'Tree' }
+
+  assert.deepEqual(
+    [...view.expandedOf(tree)].sort(),
+    ['~repo-level', 'common', 'common/redis', 'system'].sort(),
+    '默认展开全部带卡片的模块分支'
+  )
+  assert.equal(view.find(tree)?.props.maxHeight, 'lg', '卡片进树后放宽高度')
+
+  await view.collapse(tree, 'common')
+  assert.deepEqual(
+    [...view.expandedOf(tree)].sort(),
+    ['~repo-level', 'common/redis', 'system'].sort(),
+    '折叠只影响该分支'
+  )
+
+  await view.type({ type: 'Input' }, 'Redis', { replace: true })
+  assert.ok(view.expandedOf(tree).includes('common'), '过滤时命中分支无视折叠强制展开')
+
+  await view.unmount()
+})
+
 test('switching the focused repo reloads the tree and cards instead of keeping the old repo', async () => {
   const host = hostFor(makeState())
   const view = await openCards(host)
   const cardsBefore = requestsOf(host, 'wiki.cards').length
   const treeBefore = requestsOf(host, 'wiki.tree').length
 
+  await view.collapse({ type: 'Tree' }, 'common')
   await view.post(
     'wiki.state',
     makeState({ workspace: { id: 'ws-2', name: 'other-one', branch: 'main', path: '/tmp/other-one' } })
   )
 
+  assert.ok((view.find({ type: 'Tree' })?.props.expanded as string[]).includes('common'), '换仓后展开态归零，不把旧仓的折叠带过来')
   assert.ok(requestsOf(host, 'wiki.cards').length > cardsBefore, '换仓后重拉知识卡片')
   assert.ok(requestsOf(host, 'wiki.tree').length > treeBefore, '换仓后重拉目录')
 

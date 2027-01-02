@@ -55,6 +55,7 @@ const treeAtom = atom<WikiTreeResult | null>(null)
 const selectedNodeAtom = atom<string | null>(null)
 const cardsAtom = atom<CardsViewResult | null>(null)
 const cardQueryAtom = atom<string>('')
+const cardExpandedAtom = atom<readonly string[] | null>(null)
 const pageQueryAtom = atom<string>('')
 const changedExpandedAtom = atom<boolean>(false)
 const homeQueryAtom = atom<string>('')
@@ -183,6 +184,7 @@ function reloadArtifactViews(): void {
   set(pageQueryAtom, '')
   set(cardsAtom, null)
   set(cardQueryAtom, '')
+  set(cardExpandedAtom, null)
   void Promise.all([loadTree(), loadCards()])
 }
 
@@ -205,6 +207,10 @@ async function loadCards(): Promise<void> {
 
 function filterCards(value: string): void {
   set(cardQueryAtom, value)
+}
+
+function setCardExpanded(keys: readonly string[]): void {
+  set(cardExpandedAtom, keys)
 }
 
 async function load(): Promise<void> {
@@ -519,8 +525,10 @@ export default function Panel() {
     onPageQuery: (value) => set(pageQueryAtom, value),
     cards: read(cardsAtom),
     cardQuery: read(cardQueryAtom),
+    cardExpanded: read(cardExpandedAtom),
     onOpenCard: (relPath) => void openCard(relPath),
     onCardQuery: filterCards,
+    onCardExpanded: setCardExpanded,
     homeQuery: read(homeQueryAtom),
     homeStatus: read(homeStatusAtom),
     homeLayout: read(homeLayoutAtom),

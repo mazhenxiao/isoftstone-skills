@@ -118,6 +118,8 @@ export interface PanelViewProps {
   /** 知识卡片视角：文件层快照与本地过滤条件（卡片正文同样不在面板里渲染） */
   cards: CardsViewResult | null
   cardQuery: string
+  /** 知识卡片树的展开态；null 表示用默认的全展开 */
+  cardExpanded: readonly string[] | null
   /** 首页卡片墙的本地筛选态 */
   homeQuery: string
   repoScope: string
@@ -131,6 +133,7 @@ export interface PanelViewProps {
   /** 在 Orca 中间编辑区打开卡片正文文件 */
   onOpenCard: (relPath: string) => void
   onCardQuery: (value: string) => void
+  onCardExpanded: (keys: readonly string[]) => void
   onPageQuery: (value: string) => void
   onHomeQuery: (value: string) => void
   onHomeStatus: (value: string) => void
@@ -840,7 +843,15 @@ function buildModuleTree(cards: CardsViewResult, query: string): { items: TreeIt
   return { items, hits }
 }
 
-export function CardsView({ state, cards, cardQuery, working, onGenerate, onOpenCard, onCardQuery }: PanelViewProps) {
+/** 收集所有带子节点的 key，用作树的展开态 */
+export function branchKeys(items: readonly TreeItem[]): string[] {
+  return items.flatMap((item) => {
+    const children = item.children ?? []
+    return children.length > 0 ? [item.key, ...branchKeys(children)] : []
+  })
+}
+
+export function CardsView({ state, cards, cardQuery, cardExpanded, working, onGenerate, onOpenCard, onCardQuery, onCardExpanded }: PanelViewProps) {
   if (!state) return <Spinner label="正在读取知识卡片" />
   if (cards === null) return <Skeleton shape="block" lines={4} label="正在读取知识卡片" />
   const total = cards.cards.length + cards.repoCards.length
@@ -870,6 +881,9 @@ export function CardsView({ state, cards, cardQuery, working, onGenerate, onOpen
     )
   }
   const { items: tree, hits } = buildModuleTree(cards, query)
+  // 过滤时命中分支一律展开（无视手风式的折叠），折叠态只在无过滤词时生效
+  const branches = branchKeys(tree)
+  const expanded = query === '' ? (cardExpanded ?? branches) : [...new Set([...branches, ...(cardExpanded ?? [])])]
   const leafOf = new Map<string, CardItem>()
   for (const card of [...cards.cards, ...cards.repoCards]) leafOf.set(`card:${card.id}`, card)
   // 卡片叶子按 key 前缀分流到中间编辑区，模块节点只交给 Tree 展开
@@ -914,12 +928,15 @@ export function CardsView({ state, cards, cardQuery, working, onGenerate, onOpen
       <Stack gap="xs">
         {tree.length > 0 ? (
           <Tree
+            // key 带过滤词：Orca 只在 Tree 重挂时用 expanded 重建展开记录，换过滤条件才能把命中分支强制展开
+            key={`cards:${query}`}
             label="知识卡模块"
             items={tree}
-            defaultExpanded={cards.modules.filter((item) => item.parentPath !== null).map((item) => item.parentPath as string)}
+            expanded={expanded}
+            onToggle={(item) => onCardExpanded(item.expanded ? [...expanded, item.key] : expanded.filter((key) => key !== item.key))}
             onSelect={(item) => pick(item.key)}
             onAction={(item) => pick(item.key)}
-            maxHeight="md"
+            maxHeight="lg"
           />
         ) : null}
         {filtering && hits === 0 ? (
