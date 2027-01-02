@@ -1,7 +1,7 @@
 # 首页仓库扫描范围可选
 
 日期：2027-01-02
-状态：待批准
+状态：已实施（docs/superpowers/plans/2027-01-02-repowiki-home-scope.md）
 关联：`docs/superpowers/specs/2027-01-01-repo-wiki-orca-parity-design.md:224`（原定义「仓库来源 = `workspace.list` ∪ `project.list` 按 path 去重」，本设计把默认来源收窄并提供可选范围，其余首页能力不动）
 
 ## 意图
